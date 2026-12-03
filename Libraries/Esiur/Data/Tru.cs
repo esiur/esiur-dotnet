@@ -69,6 +69,9 @@ namespace Esiur.Data
             [TruIdentifier.Record] = typeof(IRecord),
             [TruIdentifier.Dynamic] = typeof(object),
             [TruIdentifier.List] = typeof(object[]),
+            // esiur-ts declares byte arrays and untyped maps with these primitives.
+            [TruIdentifier.RawData] = typeof(byte[]),
+            [TruIdentifier.Map] = typeof(Map<object, object>),
         };
 
         protected static Dictionary<TruIdentifier, Type> NullableTypesMapping = new Dictionary<TruIdentifier, Type>()
@@ -94,6 +97,9 @@ namespace Esiur.Data
             [TruIdentifier.Record] = typeof(IRecord),
             [TruIdentifier.Dynamic] = typeof(object),
             [TruIdentifier.List] = typeof(object[]),
+            // esiur-ts declares byte arrays and untyped maps with these primitives.
+            [TruIdentifier.RawData] = typeof(byte[]),
+            [TruIdentifier.Map] = typeof(Map<object, object>),
         };
 
 

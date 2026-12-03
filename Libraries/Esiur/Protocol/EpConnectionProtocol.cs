@@ -931,7 +931,7 @@ partial class EpConnection
         var args = DataDeserializer.ListParser(tdu, Instance.Warehouse)
                                                 as object[];
 
-        var level = (byte)args[0];
+        var level = Convert.ToByte(args[0]);
         var message = (string)args[1];
 
         req.TriggerWarning(level, message);
@@ -1034,7 +1034,7 @@ partial class EpConnection
         var rid = Convert.ToUInt32(args[0]);
         var cursor = new ResourceCursor(new Guid((byte[])args[1]), Convert.ToUInt64(args[2]));
         var recordedAt = ((DateTime)args[3]).ToUniversalTime();
-        var index = (byte)args[4];
+        var index = Convert.ToByte(args[4]);
 
         FetchResource(rid, null).Then(r =>
         {
@@ -1097,7 +1097,7 @@ partial class EpConnection
         var resourceId = Convert.ToUInt32(args[0]);
         var cursor = new ResourceCursor(new Guid((byte[])args[1]), Convert.ToUInt64(args[2]));
         var recordedAt = ((DateTime)args[3]).ToUniversalTime();
-        var index = (byte)args[4];
+        var index = Convert.ToByte(args[4]);
 
         FetchResource(resourceId, null).Then(r =>
         {
@@ -1937,7 +1937,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse, 2);
 
         var typeId = Convert.ToUInt64(args[0]);
-        var index = (byte)args[1];
+        var index = Convert.ToByte(args[1]);
 
         var typeDef = Instance.Warehouse.GetLocalTypeDefById(typeId);
 
@@ -2024,7 +2024,7 @@ partial class EpConnection
                                                                              tdu.PayloadLength, Instance.Warehouse, 2);
 
         var resourceId = Convert.ToUInt32(args[0]);
-        var index = (byte)args[1];
+        var index = Convert.ToByte(args[1]);
 
         Instance.Warehouse.GetById(resourceId).Then((r) =>
         {
@@ -2711,7 +2711,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse);
 
         var resourceId = Convert.ToUInt32(args[0]);
-        var index = (byte)args[1];
+        var index = Convert.ToByte(args[1]);
         var requestedCursor = args.Length >= 4
             ? new ResourceCursor(new Guid((byte[])args[2]), Convert.ToUInt64(args[3]))
             : new ResourceCursor(Guid.Empty, 0);
@@ -2862,7 +2862,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse);
 
         var resourceId = Convert.ToUInt32(args[0]);
-        var index = (byte)args[1];
+        var index = Convert.ToByte(args[1]);
 
         Instance.Warehouse.GetById(resourceId).Then((r) =>
         {
@@ -3071,7 +3071,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse, 2);
 
         var rid = Convert.ToUInt32(args[0]);
-        var index = (byte)args[1];
+        var index = Convert.ToByte(args[1]);
 
         // un hold the socket to send data immediately
         this.Socket.Unhold();
@@ -3708,7 +3708,7 @@ partial class EpConnection
                             new Guid((byte[])args[1]),
                             Convert.ToUInt64(args[2]));
                         var link = (string)args[3];
-                        var hops = (byte)args[4];
+                        var hops = Convert.ToByte(args[4]);
                         var pvData = (byte[])args[5];
 
 
