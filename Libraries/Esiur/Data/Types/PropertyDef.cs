@@ -52,6 +52,13 @@ public class PropertyDef : MemberDef
 
     public bool Historical { get; set; }
 
+    /// <summary>
+    /// Whether a client may change a part of this property's tensor with a region write
+    /// (docs/tensor-region-writes.md). It is local to the node and not part of the definition
+    /// a peer receives.
+    /// </summary>
+    public bool RegionWritable { get; set; }
+
     public OrderingControl OrderingControl { get; set; }
 
     public object? DefaultValue { get; set; }
@@ -260,6 +267,11 @@ public class PropertyDef : MemberDef
 
         var annotationAttrs = pi.GetCustomAttributes<AnnotationAttribute>(true);
         var historicalAttr = pi.GetCustomAttribute<HistoricalAttribute>(true);
+        var regionWritableAttr = pi.GetCustomAttribute<RegionWritableAttribute>(true);
+
+        if (regionWritableAttr != null && (!pi.CanWrite || pi.GetCustomAttribute<ReadOnlyAttribute>(true) != null))
+            throw new Exception(
+                $"Property `{type.Name}.{pi.Name}` is read-only and cannot be region writable.");
         var readOnlyAttr = pi.GetCustomAttribute<ReadOnlyAttribute>(true);
         var volatileAttr = pi.GetCustomAttribute<VolatileAttribute>(true);
         var orderingAttr = pi.GetCustomAttribute<OrderingAttribute>(true);
@@ -328,6 +340,7 @@ public class PropertyDef : MemberDef
             ReadOnly = readOnlyAttr != null,
             Volatile = volatileAttr != null,
             Historical = historicalAttr != null,
+            RegionWritable = regionWritableAttr != null,
             OrderingControl = orderingAttr?.Control ?? OrderingControl.Strict,
             DefaultValue = defaultValueAttr?.Value,
             Annotations = annotations,

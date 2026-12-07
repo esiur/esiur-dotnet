@@ -1079,20 +1079,39 @@ public static class DataDeserializer
     public static (uint, ulong, object[]) LimitedCountListParser(byte[] data, uint offset, ulong length, Warehouse warehouse, uint countLimit = uint.MaxValue)
     {
 
-        // @TODO: add TypeContinuation
         var rt = new List<object>();
+        ParsedTdu? previous = null;
+        var ends = offset + (uint)length;
 
         while (length > 0 && rt.Count < countLimit)
         {
-            var (cs, reply) = Codec.ParseSync(data, offset, warehouse);
+            var current = ParsedTdu.ParseSync(data, offset, ends, warehouse);
+
+            if (current.Class == TduClass.Invalid)
+                throw new Exception("Unknown type.");
+
+            // Two neighbours of one type share the descriptor: the second says "as before".
+            if (current.Identifier == TduIdentifier.TypeContinuation)
+            {
+                if (previous == null)
+                    throw new Exception("A type continuation has nothing to continue.");
+
+                current.Class = previous.Value.Class;
+                current.Identifier = previous.Value.Identifier;
+                current.Index = previous.Value.Index;
+                current.Metadata = previous.Value.Metadata;
+            }
+
+            var reply = Codec.ParseSync(current, warehouse);
 
             ParserGuard.EnsureCollectionCount(warehouse, rt.Count + 1, IntPtr.Size);
             rt.Add(reply);
 
-            if (cs > 0)
+            if (current.TotalLength > 0)
             {
-                offset += (uint)cs;
-                length -= (uint)cs;
+                offset += (uint)current.TotalLength;
+                length -= (uint)current.TotalLength;
+                previous = current;
             }
             else
                 throw new Exception("Error while parsing structured data");
@@ -2103,24 +2122,55 @@ public static class DataDeserializer
         throw new Exception("Unknown TRU.");
     }
 
+    /// <summary>
+    /// Parses the flat sequence of TDUs that holds the state of properties: groups of
+    /// <paramref name="group"/> values whose last one is the value of a property. That value is
+    /// one of the positions where a tensor head is valid (docs/tensor-large.md), so it is read
+    /// as a <see cref="TensorHead"/> there and nowhere inside it.
+    /// </summary>
+    static async AsyncReply<object[]> PropertyStateParserAsync(byte[] data, uint offset, uint length, EpConnection connection, uint[] requestSequence, int group)
+    {
+        var rt = new AsyncBag<object>();
+        var count = 0;
+        var ends = offset + length;
+
+        while (offset < ends)
+        {
+            var current = await ParsedTdu.ParseAsync(data, offset, ends, connection);
+
+            if (current.Class == TduClass.Invalid)
+                throw new Exception("Unknown type.");
+
+            ParserGuard.EnsureCollectionCount(connection?.ParsingWarehouse, ++count, IntPtr.Size);
+
+            if (count % group == 0 && TensorHead.TryRead(current, out var head))
+                rt.Add(head);
+            else
+                rt.Add(Codec.ParseAsync(current, connection, requestSequence));
+
+            if (current.TotalLength > 0)
+                offset += (uint)current.TotalLength;
+            else
+                throw new Exception("Error while parsing structured data");
+        }
+
+        rt.Seal();
+        return await rt;
+    }
+
     public static AsyncBag<PropertyValue> PropertyValueArrayParserAsync(byte[] data, uint offset, uint length, EpConnection connection, uint[] requestSequence)//, bool ageIncluded = true)
     {
         var rt = new AsyncBag<PropertyValue>();
 
-
-        ListParserAsync(new ParsedTdu() { Data = data, PayloadOffset = offset, PayloadLength = length }
-                        , connection, requestSequence).Then(x =>
+        PropertyStateParserAsync(data, offset, length, connection, requestSequence, 3).Then(ar =>
         {
-
-            var ar = (object[])x;
             var pvs = new List<PropertyValue>();
 
-            for (var i = 0; i < ar.Length; i += 3)
+            for (var i = 0; i + 2 < ar.Length; i += 3)
                 pvs.Add(new PropertyValue(ar[i + 2], Convert.ToUInt64(ar[i]), (DateTime?)ar[i + 1]));
 
-
             rt.Trigger(pvs.ToArray());
-        });
+        }).Error(ex => rt.TriggerError(ex));
 
         return rt;
 
@@ -2135,10 +2185,8 @@ public static class DataDeserializer
     {
         var rt = new AsyncReply<Map<ushort, PropertyValue>>();
 
-        ListParserAsync(new ParsedTdu() { Data = data, PayloadOffset = offset, PayloadLength = length }
-                        , connection, requestSequence).Then(x =>
+        PropertyStateParserAsync(data, offset, length, connection, requestSequence, 4).Then(ar =>
         {
-            var ar = (object[])x;
             var map = new Map<ushort, PropertyValue>();
 
             for (var i = 0; i + 3 < ar.Length; i += 4)
@@ -2146,7 +2194,7 @@ public static class DataDeserializer
                     new PropertyValue(ar[i + 3], Convert.ToUInt64(ar[i + 1]), (DateTime?)ar[i + 2]);
 
             rt.Trigger(map);
-        });
+        }).Error(ex => rt.TriggerError(ex));
 
         return rt;
     }

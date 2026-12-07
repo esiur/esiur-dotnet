@@ -66,6 +66,8 @@ public class TensorConformanceFixtureTests
                      "json", "jsonNested", "jsonRejects", "jsonReads",
                      "regions", "regionRejects", "notifications",
                      "journalReplies", "journalScripts", "journalRejects",
+                     "heads", "headRejects", "chunkPlans", "regionLogs", "regionReads", "regionWrites",
+                     "reattach",
                  })
             Assert.NotEmpty(Fixture.GetProperty(section).EnumerateArray());
     }
@@ -731,5 +733,176 @@ public class TensorConformanceFixtureTests
         var exception = Assert.Throws<ArgumentException>(() =>
             new ResourceJournalBuffer().QueryJournal(new Esiur.Stores.MemoryStore(), query));
         Assert.Equal(entry.GetProperty("message").GetString(), exception.Message);
+    }
+
+    // docs/tensor-large.md, docs/tensor-region-writes.md and docs/tensor-reattach.md. The
+    // sections below hold what does not need a connection: heads, chunk plans, the change
+    // log, and the elements a region read returns and a region write leaves.
+
+    public static IEnumerable<object[]> ValueHeads()
+        => Fixture.GetProperty("heads").EnumerateArray()
+            .Where(x => x.GetProperty("position").GetString() == "value")
+            .Select(x => new object[] { x.GetProperty("name").GetString()! });
+
+    [Theory]
+    [MemberData(nameof(ValueHeads))]
+    public void Head(string name)
+    {
+        var entry = Entry("heads", name);
+        var head = new TensorHead(Dtype(entry), Numbers(entry, "shape"));
+
+        Assert.Equal(entry.GetProperty("byteLength").GetInt64(), head.ByteLength);
+        Assert.Equal(entry.GetProperty("hex").GetString(), Hex(Codec.Compose(head, Warehouse.Default, null)));
+    }
+
+    public static IEnumerable<object[]> PlainHeadRejects()
+        => Fixture.GetProperty("headRejects").EnumerateArray()
+            .Where(x => x.GetProperty("stateIndex").ValueKind == JsonValueKind.Null)
+            .Select(x => new object[] { x.GetProperty("name").GetString()! });
+
+    // A head is a property state and nothing else: as a plain value it is a tensor that lost
+    // its elements. Every library refuses it; the wording of the refusal is its own.
+    [Theory]
+    [MemberData(nameof(PlainHeadRejects))]
+    public void HeadReject(string name)
+    {
+        var entry = Entry("headRejects", name);
+        Assert.ThrowsAny<Exception>(() => Parse(Bytes(entry, "hex")));
+    }
+
+    static void AssertBoxes(JsonElement expected, List<(int[] Offset, int[] Size)> actual)
+    {
+        Assert.Equal(expected.GetArrayLength(), actual.Count);
+
+        var i = 0;
+        foreach (var box in expected.EnumerateArray())
+        {
+            Assert.Equal(Numbers(box, "offset"), actual[i].Offset);
+            Assert.Equal(Numbers(box, "size"), actual[i].Size);
+            i++;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "chunkPlans")]
+    public void ChunkPlan(string name)
+    {
+        var entry = Entry("chunkPlans", name);
+
+        AssertBoxes(entry.GetProperty("chunks"), TensorChunks.Plan(
+            Numbers(entry, "offset"),
+            Numbers(entry, "size"),
+            entry.GetProperty("elementSize").GetInt32(),
+            entry.GetProperty("maximumBytes").GetInt64()));
+    }
+
+    // The log as an instance keeps it: a whole value drops it, and the first region after
+    // that starts one whose floor is the age the region builds on.
+    [Theory]
+    [MemberData(nameof(Names), "regionLogs")]
+    public void RegionLogScript(string name)
+    {
+        var entry = Entry("regionLogs", name);
+        var shape = Numbers(entry, "shape");
+        var maximumEntries = entry.GetProperty("maximumEntries").GetInt32();
+        var maximumBoxes = entry.GetProperty("maximumBoxes").GetInt32();
+
+        RegionLog? log = null;
+        ulong current = 0;
+
+        foreach (var step in entry.GetProperty("steps").EnumerateArray())
+        {
+            var revision = Revision(step);
+
+            if (step.GetProperty("op").GetString() == "whole")
+            {
+                log = null;
+            }
+            else
+            {
+                log ??= new RegionLog(current);
+                log.Add(revision, Numbers(step, "offset"), Numbers(step, "size"), maximumEntries);
+            }
+
+            current = revision;
+
+            if (step.GetProperty("floor").ValueKind == JsonValueKind.Null)
+            {
+                Assert.True(log == null || log.Entries.Count == 0);
+            }
+            else
+            {
+                Assert.NotNull(log);
+                Assert.Equal(Revision(step, "floor"), log!.Floor);
+            }
+
+            var entries = log?.Entries ?? Array.Empty<RegionLog.Entry>();
+            Assert.Equal(step.GetProperty("log").GetArrayLength(), entries.Count);
+
+            var i = 0;
+            foreach (var logged in step.GetProperty("log").EnumerateArray())
+            {
+                Assert.Equal(Revision(logged), entries[i].Revision);
+                Assert.Equal(Numbers(logged, "offset"), entries[i].Offset);
+                Assert.Equal(Numbers(logged, "size"), entries[i].Size);
+                i++;
+            }
+
+            foreach (var answer in step.GetProperty("answers").EnumerateArray())
+            {
+                var age = Revision(answer, "age");
+                var expected = answer.GetProperty("answer");
+                var boxes = age < current && log != null ? log.Since(age, shape, maximumBoxes) : null;
+
+                if (expected.ValueKind == JsonValueKind.Array)
+                {
+                    Assert.NotNull(boxes);
+                    AssertBoxes(expected, boxes!);
+                }
+                else if (expected.GetString() == "nothing")
+                {
+                    Assert.Equal(current, age);
+                }
+                else
+                {
+                    Assert.NotEqual(current, age);
+                    Assert.Null(boxes);
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "regionReads")]
+    public void RegionRead(string name)
+    {
+        var entry = Entry("regionReads", name);
+        var whole = Tensor.FromBytes(Dtype(entry), Numbers(entry, "shape"), Bytes(entry, "whole"));
+        var region = whole.CopyRegion(Numbers(entry, "offset"), Numbers(entry, "size"));
+
+        Assert.Equal(entry.GetProperty("region").GetString(), Hex(ElementsOf(region)));
+
+        // The reply: the age and the elements.
+        var reply = Assert.IsAssignableFrom<System.Collections.IList>(Parse(Bytes(entry, "reply")));
+
+        Assert.Equal(Revision(entry, "age"), Convert.ToUInt64(reply[0]));
+        var sent = Assert.IsAssignableFrom<Tensor>(reply[1]);
+        Assert.Equal(Numbers(entry, "size"), sent.Shape.ToArray());
+        Assert.Equal(entry.GetProperty("region").GetString(), Hex(ElementsOf(sent)));
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "regionWrites")]
+    public void RegionWrite(string name)
+    {
+        var entry = Entry("regionWrites", name);
+        var element = Dtype(entry);
+        var whole = Tensor.FromBytes(element, Numbers(entry, "shape"), Bytes(entry, "whole"));
+        var patch = Tensor.FromBytes(element, Numbers(entry, "size"), Bytes(entry, "patch"));
+
+        whole.AssignRegion(new TensorRegion(Numbers(entry, "offset"), patch));
+
+        Assert.Equal(entry.GetProperty("after").GetString(), Hex(ElementsOf(whole)));
+        Assert.Equal(Revision(entry), Convert.ToUInt64(Parse(Bytes(entry, "reply"))));
     }
 }

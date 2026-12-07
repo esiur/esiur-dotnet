@@ -1299,7 +1299,9 @@ public partial class EpConnection : NetworkConnection, IStore
         //var q = queue;
         _queue.Then((x) =>
         {
-            if (x.Type == EpResourceQueueItem.DistributedResourceQueueItemType.Event)
+            if (x.Type == EpResourceQueueItem.DistributedResourceQueueItemType.Action)
+                x.Action();
+            else if (x.Type == EpResourceQueueItem.DistributedResourceQueueItemType.Event)
                 x.Resource._EmitEventByIndex(x.Index, x.Value, x.Cursor, x.RecordedAt);
             else if (x.RegionOffset != null)
                 x.Resource._UpdatePropertyRegionByIndex(x.Index, x.RegionBase, x.RegionOffset, x.Value, x.Cursor, x.RecordedAt);
@@ -1495,6 +1497,12 @@ public partial class EpConnection : NetworkConnection, IStore
                         case EpPacketRequest.QueryResourceJournal:
                             EpRequestQueryResourceJournal(_packet.CallbackId, dt);
                             break;
+                        case EpPacketRequest.SetPropertyRegion:
+                            EpRequestSetPropertyRegion(_packet.CallbackId, dt);
+                            break;
+                        case EpPacketRequest.GetPropertyRegion:
+                            EpRequestGetPropertyRegion(_packet.CallbackId, dt);
+                            break;
                         // Inquire
                         case EpPacketRequest.TypeDefIdsByNames:
                             EpRequestTypeDefIdsByNames(_packet.CallbackId, dt);
@@ -1560,6 +1568,12 @@ public partial class EpConnection : NetworkConnection, IStore
                             break;
                         case EpPacketRequest.ResumeExecution:
                             EpRequestResumeExecution(_packet.CallbackId, dt);
+                            break;
+                        default:
+                            // A request this library does not know is answered, so that a
+                            // peer that sends a later addition is told and does not wait.
+                            SendError(ErrorType.Management, _packet.CallbackId, (ushort)ExceptionCode.NotSupported,
+                                $"Request 0x{(byte)_packet.Request:X2} is not supported.");
                             break;
                     }
                 }

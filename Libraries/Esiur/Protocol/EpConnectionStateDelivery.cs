@@ -129,23 +129,15 @@ partial class EpConnection
         {
             try
             {
-                packet = shared.Get();
+                // What the peer's limits refuse travels as a head: the peer learns the
+                // revision and reads the elements it wants (docs/tensor-large.md).
+                packet = shared.NeedsHead(this) ? shared.GetHead() : shared.Get();
             }
             catch (Exception ex)
             {
                 Global.Log("EpConnection:PropertyModified", LogType.Warning,
                     $"Property `{info.PropertyDef.Name}` could not be composed: {ex.Message}");
                 MarkStale(resource, index, unfit: true);
-                return;
-            }
-
-            if (!shared.FitsPeer(this))
-            {
-                // The peer would refuse it. Its copy is behind from here on, so later regions
-                // must not reach it either.
-                Global.Log("EpConnection:PropertyModified", LogType.Warning,
-                    $"Property `{info.PropertyDef.Name}` exceeds the limits its peer advertised and was not sent.");
-                MarkStale(resource, index, unfit: !shared.IsRegion);
                 return;
             }
         }
@@ -467,13 +459,8 @@ partial class EpConnection
 
             if (shared != null)
             {
-                if (!shared.FitsPeer(this))
-                {
-                    MarkStale(resource, index, count: false, unfit: true);
-                    return StaleRecovery.Unfit;
-                }
-
-                packet = shared.Get();
+                // A whole value the peer's limits refuse is recovered as a head, which always fits.
+                packet = shared.NeedsHead(this) ? shared.GetHead() : shared.Get();
             }
             else
             {

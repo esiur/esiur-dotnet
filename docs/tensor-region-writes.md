@@ -1,8 +1,7 @@
 # Region writes from a client
 
-Status: design proposal, not implemented. One of the four designs that `tensor-type.md` leaves to
-step 9 of its "Phasing". A wire change: it ships with protocol version 3 (see "Compatibility").
-Applies to the .NET and TypeScript libraries first.
+Status: implemented, not released. One of the four designs of step 9 of the "Phasing" in
+`tensor-type.md`. A wire change, and part of protocol version 2 (see "Compatibility").
 
 Names below are written in .NET style (`PascalCase`); the TypeScript library uses the same names in
 `camelCase`.
@@ -57,7 +56,8 @@ refuse.
 `Completed` with one value: the revision (`UInt64`) the write was given. The writer's copy holds
 the write once the age of the property on its proxy has reached that revision.
 
-Errors, as execution errors with the message, unless a code is named:
+Errors, as execution errors with the code `RuntimeException` and the message, unless a code is
+named:
 
 | Case | Message or code |
 |------|-----------------|
@@ -107,25 +107,25 @@ resource turns it on:
 
 ```csharp
 [Resource]
-public partial class Layer
+public partial class Layer : IRegionWriteHandler
 {
     [Export, TensorShape(-1, 768), RegionWritable] Tensor<float> weights;
 
     // Optional. Runs before the elements are written; an exception refuses the write.
-    partial void OnWeightsRegionWriting(TensorRegion region, EpConnection sender);
+    public void RegionWriting(PropertyDef property, TensorRegion region, EpConnection sender) { }
 }
 ```
 
 * `[RegionWritable]` on an exported tensor field or property. It requires the property to be
   writable by a client in the first place; on a read-only property it is an error when the type
   definition is built.
-* A resource that does not use the source generator implements `IRegionWriteHandler`, with one
-  method, `void RegionWriting(PropertyDef property, TensorRegion region, EpConnection sender)`.
+* A resource that wants a say implements `IRegionWriteHandler`, with the one method above.
 * The hook sees the region and the tensor as it is before the write. It must not keep the region.
 * TypeScript: the decorator `@RegionWritable()` beside `@Export(t.tensor(t.f32, [null, 768]))`,
   and an optional `onRegionWriting(name, region, sender)` on the resource.
-* A dynamic resource (`IDynamicResource`) implements `SetResourcePropertyRegionAsync(index, region,
-  baseAge)` or region writes to it are refused.
+* A dynamic resource implements `IDynamicRegionResource`, whose
+  `SetResourcePropertyRegionAsync(index, region, baseAge)` answers with the revision, or region
+  writes to it are refused.
 * A rectangular array property (`float[,]`) can be region writable; the elements are written into
   the array.
 
@@ -152,8 +152,7 @@ await layer.SetRegion(nameof(Layer.Weights), new[] { row, 0 }, rowTensor,
   on the reply would be harmless for the elements and wrong for the age. The copy therefore
   changes when the notification arrives, as it does for every other subscriber. A client that
   wants to show the change at once keeps its own pending state.
-* Casting rule 2 of `tensor-type.md` applies to a region of rank 1: a list of numbers is sent as
-  the rank-1 tensor of the declared element type. Nothing else converts.
+* The value is a tensor. Nothing converts: a list of numbers is made a tensor by the caller.
 
 ### Conditional writes
 
@@ -189,10 +188,10 @@ to every subscriber.
 
 ## Compatibility
 
-* `SetPropertyRegion` is a new request code. A node of protocol version 2 has no handler for it
-  and does not answer, so the design ships with protocol version 3, together with
-  `tensor-reattach.md` and `tensor-large.md`; a client then never sends it to a node that does not
-  know it.
+* `SetPropertyRegion` is a request of protocol version 2, like those of `tensor-reattach.md` and
+  `tensor-large.md`, so every node a client can connect to knows it.
+* A request code a library does not know is answered with `NotSupported`, so a later addition to
+  the protocol is refused by an older peer and does not wait for a reply that never comes.
 * `RevisionConflict` is a new exception code, the next free one.
 * No type definition changes, so no signature changes.
 
@@ -201,8 +200,7 @@ to every subscriber.
 * **.NET.** `EpRequestSetPropertyRegion` beside `EpRequestSetProperty` in
   `EpConnectionProtocol.cs`, sharing its resolution and its manager call.
   `Instance.WriteRegion(propertyDef, offset, value, baseAge, sender)` does steps 1 to 5 under the
-  journal lock and shares the tail of `ModifiedRegion`. The source generator emits the partial
-  method and the call.
+  journal lock and shares the tail of `ModifiedRegion`.
 * **TypeScript.** The same in `EpConnection.ts` and `Instance.ts`; steps 1 to 5 run in one turn.
 * **Large tensors.** With `tensor-large.md` a client writes a tensor that does not fit one packet
   as a series of region writes. They are separate revisions and are not atomic.

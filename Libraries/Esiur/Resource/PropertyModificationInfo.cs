@@ -27,6 +27,24 @@ public struct PropertyModificationInfo
     public readonly TensorRegion Region;
 
     /// <summary>
+    /// The boxes a reattach wrote into the tensor at once (docs/tensor-reattach.md), for a
+    /// consumer that redraws only what changed; null otherwise. <see cref="Region"/> is null then.
+    /// </summary>
+    public readonly IReadOnlyList<TensorRegion> Regions;
+
+    /// <summary>
+    /// Where the region is, also when its elements were not sent; null for a whole value.
+    /// </summary>
+    public readonly int[] RegionOffset;
+
+    /// <summary>
+    /// Set on a proxy when the node sent the tensor, or the region, without its elements
+    /// (docs/tensor-large.md): the shape of what changed. The elements are read with
+    /// <c>GetRegion</c> or <c>LoadTensor</c>.
+    /// </summary>
+    public readonly TensorHead Head;
+
+    /// <summary>
     /// The age the property had before a region update: the revision the region builds on. A
     /// receiver applies the region only to a copy of that age. Zero for a whole-value
     /// modification, and for a property that was never modified before.
@@ -53,7 +71,10 @@ public struct PropertyModificationInfo
         ResourceCursor cursor,
         DateTime recordedAt,
         TensorRegion region,
-        ulong baseAge = 0)
+        ulong baseAge = 0,
+        int[] regionOffset = null,
+        IReadOnlyList<TensorRegion> regions = null,
+        TensorHead head = null)
     {
         Resource = resource;
         PropertyDef = propertyDef;
@@ -62,8 +83,12 @@ public struct PropertyModificationInfo
         RecordedAt = recordedAt;
         Value = value;
         Region = region;
-        BaseAge = region != null ? baseAge : 0;
-        SharedPacket = SharedPropertyPacket.For(resource, propertyDef, value, region, cursor, recordedAt, BaseAge);
+        Regions = regions;
+        Head = head;
+        RegionOffset = region != null ? region.OffsetArray : head != null ? regionOffset : null;
+        BaseAge = RegionOffset != null ? baseAge : 0;
+        SharedPacket = SharedPropertyPacket.For(
+            resource, propertyDef, value, region, cursor, recordedAt, BaseAge, head, RegionOffset);
     }
 
     public PropertyModificationInfo(IResource resource, PropertyDef propertyDef, object value, ulong age)

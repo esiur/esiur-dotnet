@@ -35,7 +35,17 @@ public class EpResourceQueueItem
     public enum DistributedResourceQueueItemType
     {
         Propery,
-        Event
+        Event,
+        /// <summary>Something that has to happen in the order of the notifications.</summary>
+        Action
+    }
+
+    public Action Action { get; }
+
+    internal EpResourceQueueItem(Action action)
+    {
+        this.type = DistributedResourceQueueItemType.Action;
+        Action = action;
     }
 
     DistributedResourceQueueItemType type;

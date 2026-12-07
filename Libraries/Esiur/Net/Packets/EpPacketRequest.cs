@@ -12,6 +12,10 @@ namespace Esiur.Net.Packets
         Subscribe = 0x2,
         Unsubscribe = 0x3,
         QueryResourceJournal = 0x4,
+        /// <summary>Write a part of a tensor property; see docs/tensor-region-writes.md.</summary>
+        SetPropertyRegion = 0x5,
+        /// <summary>Read a part of a tensor property; see docs/tensor-large.md.</summary>
+        GetPropertyRegion = 0x6,
 
         // Request Inquire
         TypeDefIdsByNames = 0x8,

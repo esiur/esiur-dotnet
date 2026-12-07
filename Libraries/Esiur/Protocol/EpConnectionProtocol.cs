@@ -1049,7 +1049,11 @@ partial class EpConnection
 
             void EnqueueParsedProperty(ParsedTdu parsed)
             {
-                var value = Codec.ParseAsync(parsed, this, null);
+                // The value of a property notification is one of the positions where a tensor
+                // may arrive without its elements (docs/tensor-large.md).
+                var value = TensorHead.TryRead(parsed, out var tensorHead)
+                    ? tensorHead
+                    : Codec.ParseAsync(parsed, this, null);
                 if (value is AsyncReply asyncReply)
                 {
                     var item = new AsyncReply<EpResourceQueueItem>();
@@ -1232,13 +1236,19 @@ partial class EpConnection
                         // revision can fall between snapshot and subscription.
                         Unsubscribe(r);
                         Subscribe(r);
+
+                        // A tensor the peer's limits refuse travels as a head, so that the
+                        // resource attaches whatever it holds (docs/tensor-large.md).
+                        var values = r.Instance.Serialize();
+                        ApplyHeads(values);
+
                         SendReply(EpPacketReply.Completed, callback,
                             r.Instance.Definition.Id,
                             head.Generation.ToByteArray(),
                             head.Revision,
                             r.Instance.Link,
                             r.Instance.Hops,
-                            r.Instance.Serialize());
+                            values);
                         return true;
                     });
                 }
@@ -1265,10 +1275,14 @@ partial class EpConnection
         // resourceLinkOrId (string link, or uint id — a link is resolved by
         // query since a remote node's instance id is not permanent: the
         // resource may have been cleared from memory and recreated under a
-        // different id while the peer was disconnected), generation, revision
+        // different id while the peer was disconnected), generation, revision, and
+        // optionally the age of the proxy's copy of each property it lists
+        // (docs/tensor-reattach.md)
         var (valueOffset, valueSize, args) =
             DataDeserializer.LimitedCountListParser(tdu.Data, tdu.PayloadOffset,
-                                                    tdu.PayloadLength, Instance.Warehouse, 3);
+                                                    tdu.PayloadLength, Instance.Warehouse, 4);
+
+        var proxyAges = ReadProxyAges(args.Length > 3 ? args[3] : null);
 
         var requestedCursor = new ResourceCursor(
             new Guid((byte[])args[1]),
@@ -1319,17 +1333,63 @@ partial class EpConnection
                     // The resolved id comes first so the caller can detect and
                     // apply an id change. A generation change returns a full
                     // property snapshot because the old cursor is unrelated.
-                    SendReply(EpPacketReply.Completed, callback,
-                        r.Instance.Id,
-                        r.Instance.Definition.Id,
-                        head.Generation.ToByteArray(),
-                        head.Revision,
-                        r.Instance.Link,
-                        r.Instance.Hops,
-                        reset,
-                        reset
-                            ? r.Instance.SerializeMap()
-                            : r.Instance.SerializeAfter(requestedCursor.Revision, stale));
+                    Map<ushort, object> regions = null;
+                    long boxBytes = 0;
+
+                    // A box travels like a region notification: within the peer's allocation
+                    // limit, and all of them within a quarter of its packet limit.
+                    // The boxes of a property that is answered whole after all count for nothing.
+                    bool BoxFits(IReadOnlyList<long> boxes)
+                    {
+                        var allocation = Session?.RemoteMaximumAllocationSize ?? 0;
+                        var packet = Session?.RemoteMaximumPacketSize ?? 0;
+                        var total = boxBytes;
+
+                        foreach (var bytes in boxes)
+                        {
+                            if (allocation > 0 && (ulong)bytes > allocation)
+                                return false;
+
+                            total += bytes;
+                        }
+
+                        if (packet > 0 && (ulong)total > packet / 4)
+                            return false;
+
+                        boxBytes = total;
+                        return true;
+                    }
+
+                    var properties = reset
+                        ? r.Instance.SerializeMap()
+                        : r.Instance.SerializeDelta(requestedCursor.Revision, stale, proxyAges,
+                            MaximumRegionDeltaBoxes, BoxFits, out regions);
+
+                    var values = new List<PropertyValue>(properties.Values);
+                    ApplyHeads(values, boxBytes);
+
+                    // The ninth item is there only when a property is answered with regions.
+                    if (regions != null)
+                        SendReply(EpPacketReply.Completed, callback,
+                            r.Instance.Id,
+                            r.Instance.Definition.Id,
+                            head.Generation.ToByteArray(),
+                            head.Revision,
+                            r.Instance.Link,
+                            r.Instance.Hops,
+                            reset,
+                            properties,
+                            regions);
+                    else
+                        SendReply(EpPacketReply.Completed, callback,
+                            r.Instance.Id,
+                            r.Instance.Definition.Id,
+                            head.Generation.ToByteArray(),
+                            head.Revision,
+                            r.Instance.Link,
+                            r.Instance.Hops,
+                            reset,
+                            properties);
                     return true;
                 });
             }
@@ -4039,8 +4099,14 @@ partial class EpConnection
                                 _attachedResources[id] = new WeakReference<EpResource>(dr);
                                 // attached: no longer part of the in-flight wait-for graph.
                                 ClearResourceFetchNode(id);
-                                TryPublishDeliveredRoots();
-                                reply.Trigger(dr);
+
+                                // Tensors within the connection's bound are loaded before the
+                                // attach completes, so typed code finds them (docs/tensor-large.md).
+                                dr._LoadWanted().Then(_ =>
+                                {
+                                    TryPublishDeliveredRoots();
+                                    reply.Trigger(dr);
+                                }).Error(ex => reply.TriggerError(ex));
                             }).Error(ex => FailResourceAttachment(id, reply, ex));
                         };
 
@@ -4197,11 +4263,23 @@ partial class EpConnection
 
         var reply = new AsyncReply<EpResource>();
         ResourceAttachRequestCount++;
-        SendRequest(
-            EpPacketRequest.ReattachResource,
-            resourceLinkOrId,
-            cursor.Generation.ToByteArray(),
-            cursor.Revision).Then(result =>
+
+        // The age of each tensor this proxy holds, so that the node answers with the elements
+        // that changed and not with the tensor (docs/tensor-reattach.md).
+        var proxyAges = resource._ReattachAges(ReattachWithAges);
+
+        (proxyAges != null
+            ? SendRequest(
+                EpPacketRequest.ReattachResource,
+                resourceLinkOrId,
+                cursor.Generation.ToByteArray(),
+                cursor.Revision,
+                proxyAges)
+            : SendRequest(
+                EpPacketRequest.ReattachResource,
+                resourceLinkOrId,
+                cursor.Generation.ToByteArray(),
+                cursor.Revision)).Then(result =>
         {
             if (result == null)
             {
@@ -4217,6 +4295,7 @@ partial class EpConnection
                 new Guid((byte[])args[2]),
                 Convert.ToUInt64(args[3]));
             var deltaData = (byte[])args[7];
+            var regionDeltas = args.Length > 8 ? args[8] : null;
             var sequence = new uint[] { resolvedId };
             var oldId = resource.ResourceInstanceId;
 
@@ -4258,7 +4337,7 @@ partial class EpConnection
                         // request that happens to share the reused oldId.
                     }
 
-                    if (!resource._Reattach(delta, remoteCursor))
+                    if (!resource._Reattach(delta, remoteCursor, regionDeltas))
                     {
                         // No prior state to merge into — perform a full attach instead.
                         _resourceRequests.Remove(resolvedId);

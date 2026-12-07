@@ -277,7 +277,7 @@ delivers any other, and until then a consumer sees the mirror without it.
 
 A reattach returns whole values, tensors included, so a mirror that is revalidated with a cursor
 downloads every tensor that was modified after it, whatever the size of the change. Regions on
-reattach are a separate design (`tensor-reattach.md`).
+reattach are a design of their own (`tensor-reattach.md`), which the libraries implement.
 
 ### Function calls
 

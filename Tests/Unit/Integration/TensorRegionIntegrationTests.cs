@@ -368,7 +368,7 @@ public class TensorRegionIntegrationTests
     }
 
     [Fact]
-    public async Task ARegionAfterAReconnectThatLeftTheCopyBehind_BringsTheWholeValue()
+    public async Task AReconnectThatLeftTheCopyBehind_IsRepairedByTheReattach()
     {
         var (cluster, node, remote) = await StartAsync();
         await using var _ = cluster;
@@ -407,8 +407,10 @@ public class TensorRegionIntegrationTests
         Assert.True(server.IsPropertyStale(node, index));
 
         // The connection is lost with the property still stale. The client has seen a revision
-        // after the one it missed, so what it is sent when it attaches again, the properties
-        // modified after its cursor, does not hold the tensor.
+        // after the one it missed, so its cursor says nothing is missing. The reattach names
+        // the age of the tensor itself, and the node answers with the row that changed since
+        // (docs/tensor-reattach.md, "A copy that is behind").
+        var before = BufferOf(Held(remote, index));
         server.Destroy();
 
         await WaitUntilAsync(() => !cluster.Connection.IsConnected, "the connection to drop");
@@ -417,15 +419,19 @@ public class TensorRegionIntegrationTests
         node.Counter = 6;
         await WaitUntilAsync(() => Holds(remote, counter, 6), "the attachment to be live again");
 
-        Assert.Equal(new float[] { 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0 }, Held(remote, index).ToArray());
-        Assert.True(remote.Instance.GetAge(index) < node.Instance!.GetAge(index));
+        Assert.Equal(new float[] { 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3 }, Held(remote, index).ToArray());
+        Assert.Equal(node.Instance!.GetAge(index), remote.Instance.GetAge(index));
 
-        // The next region names the revision it builds on, which the copy is not at.
+        // The row was written into the buffer the proxy already held: no whole value came.
+        Assert.Same(before, BufferOf(Held(remote, index)));
+
+        // The next region builds on the revision the copy is now at.
         node.FillRow(0, 9);
 
         await WaitUntilAsync(
-            () => remote.Instance.GetAge(index) == node.Instance.GetAge(index), "the whole value");
+            () => remote.Instance.GetAge(index) == node.Instance.GetAge(index), "the next region");
         Assert.Equal(new float[] { 9, 9, 9, 9, 2, 2, 2, 2, 3, 3, 3, 3 }, Held(remote, index).ToArray());
+        Assert.Same(before, BufferOf(Held(remote, index)));
     }
 
     // ---- slow subscribers ----------------------------------------------------------------

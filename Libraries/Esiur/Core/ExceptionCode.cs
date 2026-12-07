@@ -52,5 +52,6 @@ public enum ExceptionCode : ushort
     AttachmentLimitExceeded,
     AlreadyAttached,
     ConnectionLimitExceeded,
-    CursorExpired
+    CursorExpired,
+    RevisionConflict
 }

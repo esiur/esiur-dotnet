@@ -4,8 +4,9 @@ Status: implemented, not released. Steps 1 to 6 of "Phasing" (the benchmark, the
 tooling, region updates with their delivery, the journaling of regions, and the stores) are
 implemented in .NET and TypeScript; step 7 covers Python and Go: the tensor, the region update,
 protocol version 2 and the 16-bit member index; step 8, the release notes, is written; step 9 is
-four further proposals, in documents of their own. A breaking protocol change for the release after
-3.2. Applies to the .NET and TypeScript implementations, which must stay wire compatible. The Dart
+four further designs, in documents of their own, of which the three that change the wire are
+implemented as part of protocol version 2 and the fourth is a proposal. A breaking protocol change
+for the release after 3.2. Applies to the .NET and TypeScript implementations, which must stay wire compatible. The Dart
 library is not part of this release (see "Phasing").
 
 Names below are written in .NET style (`PascalCase`); the TypeScript library uses the same names in
@@ -218,9 +219,10 @@ library that indexes arrays with a signed 32-bit integer (.NET) refuses a value 
 
 The composer already knows the peer's limits and raises `RemoteParserLimitException` before sending
 a value the peer would refuse; a tensor follows the same path. A deployment that moves larger blocks
-raises the two limits on both sides. A tensor that cannot fit one packet is outside this design
-and is what `tensor-large.md` proposes; the workable pattern until then is a resource whose
-pull-stream function yields regions.
+raises the two limits on both sides. A tensor that does not fit the peer's limits as the state of
+a property is sent without its elements and read in parts; that is `tensor-large.md`. As an
+argument, a return value or an event argument it is still refused, and the workable pattern there
+is a resource that holds the tensor, or a pull-stream function that yields regions.
 
 ## Mapping
 
@@ -589,9 +591,10 @@ flush, as a whole value.
 
 The rule is kept per connection and ends with it. If a connection is lost while a property is
 stale, the proxy may already have seen a later revision of another member, so the reattach delta,
-the properties modified after its cursor, does not contain the stale one. The next region of that
-property names a `Base` the copy is not at, and the proxy takes the whole state then. A copy that
-is behind in this way stays behind until that next modification (open question 2).
+the properties modified after its cursor, does not contain the stale one. For a tensor the
+reattach closes this: the proxy names the age of each tensor it holds and the node answers by
+that age and not by the cursor (`tensor-reattach.md`). For a value of another type the copy stays
+behind until the property is next modified, unless the proxy names every age (open question 2).
 
 A slow subscriber therefore receives fewer and larger updates and never a wrong tensor. Requests and
 replies are not subject to the marks, so half of the socket bound stays available to them and a
@@ -1145,11 +1148,11 @@ The existing float-list vectors change with this release and are regenerated.
    esiur-ts, esiur-python and esiur-go), the parity matrix in
    `esiur-ts/docs/dotnet-parity-matrix.md`, and the tensor rules in `network-cache-interceptor.md`.
    The notes are written under "Unreleased"; no version number or date is set.
-9. Separate designs, each written as a proposal and none implemented: tensors beyond one packet
-   (`tensor-large.md`), regions on reattach (`tensor-reattach.md`), region writes from a client
-   (`tensor-region-writes.md`) and chunked tensor storage (`tensor-chunked-storage.md`). The first
-   three change the wire and are proposed together as protocol version 3; the fourth changes
-   only what a store writes.
+9. Separate designs: tensors beyond one packet (`tensor-large.md`), regions on reattach
+   (`tensor-reattach.md`), region writes from a client (`tensor-region-writes.md`) and chunked
+   tensor storage (`tensor-chunked-storage.md`). The first three change the wire. They are
+   implemented and are part of protocol version 2, so that the release that breaks compatibility
+   breaks it once. The fourth changes only what a store writes and is a proposal.
 
 ## Open questions
 
@@ -1162,9 +1165,11 @@ The existing float-list vectors change with this release and are regenerated.
    cursor", omits that property. `Base` keeps a region from being applied to such a copy and
    brings the whole value at the next region. Until the property is next modified, though, the
    copy is behind and nothing says so, for a tensor and for a value of any other type. The same gap
-   exists in 3.2 for any notification the socket dropped. Two ways to close it: the proxy sends
-   its per-property ages in the reattach and the node returns every property whose age differs, at
-   the price of a larger request; or the node keeps the stale set of a session across connections.
+   exists in 3.2 for any notification the socket dropped. Closed for tensors: the proxy sends the
+   age of every tensor it holds with the reattach, and the node answers by that age
+   (`tensor-reattach.md`). A connection can send the age of every property
+   (`ReattachWithAges`), which closes it for all types at the price of a larger request; whether
+   that should be the default is open.
 3. **Quantisation and provenance.** Scale, zero point and the identity of the model that produced
    the numbers are not part of the descriptor. Member annotations are covered by the TypeDef
    signature, so an annotation is the cheapest place for them. Is that sufficient, or do they belong

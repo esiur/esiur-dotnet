@@ -953,6 +953,12 @@ public static class DataSerializer
     }
 
     /// <summary>
+    /// Composes a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md).
+    /// </summary>
+    public static Tdu TensorHeadComposer(TensorHead head, EpConnection connection)
+        => Tdu.CreateTyped(head.Descriptor, 0, connection, out _);
+
+    /// <summary>
     /// Content of a <c>TypedList&lt;Float32&gt;</c> with a non-nullable element: the raw
     /// little-endian elements. Bit patterns are kept, so NaN and both infinities survive.
     /// </summary>

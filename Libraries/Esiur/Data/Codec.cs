@@ -553,6 +553,10 @@ public static class Codec
         {
             return DataSerializer.TensorComposer(valueOrSource, warehouse, connection);
         }
+        else if (valueOrSource is TensorHead tensorHead)
+        {
+            return DataSerializer.TensorHeadComposer(tensorHead, connection);
+        }
         else if (Tensor.IsRectangularArrayType(type))
         {
             // T[,] and T[,,] travel as tensors. The elements are copied once on the way; a

@@ -42,6 +42,36 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
   by bytes as well as by entries (`maximumBytesPerResource`, 64 MiB). `QueryResourceJournal` gains
   the argument `State` (`ResourceJournalQuery.State`): the whole value of one property as of a
   revision.
+- **Tensors beyond one packet** (`docs/tensor-large.md`). A tensor that the peer's limits refuse
+  no longer makes its resource impossible to attach, and its modifications are no longer lost to
+  that peer. As the state of a property it is sent as a *head*, the element type and the shape
+  without the elements, in an attach or reattach reply and in `PropertyModified` and
+  `PropertyRegionModified`. The proxy reads what it wants with the new request
+  `GetPropertyRegion` (0x6): `EpResource.GetRegion(name, offset, size)` reads a part,
+  `LoadTensor(name, progress)` loads the whole tensor in chunks while the node keeps changing it,
+  `UnloadTensor(name)` drops it and `GetTensorHead(name)` gives the shape. An unloaded property
+  reads as null. `EpConnection.MaximumTensorSize` (0 by default: nothing loads by itself),
+  `TensorChunkSize` (1 MiB) and `TensorFetchWindow` (4) are the receiver's settings;
+  `EpServer.InlineTensorLimit` makes a node send heads above a size whatever the peer allows.
+  `PropertyModificationInfo` gains `Head` and `RegionOffset`. As an argument, a return value or
+  an event argument a tensor above the limits is still refused.
+- **Region writes from a client** (`docs/tensor-region-writes.md`). `EpResource.SetRegion(name,
+  offset, value, baseAge)` sends a part of a tensor with the new request `SetPropertyRegion` (0x5)
+  and returns the revision the write was given. The node applies it and publishes it as a region
+  update to every subscriber, the writer included. A property accepts region writes only with
+  `[RegionWritable]`; a resource that implements `IRegionWriteHandler` sees each write first and
+  refuses it by throwing. With `baseAge` the write is conditional on the revision of the property
+  and loses with the new error code `RevisionConflict`. The permission and the rate control are
+  those of `SetProperty`.
+- **Regions on reattach** (`docs/tensor-reattach.md`). A proxy that reconnects names the age of
+  each tensor it holds, and the node answers with the elements that changed since and not with
+  the tensor. `Instance` keeps a log of the boxes that region updates touched
+  (`MaximumRegionLogEntries`, 64 per property; no elements). `ReattachResource` gains a fourth
+  argument and its reply a ninth item. A copy that was behind when the connection was lost is now
+  always repaired by the reattach; `EpConnection.ReattachWithAges` extends that to properties of
+  every type. `PropertyModificationInfo` gains `Regions`.
+- A request code the library does not know is answered with the error `NotSupported`. It was
+  left unanswered, and the caller waited for its timeout.
 - **Stores.** A stored tensor is its composed TDU (`tensor.Compose()`, `Tensor.Parse(byte[])`). A
   store can implement `IRegionStore` to receive regions; `Instance.ReadProperty` reads a value and
   its age together for a store that writes later. `Esiur.Stores.EntityCore` maps `Tensor<T>` to a
@@ -64,6 +94,8 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
   not C#.
 - Fix: a `ResourceJsonConverter` left every property of a generic type out of its output without
   notice; tensors and rectangular arrays are now written.
+- Fix: request arguments in which two neighbours have the same type (sent with a type
+  continuation) were not read.
 - Fix: an argument or a property value that the node cannot convert is answered with an execution
   error. The conversion ran outside the handler that reports failures, and the caller waited for
   its timeout.
@@ -94,6 +126,14 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
   clean shutdown a tensor that was changed by regions can be one flush interval old.
 - Code that kept a member index in a `byte` (a custom `IStore`, a tool that reads type
   definitions) takes a `ushort`.
+- A proxy property that declares a tensor can read as null while the node holds a tensor: the
+  tensor was above the limits this side advertised and came as a head. Before this release the
+  attach of such a resource failed. Call `LoadTensor`, read parts with `GetRegion`, or set
+  `EpConnection.MaximumTensorSize` so that tensors up to a size load before the attach completes.
+- A consumer of `PropertyModificationInfo` on a proxy can see a modification of a tensor property
+  whose `Value` is null (`Head` is then set).
+- A region write does not run the property's setter. Mark a property `[RegionWritable]` only when
+  nothing in the setter has to see the write, or implement `IRegionWriteHandler`.
 
 ## 3.2.0 (2026-11-10)
 

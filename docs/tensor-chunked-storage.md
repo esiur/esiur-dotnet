@@ -1,7 +1,7 @@
 # Chunked tensor storage
 
-Status: design proposal, not implemented. One of the four designs that `tensor-type.md` leaves to
-step 9 of its "Phasing". No wire change. Applies to `Esiur.Stores.MongoDB` first; the form is
+Status: design proposal, not implemented. One of the four designs of step 9 of the "Phasing" in
+`tensor-type.md`; the other three are implemented. No wire change. Applies to `Esiur.Stores.MongoDB` first; the form is
 written so that other stores, and the stores of the network cache, can use it.
 
 ## Why

@@ -46,7 +46,7 @@ using Esiur.Data.Types;
 namespace Esiur.Protocol;
 
 //[System.Runtime.InteropServices.ComVisible(true)]
-public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDynamicResource
+public partial class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDynamicResource
 {
 
     /// <summary>
@@ -249,7 +249,18 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         {
             Instance.SetAge((ushort)i, properties[i].Age);
             Instance.SetModificationDate((ushort)i, properties[i].Date);
-            this._properties[i] = properties[i].Value;
+
+            // A tensor the node sent without its elements reads as null until it is loaded
+            // (docs/tensor-large.md).
+            if (properties[i].Value is TensorHead head)
+            {
+                lock (_tensorSync)
+                    _heads[(ushort)i] = head;
+            }
+            else
+            {
+                this._properties[i] = properties[i].Value;
+            }
         }
 
         Instance.ObserveRemoteCursor(cursor, DateTime.MinValue);
@@ -277,7 +288,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     /// prior state to merge into), in which case the caller should perform a full attach.
     /// </summary>
     /// <param name="delta">Modified properties keyed by their property index.</param>
-    internal bool _Reattach(Map<ushort, PropertyValue> delta, ResourceCursor cursor)
+    internal bool _Reattach(Map<ushort, PropertyValue> delta, ResourceCursor cursor, object regions = null)
     {
         if (_properties == null || _events == null)
             return false; // no prior state — caller should perform a full attach instead.
@@ -292,8 +303,17 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
             Instance.SetAge(index, kv.Value.Age);
             Instance.SetModificationDate(index, kv.Value.Date);
-            _properties[index] = kv.Value.Value;
+            Instance.ForgetRegionLog(index);
+            TakeState(index, kv.Value.Value, out _, out _);
+
+            // A whole value is something later regions can build on again.
+            lock (_unsynchronized)
+                _unsynchronized.Remove(index);
         }
+
+        // The boxes of the tensors that changed in part (docs/tensor-reattach.md).
+        if (regions != null && !generationChanged)
+            ApplyRegionDeltas(regions, cursor);
 
         Instance.ObserveRemoteCursor(cursor, DateTime.MinValue);
         if (generationChanged)
@@ -311,6 +331,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         // subscribed and never resend the wire Subscribe request.
         _needsFullReattach = false;
         ReconcileAllSubscriptions();
+        RestartLoads();
         return true;
     }
 
@@ -921,7 +942,9 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         // The node validates before it sends, so this is a peer that broke its own declaration.
         // The update is dropped, the copy keeps its last valid value and revision, and the
         // node is asked for the whole state.
-        var mismatch = TruTensor.DescribeMismatch(pt?.ValueType, value);
+        var mismatch = value is TensorHead received
+            ? DescribeHeadMismatch(pt, received)
+            : TruTensor.DescribeMismatch(pt?.ValueType, value);
         if (mismatch != null)
         {
             Global.Log("EpResource:PropertyModified", LogType.Warning,
@@ -934,9 +957,13 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         lock (_unsynchronized)
             _unsynchronized.Remove(index);
 
-        _properties[index] = value;
-        Instance.ApplyRemotePropertyModification(pt, value, cursor, recordedAt);
-        DispatchListeners(_propertyListeners, index, value);
+        // A head ends a load in flight and starts a new one when the tensor is wanted.
+        var visible = TakeState(index, value, out var head, out var started);
+        Instance.ApplyRemotePropertyModification(pt, visible, cursor, recordedAt, head: head);
+        DispatchListeners(_propertyListeners, index, visible);
+
+        if (started != null)
+            Pump(started);
     }
 
     /// <summary>
@@ -969,25 +996,43 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
             return;
         }
 
-        var current = _properties[index] as Tensor;
+        // Three states (docs/tensor-large.md): loaded, where the tensor is the property's value;
+        // loading, where a buffer is being filled; and unloaded, where only the head is held.
+        TensorHead head;
+        TensorLoad load;
+
+        lock (_tensorSync)
+        {
+            _heads.TryGetValue(index, out head);
+            _loads.TryGetValue(index, out load);
+        }
+
+        var current = load?.Buffer ?? (head == null ? _properties[index] as Tensor : null);
         var elements = value as Tensor;
+        // A region that was too large to send: its shape, and no elements.
+        var regionHead = value as TensorHead;
         var heldAge = Instance.GetAge(index) ?? 0;
         string reason = null;
 
+        var shape = current != null ? current.ShapeArray : head?.ShapeArray;
+        var elementType = current?.ElementType ?? head?.ElementType;
+        var description = current != null ? current.ToString() : head?.ToString();
+
         // The region is a change to one revision of the tensor. A copy at another revision
         // has missed an update, whatever lost it, and the elements would land on old content.
+        // The check compares ages and not elements, so it is the same in all three states.
         if (cursor.Generation != Instance.Generation)
             reason = "belongs to another generation than the update";
         else if (heldAge != baseAge)
             reason = $"is at revision {heldAge} and the update builds on revision {baseAge}";
-        else if (current == null)
+        else if (shape == null)
             reason = "holds no tensor";
-        else if (elements == null)
-            reason = $"is {current} and the update carries no tensor";
-        else if (elements.ElementType != current.ElementType)
-            reason = $"is {current} and cannot take a region of {elements.ElementType}";
-        else if (!TensorRegion.Fits(current.ShapeArray, offset, elements.ShapeArray))
-            reason = $"is {current} and {TensorRegion.DescribeMissing(offset, elements.Shape)}";
+        else if (elements == null && regionHead == null)
+            reason = $"is {description} and the update carries no tensor";
+        else if ((elements?.ElementType ?? regionHead.ElementType) != elementType)
+            reason = $"is {description} and cannot take a region of {elements?.ElementType ?? regionHead.ElementType}";
+        else if (!TensorRegion.Fits(shape, offset, elements?.ShapeArray ?? regionHead.ShapeArray))
+            reason = $"is {description} and {TensorRegion.DescribeMissing(offset, elements?.ShapeArray ?? regionHead.ShapeArray)}";
 
         if (reason != null)
         {
@@ -997,14 +1042,48 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
             return;
         }
 
-        var region = new TensorRegion(offset, elements);
-        current.AssignRegion(region);
+        var region = elements != null ? new TensorRegion(offset, elements) : null;
+        TensorLoad fetch = null;
 
-        var replaced = current.WithSameBuffer();
+        if (current != null && region != null)
+        {
+            current.AssignRegion(region);
+        }
+        else if (current != null)
+        {
+            // The elements are fetched in chunks into the tensor held. Until they arrive the
+            // copy is behind in that box.
+            lock (_tensorSync)
+            {
+                if (load == null || !IsCurrent_NoLock(load))
+                    _loads[index] = load = new TensorLoad { Index = index, Buffer = current, Whole = false };
 
-        _properties[index] = replaced;
-        Instance.ApplyRemotePropertyModification(pt, replaced, cursor, recordedAt, region);
-        DispatchListeners(_propertyListeners, index, replaced);
+                foreach (var chunk in TensorChunks.Plan(offset, regionHead.ShapeArray, current.ElementSize, _connection.ChunkBytes))
+                    load.Pending.Enqueue(chunk);
+
+                load.TotalBytes += regionHead.ByteLength;
+                fetch = load;
+            }
+        }
+
+        object visible;
+
+        if (current != null && load == null)
+        {
+            // A new object over the same buffer, so that code comparing references sees a change.
+            visible = current.WithSameBuffer();
+            _properties[index] = visible;
+        }
+        else
+        {
+            visible = _properties[index];
+        }
+
+        Instance.ApplyRemotePropertyModification(pt, visible, cursor, recordedAt, region, offset, null, regionHead);
+        DispatchListeners(_propertyListeners, index, visible);
+
+        if (fetch != null)
+            Pump(fetch);
     }
 
     /// <summary>
@@ -1075,7 +1154,9 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
                 continue;
             }
 
-            var mismatch = TruTensor.DescribeMismatch(pt.ValueType, kv.Value.Value);
+            var mismatch = kv.Value.Value is TensorHead received
+                ? DescribeHeadMismatch(pt, received)
+                : TruTensor.DescribeMismatch(pt.ValueType, kv.Value.Value);
             if (mismatch != null)
             {
                 Global.Log("EpResource:Resynchronize", LogType.Warning,
@@ -1093,11 +1174,14 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
             if (!marked && sameGeneration && !Instance.IsNewerPropertyRevision(index, propertyCursor))
                 continue;
 
-            _properties[index] = kv.Value.Value;
+            var visible = TakeState(index, kv.Value.Value, out var head, out var started);
             Instance.SetAge(index, kv.Value.Age);
             Instance.SetModificationDate(index, kv.Value.Date);
-            Instance.ApplyRemotePropertyModification(pt, kv.Value.Value, propertyCursor, kv.Value.Date ?? DateTime.UtcNow);
-            DispatchListeners(_propertyListeners, index, kv.Value.Value);
+            Instance.ApplyRemotePropertyModification(pt, visible, propertyCursor, kv.Value.Date ?? DateTime.UtcNow, head: head);
+            DispatchListeners(_propertyListeners, index, visible);
+
+            if (started != null)
+                Pump(started);
         }
 
         Instance.ObserveRemoteCursor(cursor, DateTime.MinValue);
@@ -1254,7 +1338,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         var props = new PropertyValue[_properties.Length];
 
         for (var i = 0; i < _properties.Length; i++)
-            props[i] = new PropertyValue(_properties[i],
+            props[i] = new PropertyValue(GetResourceProperty((ushort)i),
                                         Instance.GetAge((ushort)i),
                                         Instance.GetModificationDate((ushort)i));
 
@@ -1267,7 +1351,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
         for (var i = 0; i < _properties.Length; i++)
             if (Instance.GetAge((ushort)i) > age)
-                rt.Add((ushort)i, new PropertyValue(_properties[i],
+                rt.Add((ushort)i, new PropertyValue(GetResourceProperty((ushort)i),
                                             Instance.GetAge((ushort)i),
                                             Instance.GetModificationDate((ushort)i)));
 
@@ -1278,10 +1362,19 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
 
 
+    /// <summary>
+    /// The state of a property as a relay passes it on: its value, or the head of a tensor
+    /// whose elements this proxy does not hold at the age it holds.
+    /// </summary>
     public object GetResourceProperty(ushort index)
     {
         if (index >= _properties.Length)
             return null;
+
+        lock (_tensorSync)
+            if (_heads.TryGetValue(index, out var head))
+                return head;
+
         return _properties[index];
     }
 
@@ -1313,7 +1406,9 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
                     {
                         // not really needed, server will always send property modified, 
                         // this only happens if the programmer forgot to emit in property setter
-                        _properties[index] = value;
+                        lock (_tensorSync)
+                            if (!_heads.ContainsKey(index) && !_loads.ContainsKey(index))
+                                _properties[index] = value;
                         reply.Trigger(null);
                     })
                     .Error(reply.TriggerError);

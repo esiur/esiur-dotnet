@@ -99,6 +99,13 @@ public class EpServer : NetworkServer<EpConnection>, IResource
     public bool RequireEncryption { get; set; }
 
     /// <summary>
+    /// A tensor of more bytes than this is sent to every peer as a head, without its elements,
+    /// whatever the peer allows (docs/tensor-large.md). 0, the default, leaves the decision to
+    /// the limits each peer advertises.
+    /// </summary>
+    public long InlineTensorLimit { get; set; }
+
+    /// <summary>
     /// Maximum time an incoming connection may spend authenticating, negotiating
     /// encryption, and completing required protected key rotation.
     /// </summary>

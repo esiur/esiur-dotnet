@@ -1,8 +1,8 @@
 # Regions on reattach
 
-Status: design proposal, not implemented. One of the four designs that `tensor-type.md` leaves to
-step 9 of its "Phasing". A wire change: it ships with protocol version 3 (see "Compatibility").
-Applies to the .NET and TypeScript libraries; Python and Go have no reattach yet.
+Status: implemented, not released. One of the four designs of step 9 of the "Phasing" in
+`tensor-type.md`. A wire change, and part of protocol version 2 (see "Compatibility"). Applies to
+the .NET and TypeScript libraries; Python and Go have no reattach yet.
 
 Names below are written in .NET style (`PascalCase`); the TypeScript library uses the same names in
 `camelCase`.
@@ -94,8 +94,10 @@ and a reattach across generations returns everything, as today.
 | 2 | Revision | `UInt64` | unchanged |
 | 3 | `Ages` | `TypedMap<UInt16, UInt64>` | optional: property index to the age of the proxy's copy |
 
-A proxy lists every property whose copy is a tensor. It may list others (see "A copy that is
-behind"). An index the type does not have is ignored.
+A proxy lists every property whose copy is a tensor, or the head of one (`tensor-large.md`). It
+may list others (see "A copy that is behind"). An index the type does not have is ignored. For a
+property whose copy it does not trust, because an update could not be applied to it, the proxy
+sends the largest `UInt64`: an age no node has, which rule 3 below answers with the whole value.
 
 ### Reply
 
@@ -147,8 +149,10 @@ The elements are copied inside the journal lock, as `ModifiedRegion` copies them
 age and the subscription that follows are of one moment: every later modification reaches the
 proxy as a notification with a `Base` it holds.
 
-The reply has to fit the peer's limits. Each box is checked like a region notification; a delta
-that does not fit is replaced by the whole value, which follows the rules it follows today.
+The reply has to fit the peer's limits. Each box has to be within the peer's allocation limit,
+and the boxes of one reply together within a quarter of its packet limit; a delta that does not
+fit is replaced by the whole value, which is sent as a head when it does not fit either
+(`tensor-large.md`).
 
 ### Proxy
 
@@ -156,8 +160,9 @@ The proxy sends `Ages` for the properties whose copy is a tensor, with the age i
 each. On the reply, for each entry of `Regions`:
 
 1. If `Base` is not the age it holds for the property, or its copy is not a tensor every box fits
-   into, the delta is discarded and the property is taken whole, by a detach and attach of the
-   resource. A correct node never causes this; it is the check that keeps a wrong delta out.
+   into, the delta is discarded and the property is taken whole, by the request for the whole
+   state that a region notification that does not fit uses. A correct node never causes this; it
+   is the check that keeps a wrong delta out.
 2. Otherwise every box is written into the copy, and the age and date of the property become those
    of the delta.
 3. One modification is raised for the property, with the whole value. `PropertyModificationInfo`
@@ -208,19 +213,25 @@ restored after the node restarted is in another generation and is reset, as befo
 
 ## Compatibility
 
-* The fourth argument and the ninth reply item are additions. A node of protocol version 2 reads
-  three arguments and ignores the rest in .NET; esiur-ts has to be checked for the same. The design
-  does not rely on it: it ships with protocol version 3, together with
-  `tensor-region-writes.md` and `tensor-large.md`, so both ends know the argument.
+* The fourth argument and the ninth reply item are part of protocol version 2, like
+  `tensor-region-writes.md` and `tensor-large.md`, so both ends of a connection know them.
 * A node that receives no `Ages` answers exactly as today.
 * Nothing changes in a type definition, so no signature changes.
 
 ## Implementation notes
 
-* **.NET.** The log is a small class beside `ages` and `modificationDates` in `Instance`, written
-  under the journal lock by `ModifiedRegion` and `EmitModification`. `SerializeAfter` gains the
-  ages and returns the two maps. The handler is `EpRequestReattachResource`; the proxy side is where
-  `EpResource` applies a reattach reply, and it reuses `Tensor.AssignRegion`.
+* **.NET.** The log is `RegionLog`, kept by `Instance` beside `ages` and `modificationDates` and
+  written under the journal lock by `ModifiedRegion` and `EmitModification`.
+  `Instance.SerializeDelta` takes the ages and returns the two maps. The handler is
+  `EpRequestReattachResource`; the proxy side is `EpResource`, which reuses `Tensor.AssignRegion`.
+* **The rules of the log are exact,** so that every library keeps the same log for the same
+  modifications. Adding a box: every box inside the new one is dropped; if a box contains the new
+  one, that box is taken in its place; the result is appended with the new revision. Above the
+  maximum, the two oldest boxes are replaced by their bounding box with the later revision, which
+  absorbs every box it contains (taking the latest of their revisions) and is put back in
+  revision order. Reducing for a reply: while there are more than the maximum, the pair whose
+  bounding box has the fewest elements is merged, the first such pair in list order; then the
+  whole value is sent when the boxes hold more than half of the elements of the tensor.
 * **TypeScript.** The same in `Instance.ts` and `EpConnection.ts`. A node there has no lock; the
   log is written and read in one turn.
 * A dynamic resource (`IDynamicResource`) serializes its own delta and has no log; it follows

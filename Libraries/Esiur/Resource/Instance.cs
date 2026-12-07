@@ -48,6 +48,17 @@ public class Instance
 
 	List<ulong?> ages = new();
 	List<DateTime?> modificationDates = new();
+
+	// Where each tensor property changed since its last whole-value modification
+	// (docs/tensor-reattach.md). Nothing is kept for a property that never had a region update.
+	Dictionary<ushort, RegionLog> regionLogs;
+
+	/// <summary>
+	/// Boxes kept per tensor property for reattach deltas; 0 keeps none, and every reattach of
+	/// a modified tensor then transfers it whole.
+	/// </summary>
+	public int MaximumRegionLogEntries { get; set; } = 64;
+
 	private ulong instanceAge;
 	private Guid streamGeneration;
 	private readonly object journalSync = new();
@@ -248,6 +259,46 @@ public class Instance
 
 		ages = newAges;
 		modificationDates = newDates;
+
+		// The logs are keyed by the old indexes; without them a reattach sends whole values.
+		lock (journalSync)
+			regionLogs = null;
+	}
+
+	/// <summary>The change log of a property, or null when it has none. For diagnostics and tests.</summary>
+	public RegionLog GetRegionLog(ushort index)
+	{
+		lock (journalSync)
+			return regionLogs != null && regionLogs.TryGetValue(index, out var log) ? log : null;
+	}
+
+	// Both run inside the journal lock.
+	void LogRegion(ushort index, ulong baseAge, ulong revision, int[] offset, int[] size)
+	{
+		if (MaximumRegionLogEntries <= 0)
+		{
+			regionLogs?.Remove(index);
+			return;
+		}
+
+		regionLogs ??= new Dictionary<ushort, RegionLog>();
+
+		if (!regionLogs.TryGetValue(index, out var log))
+			regionLogs.Add(index, log = new RegionLog(baseAge));
+
+		log.Add(revision, offset, size, MaximumRegionLogEntries);
+	}
+
+	void ClearRegionLog(ushort index) => regionLogs?.Remove(index);
+
+	/// <summary>
+	/// Forgets the change log of a property whose value was replaced without a modification
+	/// being raised, as a reattach does: the log no longer leads to the value held.
+	/// </summary>
+	internal void ForgetRegionLog(ushort index)
+	{
+		lock (journalSync)
+			ClearRegionLog(index);
 	}
 
 	/// <summary>
@@ -573,6 +624,7 @@ public class Instance
 				ages[pt.Index] = cursor.Revision;
 				modificationDates[pt.Index] = now;
 				instanceModificationDate = now;
+				ClearRegionLog(pt.Index);
 
 				store.Modify(res, pt, value, cursor.Revision, now);
 				CommitJournal(res, new ResourceJournalEntry(
@@ -624,36 +676,277 @@ public class Instance
 					offset,
 					tensor != null ? tensor.CopyRegion(offset, size) : Tensor.CopyRegionOf(array, offset, size));
 
-				// The revision this region builds on. A receiver whose copy is at another
-				// revision has missed something and asks for the whole value.
-				var baseAge = ages[pt.Index] ?? 0;
-
-				var cursor = NextCursor();
-				var now = DateTime.UtcNow;
-
-				ages[pt.Index] = cursor.Revision;
-				modificationDates[pt.Index] = now;
-				instanceModificationDate = now;
-
-				// A store that can use the region is given it; any other writes the whole value.
-				if (store is IRegionStore regions)
-					regions.ModifyRegion(res, pt, region, value, cursor.Revision, now);
-				else
-					store.Modify(res, pt, value, cursor.Revision, now);
-
-				// The journal keeps the region. The whole value goes with it for a journal that
-				// holds nothing the region applies to, and is valid only during the call.
-				CommitJournal(res, new ResourceJournalEntry(
-					cursor,
-					now,
-					ResourceJournalEntryKind.PropertyRegionModified,
-					pt.Index,
-					region,
-					value), pt.Historical);
-
-				PropertyModified?.Invoke(new PropertyModificationInfo(res, pt, value, cursor, now, region, baseAge));
+				CommitRegion(res, pt, value, region);
 			}
 		}
+	}
+
+	// The tail of a region modification, inside the journal lock: the next revision, the change
+	// log, the store, the journal and the notification. The region is already separate from
+	// the tensor.
+	ulong CommitRegion(IResource res, PropertyDef pt, object value, TensorRegion region)
+	{
+		// The revision this region builds on. A receiver whose copy is at another
+		// revision has missed something and asks for the whole value.
+		var baseAge = ages[pt.Index] ?? 0;
+
+		var cursor = NextCursor();
+		var now = DateTime.UtcNow;
+
+		ages[pt.Index] = cursor.Revision;
+		modificationDates[pt.Index] = now;
+		instanceModificationDate = now;
+		LogRegion(pt.Index, baseAge, cursor.Revision, region.OffsetArray, region.Value.ShapeArray);
+
+		// A store that can use the region is given it; any other writes the whole value.
+		if (store is IRegionStore regions)
+			regions.ModifyRegion(res, pt, region, value, cursor.Revision, now);
+		else
+			store.Modify(res, pt, value, cursor.Revision, now);
+
+		// The journal keeps the region. The whole value goes with it for a journal that
+		// holds nothing the region applies to, and is valid only during the call.
+		CommitJournal(res, new ResourceJournalEntry(
+			cursor,
+			now,
+			ResourceJournalEntryKind.PropertyRegionModified,
+			pt.Index,
+			region,
+			value), pt.Historical);
+
+		PropertyModified?.Invoke(new PropertyModificationInfo(res, pt, value, cursor, now, region, baseAge));
+
+		return cursor.Revision;
+	}
+
+	static string DescribeTensor(Tensor tensor, Array array)
+		=> tensor != null
+			? tensor.ToString()
+			: $"Tensor<{Tensor.GetElementIdentifier(array.GetType().GetElementType())}>{Tensor.FormatShape(ShapeOf(array))}";
+
+	/// <summary>
+	/// Applies a region write of a client (docs/tensor-region-writes.md): the checks, the
+	/// resource's own say, the elements and the modification are one unit under the journal
+	/// lock. Returns the revision the write was given.
+	/// </summary>
+	internal ulong WriteRegion(PropertyDef pt, int[] offset, Tensor elements, ulong? baseAge, EpConnection sender)
+	{
+		if (!resource.TryGetTarget(out var res))
+			throw new Exception("Resource no longer available.");
+
+		lock (journalSync)
+		{
+			if (!pt.RegionWritable)
+				throw new InvalidOperationException($"Property `{pt.Name}` does not accept region writes.");
+
+			TryGetPropertyValue(pt.Name, out var value);
+
+			var tensor = value as Tensor;
+			var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
+				? (Array)value
+				: null;
+
+			if (tensor == null && array == null)
+				throw new ArgumentException($"Property `{pt.Name}` holds no tensor to take a region of.");
+
+			var elementType = tensor != null
+				? tensor.ElementType
+				: Tensor.GetElementIdentifier(array.GetType().GetElementType());
+
+			if (elementType != elements.ElementType)
+				throw new ArgumentException(
+					$"Property `{pt.Name}` is {DescribeTensor(tensor, array)} and cannot take a region of Tensor<{elements.ElementType}>.");
+
+			var shape = tensor != null ? tensor.ShapeArray : ShapeOf(array);
+
+			if (!TensorRegion.Fits(shape, offset, elements.ShapeArray))
+				throw new ArgumentException(
+					$"Property `{pt.Name}` is {DescribeTensor(tensor, array)} " +
+					$"and {TensorRegion.DescribeMissing(offset, elements.ShapeArray)}.");
+
+			var current = ages[pt.Index] ?? 0;
+
+			if (baseAge.HasValue && baseAge.Value != current)
+				throw new AsyncException(ErrorType.Exception, (ushort)ExceptionCode.RevisionConflict,
+					$"Property `{pt.Name}` is at revision {current} and the write builds on revision {baseAge.Value}.");
+
+			var region = new TensorRegion(offset, elements);
+
+			// The resource sees the write before anything has changed.
+			(res as IRegionWriteHandler)?.RegionWriting(pt, region, sender);
+
+			if (tensor != null)
+				tensor.AssignRegion(region);
+			else
+				AssignRegionTo(array, region);
+
+			return CommitRegion(res, pt, value, region);
+		}
+	}
+
+	static void AssignRegionTo(Array array, TensorRegion region)
+	{
+		if (!array.GetType().GetElementType().IsPrimitive)
+			throw new ArgumentException("A region cannot be written into an array of this element type.");
+
+		var elementSize = region.Value.ElementSize;
+		var bytes = new byte[region.Value.ByteLength];
+		region.Value.CopyBytesTo(bytes);
+
+		if (!BitConverter.IsLittleEndian)
+			Tensor.SwapElements(bytes, elementSize);
+
+		var runs = new TensorRegion.Runs(ShapeOf(array), region.OffsetArray, region.Value.ShapeArray);
+
+		while (runs.MoveNext())
+			Buffer.BlockCopy(bytes, runs.RegionStart * elementSize, array, runs.WholeStart * elementSize,
+				runs.Count * elementSize);
+	}
+
+	/// <summary>
+	/// Copies a region out of a tensor property together with the age the property has, inside
+	/// the journal lock, and hands both to <paramref name="reader"/> before the lock is released
+	/// (docs/tensor-large.md, "Node: reading a region"). What the reader queues is therefore in
+	/// order with the notifications of the property.
+	/// </summary>
+	internal void ReadRegion(PropertyDef pt, int[] offset, int[] size, Action<ulong, Tensor> reader)
+	{
+		lock (journalSync)
+		{
+			TryGetPropertyValue(pt.Name, out var value);
+
+			var tensor = value as Tensor;
+			var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
+				? (Array)value
+				: null;
+
+			if (tensor == null && array == null)
+				throw new ArgumentException($"Property `{pt.Name}` holds no tensor to take a region of.");
+
+			var shape = tensor != null ? tensor.ShapeArray : ShapeOf(array);
+
+			if (!TensorRegion.Fits(shape, offset, size))
+				throw new ArgumentException(
+					$"Property `{pt.Name}` is {DescribeTensor(tensor, array)} " +
+					$"and {TensorRegion.DescribeMissing(offset, size)}.");
+
+			reader(
+				ages[pt.Index] ?? 0,
+				tensor != null ? tensor.CopyRegion(offset, size) : Tensor.CopyRegionOf(array, offset, size));
+		}
+	}
+
+	/// <summary>
+	/// The answer to a reattach (docs/tensor-reattach.md, "Node"). A property the proxy named
+	/// in <paramref name="proxyAges"/> is compared by its own age: nothing when the proxy is
+	/// current, the boxes that changed when the change log reaches back to the proxy's age,
+	/// and the whole value otherwise. Any other property is sent whole when it was modified
+	/// after <paramref name="age"/> or is in <paramref name="always"/>. Runs inside the
+	/// journal lock of the caller.
+	/// </summary>
+	internal Map<ushort, PropertyValue> SerializeDelta(
+		ulong age,
+		ICollection<ushort> always,
+		IDictionary<ushort, ulong> proxyAges,
+		int maximumBoxes,
+		Func<IReadOnlyList<long>, bool> boxesFit,
+		out Map<ushort, object> regions)
+	{
+		regions = null;
+
+		if (proxyAges == null || proxyAges.Count == 0)
+			return SerializeAfter(age, always);
+
+		if (!resource.TryGetTarget(out var res))
+			throw new Exception("Resource no longer available.");
+
+		var dynamicResource = res as IDynamicResource;
+		var props = new Map<ushort, PropertyValue>();
+
+		if (dynamicResource != null)
+			foreach (var kv in SerializeAfter(age, always))
+				if (!proxyAges.ContainsKey(kv.Key))
+					props.Add(kv.Key, kv.Value);
+
+		foreach (var pt in definition.Properties)
+		{
+			var index = pt.Index;
+
+			if (index >= ages.Count)
+				continue;
+
+			object Value() => dynamicResource != null
+				? dynamicResource.GetResourceProperty(index)
+				: pt.PropertyInfo.GetValue(res, null);
+
+			if (!proxyAges.TryGetValue(index, out var proxyAge))
+			{
+				if (dynamicResource == null && (ages[index] > age || (always != null && always.Contains(index))))
+					props.Add(index, new PropertyValue(Value(), ages[index], modificationDates[index]));
+
+				continue;
+			}
+
+			var current = ages[index] ?? 0;
+
+			// The proxy has shown that its copy is current, whatever this connection skipped.
+			if (proxyAge == current)
+				continue;
+
+			var value = Value();
+
+			if (proxyAge < current && regionLogs != null && regionLogs.TryGetValue(index, out var log))
+			{
+				var tensor = value as Tensor;
+				var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
+					? (Array)value
+					: null;
+
+				var boxes = tensor != null || array != null
+					? log.Since(proxyAge, tensor != null ? tensor.ShapeArray : ShapeOf(array), maximumBoxes)
+					: null;
+
+				if (boxes != null)
+				{
+					// The boxes of one property are taken or left together, and are measured
+					// before any element is copied.
+					long elementSize = Tensor.GetElementSize(tensor != null
+						? tensor.ElementType
+						: Tensor.GetElementIdentifier(array.GetType().GetElementType()).Value);
+					var bytes = new long[boxes.Count];
+
+					for (var i = 0; i < bytes.Length; i++)
+					{
+						bytes[i] = elementSize;
+						foreach (var extent in boxes[i].Item2)
+							bytes[i] *= extent;
+					}
+
+					if (boxesFit == null || boxesFit(bytes))
+					{
+						var wire = new object[boxes.Count];
+
+						for (var i = 0; i < wire.Length; i++)
+						{
+							var (offset, size) = boxes[i];
+							var elements = tensor != null
+								? tensor.CopyRegion(offset, size)
+								: Tensor.CopyRegionOf(array, offset, size);
+
+							wire[i] = new object[] { SharedPropertyPacket.ToWire(offset), elements };
+						}
+
+						regions ??= new Map<ushort, object>();
+						regions.Add(index, new object[] { current, modificationDates[index], proxyAge, wire });
+						continue;
+					}
+				}
+			}
+
+			props.Add(index, new PropertyValue(value, ages[index], modificationDates[index]));
+		}
+
+		return props;
 	}
 
 	static int[] ShapeOf(Array array)
@@ -916,7 +1209,10 @@ public class Instance
 		object value,
 		ResourceCursor cursor,
 		DateTime recordedAt,
-		TensorRegion region = null)
+		TensorRegion region = null,
+		int[] regionOffset = null,
+		IReadOnlyList<TensorRegion> regions = null,
+		TensorHead head = null)
 	{
 		if (!resource.TryGetTarget(out var res))
 			return;
@@ -931,8 +1227,20 @@ public class Instance
 
 			ages[propertyDef.Index] = cursor.Revision;
 			modificationDates[propertyDef.Index] = recordedAt;
+
+			// A relay answers the reattach of its own subscribers from the same kind of log.
+			if (regions != null)
+				foreach (var box in regions)
+					LogRegion(propertyDef.Index, baseAge, cursor.Revision, box.OffsetArray, box.Value.ShapeArray);
+			else if (region != null)
+				LogRegion(propertyDef.Index, baseAge, cursor.Revision, region.OffsetArray, region.Value.ShapeArray);
+			else if (regionOffset != null && head != null)
+				LogRegion(propertyDef.Index, baseAge, cursor.Revision, regionOffset, head.ShapeArray);
+			else
+				ClearRegionLog(propertyDef.Index);
+
 			PropertyModified?.Invoke(new PropertyModificationInfo(
-				res, propertyDef, value, cursor, recordedAt, region, baseAge));
+				res, propertyDef, value, cursor, recordedAt, region, baseAge, regionOffset, regions, head));
 		}
 	}
 
