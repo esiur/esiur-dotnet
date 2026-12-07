@@ -1,0 +1,320 @@
+# Tensors beyond one packet
+
+Status: design proposal, not implemented. One of the four designs that `tensor-type.md` leaves to
+step 9 of its "Phasing". A wire change: it ships with protocol version 3 (see "Compatibility").
+Applies to the .NET and TypeScript libraries first.
+
+Names below are written in .NET style (`PascalCase`); the TypeScript library uses the same names in
+`camelCase`.
+
+## Why
+
+A tensor travels in one packet. It is bounded by the receiver's `MaximumAllocationSize` (4 MiB by
+default) and the packet by `MaximumPacketSize` (8 MiB). A value that passes either limit is not
+sent: the composer raises `RemoteParserLimitException` and the request or reply fails with
+`ParserLimitExceeded`.
+
+For a property that is worse than it sounds. The attach reply holds every property of the resource
+in one packet, so one tensor above the limit makes the **resource** impossible to attach, its
+other properties included. And a modification of such a property makes it unfit on every
+connection: no subscriber is told anything.
+
+Raising the limits on both sides is the answer `tensor-type.md` gives, and it stops working where
+the limits are there for a reason: a browser that must not be made to allocate 500 MiB by a peer, a
+gateway with a bounded receive buffer. The weights of a model, a volume, a large image are still
+state that a resource should be able to hold.
+
+The pieces are already there. A region is a part of a tensor that fits a packet, and a proxy
+already applies regions to a copy. What is missing is a way to say "the tensor is here, come and
+get it" and a request that reads a part.
+
+## Goals and non-goals
+
+Goals:
+
+* A resource with a tensor of any size attaches, and its other properties behave as always.
+* A client reads any part of a tensor property without holding the rest.
+* A client that wants the whole tensor loads it in pieces, at its own pace, and ends with a copy
+  that equals the node's at one revision, while the node keeps changing it.
+* No receiver allocates more than it agreed to. The agreement is local to the receiver.
+* Packets stay within the limits both sides advertise.
+
+Non-goals:
+
+* Fragmenting packets. The packet limit bounds what a peer buffers; a continuation mechanism
+  would remove that bound for every value. This design moves a large tensor as many ordinary
+  packets.
+* Large tensors as function arguments, return values or event arguments. A function that
+  produces one returns a resource that holds it, or is a pull stream of regions.
+* Sending a large tensor from a client in one operation. A client changes one by region writes
+  (`tensor-region-writes.md`).
+* Large values that are not tensors.
+
+## Concepts
+
+**Head.** A tensor value without its elements: the element type and the shape. It stands for a
+tensor the receiver may fetch.
+
+**Inline.** A tensor sent with its elements, as today.
+
+**Unloaded, loading, loaded.** The states of a tensor property on a proxy. `Loaded` is what every
+tensor property is today.
+
+**Chunk.** A region the proxy asks for while loading. It is a region like any other.
+
+## Wire
+
+### Head
+
+A head is a tensor TDU with a fixed shape whose content is empty although the shape is not:
+descriptor and no elements. Today that is the parse error "content length disagrees with the
+shape". A tensor with a size of 0 has no elements and is never a head.
+
+A head is valid in four positions, all of them the state of a property:
+
+* a property value in an attach reply;
+* a property value in a reattach reply, and the value of a box in a `RegionDelta`
+  (`tensor-reattach.md`);
+* the value of `PropertyModified`;
+* the value of `PropertyRegionModified`.
+
+Anywhere else (an argument, a return value, an event, an item of a list or a field of a record,
+a journal entry) it stays a parse error.
+
+### Request: `GetPropertyRegion` (0x6)
+
+In the invoke group, after `SetPropertyRegion` (0x5).
+
+| # | Argument | Type | Notes |
+|---|----------|------|-------|
+| 0 | `ResourceId` | `UInt32` | an attached resource |
+| 1 | `Index` | unsigned, fewest bytes | the property |
+| 2 | `Offset` | `TypedList<UInt32>` | one item per dimension |
+| 3 | `Size` | `TypedList<UInt32>` | one item per dimension |
+
+The reply is `Completed` with `[Age, Value]`: the age of the property (`UInt64`) when the elements
+were read, and the region as a tensor with a fixed shape. The value is never a head: a region that
+does not fit the peer's limits is an error (`ParserLimitExceeded`), and the client asks for less.
+
+Errors: `ResourceNotFound`, `PropertyNotFound`, the permission error of a property read, and as
+execution errors the two messages of `Instance.ModifiedRegion`:
+``Property `Weights` is Tensor<Float32>[2,3] and has no region of size [1,4] at offset [1,0].`` and
+``Property `Weights` holds no tensor to take a region of.``
+
+The request works on any tensor property, loaded or not, and needs the resource to be attached on
+the connection.
+
+## Semantics
+
+### Node: head or inline
+
+The node decides per value and per connection, from the limits the peer advertised:
+
+1. A tensor larger than the peer's `MaximumAllocationSize` is a head.
+2. In an attach or reattach reply, if the reply would pass the peer's `MaximumPacketSize`, tensors
+   become heads, largest first, until it fits.
+3. A `PropertyModified` or `PropertyRegionModified` that would not fit is sent with a head.
+4. `EpServer.InlineTensorLimit` (unset by default) makes every tensor above it a head, for a node
+   that wants cheap attaches whatever the peers allow.
+
+A head has the same bytes on every connection, so a modification has at most two shared packets,
+the inline one and the head one, each composed on first use.
+
+With heads a property is never unfit: the recovering value of a stale property ("Slow subscribers"
+in `tensor-type.md`) is a head when the whole value does not fit, and a head always fits.
+
+### Node: reading a region
+
+`GetPropertyRegion` checks `GetProperty` on the member, as a journal query does. Then, inside the
+journal lock of the resource, it reads the age of the property, copies the region out and
+**queues the reply**. The lock is what makes the next section work:
+
+> A reply to `GetPropertyRegion` and the notifications of the same property are on the connection
+> in the order of their revisions. When a reply with age `A` arrives, every notification of the
+> property up to `A` has arrived before it and every later one arrives after it.
+
+A notification the slow-subscriber rule skipped is not an exception to this: the property is then
+stale on the connection and the next thing the proxy receives for it is a whole value or a head,
+which restarts the load (below).
+
+### Proxy: three states
+
+| State | The proxy holds | A region notification |
+|-------|-----------------|-----------------------|
+| `Unloaded` | the head and the age | the age advances; the elements are dropped |
+| `Loading` | a buffer of the full shape, partly filled | written into the buffer |
+| `Loaded` | the tensor | written into the tensor, as today |
+
+A head makes the property `Unloaded`. Its value reads as null, `EpResource.GetTensorHead(name)`
+gives the element type and shape, and a modification is raised whose value is null. The `Base`
+check is the same in all three states, since it compares ages and not elements.
+
+**Loading.** The proxy allocates the buffer, splits the shape into chunks (below) and sends
+`GetPropertyRegion` for each, with at most `TensorFetchWindow` (4) requests outstanding. Then it
+does the simplest thing possible: it writes whatever arrives, in the order it arrives.
+
+* A chunk is written into the buffer.
+* A region notification that passes the `Base` check is written into the buffer.
+
+By the ordering above a chunk contains every modification up to its age, and every modification
+after its age arrives later and is written over it. A notification that touches a part not yet
+fetched is written and later overwritten by a chunk that already contains it. When the last chunk
+is in, the buffer equals the node's tensor at the proxy's age of the property. The property
+becomes `Loaded` and one modification is raised with the whole value.
+
+Two checks keep a wrong copy out:
+
+* The `Age` of a chunk has to equal the age the proxy holds for the property. If it does not, a
+  notification was lost. The load is abandoned and the resource resynchronized, exactly as for a
+  region whose `Base` does not match.
+* Every load has a number. A whole value or a head for the property ends the current load: an
+  inline value makes the property `Loaded`, a head makes it `Unloaded` and, if the tensor is still
+  wanted, starts a new load. Replies to requests of an earlier load, successful or failed, are
+  dropped by that number.
+
+**A head in a region notification.** The region was too large to send. The proxy takes the
+revision, and for a `Loading` or `Loaded` property fetches the box in chunks into the tensor it
+has, under the same two checks. Until those chunks arrive the copy is behind in that box; the
+property is `Loading` and consumers are told when it is `Loaded` again.
+
+### Chunks
+
+A chunk is a box of at most `TensorChunkSize` bytes (1 MiB by default), never more than the
+smaller of the two peers' allocation limits and half of their packet limits. The shape is cut
+along the first dimension into slabs of whole rows; a single row that is still too large is cut
+along the second, and so on. Chunks are requested in row-major order.
+
+With the defaults a 400 MiB tensor is 400 requests, four at a time.
+
+### What loads
+
+Loading is the receiver's decision. Nothing about it is sent to the node, which serves regions to
+whoever is allowed to read the property.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `EpConnection.MaximumTensorSize` | 0 | A head up to this size is loaded without being asked for |
+| `EpConnection.TensorChunkSize` | 1 MiB | Target size of a chunk |
+| `EpConnection.TensorFetchWindow` | 4 | Outstanding chunk requests per connection |
+
+* With the default of 0 nothing loads by itself. A resource with a large tensor attaches at once
+  and the property is `Unloaded`. Before this design that attach failed.
+* With a bound, an attach completes when the tensors within the bound are loaded, so typed code
+  that reads the property after `Get` finds the tensor. A load that fails fails the attach. A
+  head that arrives later, for a modification, loads in the background, and the property keeps
+  its previous tensor until the new one is complete.
+* A head above the bound stays `Unloaded`.
+
+### Client
+
+```csharp
+var head = layer.GetTensorHead(nameof(Layer.Weights));       // null when the tensor is loaded
+
+// A part, without holding the rest. Works in every state.
+Tensor<float> rows = await layer.GetRegion<float>(nameof(Layer.Weights),
+                                                  new[] { 0, 0 }, new[] { 16, 768 });
+
+// The whole, whatever MaximumTensorSize says. Progress in bytes.
+Tensor<float> all = await layer.LoadTensor<float>(nameof(Layer.Weights), progress);
+```
+
+* `GetRegion` is `GetPropertyRegion`. On a `Loaded` property it is answered from the copy, with no
+  request. Its result is the caller's own tensor. TypeScript: `resource.getRegion(name, offset,
+  size)` and `resource.loadTensor(name, { onProgress })`.
+* `LoadTensor` makes the property `Loaded` and keeps it so: later heads for it load too. It can
+  be cancelled, which returns the property to `Unloaded`.
+* `UnloadTensor(name)` drops the copy and returns to `Unloaded`.
+* A consumer that works on an `Unloaded` property subscribes to its modifications: each carries
+  the `Region` that changed, with no elements, and it calls `GetRegion` for what it shows.
+
+A .NET `Tensor<T>` is indexed by `int`, so a tensor of more than 2^31 - 1 elements cannot be
+`Loaded` there. `GetRegion` still reads it.
+
+### Relays
+
+A relaying proxy sends its own subscribers a head for a property it holds `Unloaded`, and answers
+their `GetPropertyRegion` by forwarding it to the origin. The ordering guarantee has to hold on
+each hop: the relay queues the forwarded reply and the forwarded notifications in the order it
+received them. For a `Loaded` property it answers from its copy, under the lock, like a node.
+
+## Node side
+
+Nothing changes in the API: a resource holds a `Tensor<T>` of any size the process can allocate
+and calls `ModifiedRegion`.
+
+`ModifiedRegion` copies the region for the notifications and the journal. For a region that every
+connection will receive as a head, and that the journal would discard as larger than its byte
+bound, the copy is wasted, so it is made on first use.
+
+The journal is unchanged: a whole value or a region above `maximumBytesPerResource` is not
+retained, and a journal reply or a state query that does not fit the peer fails with
+`ParserLimitExceeded`. A journal of large tensors is not part of this design.
+
+## Network cache
+
+A property that is `Unloaded` is left out of the mirror, which is then `partial`, like an excluded
+tensor (`network-cache-interceptor.md`, "Tensor properties"). A `Loaded` one is mirrored if the
+policy and `maxEntryBytes` allow it, and should be stored in chunks
+(`tensor-chunked-storage.md`).
+
+## Compatibility
+
+* A head is an encoding a version 2 peer rejects, and `GetPropertyRegion` is a request it does
+  not answer. The design ships with protocol version 3, together with `tensor-reattach.md` and
+  `tensor-region-writes.md`.
+* Within version 3 nothing is negotiated: every peer reads a head, and whether it then loads is
+  its own setting.
+* A deployment that raised its limits to move large tensors inline keeps working. Tensors that fit
+  the peer's limits are inline as before.
+* No type definition changes, so no signature changes.
+
+## Implementation notes
+
+* **.NET.** The parser accepts a head only when the caller says the position allows one, so the
+  four positions pass a flag and everything else keeps the error. `EpRequestGetPropertyRegion`
+  sends its reply inside `SynchronizeJournal`, as the attach handler does. The proxy state is
+  beside the property ages in `EpResource`; a load is a small class that owns the buffer, the
+  chunk list and its number.
+* **TypeScript.** A node reads the region and queues the reply in one turn, which is the same
+  ordering guarantee. A browser allocates the buffer as one typed array; a failed allocation
+  fails the load with the size in the message.
+* **Encryption and compression** work per packet and need nothing.
+
+## Conformance
+
+`tensor-v1.json` gains `heads` (head TDUs of each element type, and packets of the four
+positions with a head), `headRejects` (a head as an argument, in a list, in a journal entry),
+`regionReads` (request and reply packets) and `chunkPlans` (a shape, the limits, and the chunks
+every library must produce for them).
+
+Tests, in each library and across them:
+
+* a resource with a tensor above the peer's limits attaches, and its other properties are there;
+* a load while the node writes regions at random ends with a copy equal to the node's tensor, for
+  many seeds;
+* a whole value and a head arriving during a load;
+* a chunk whose age does not match abandons the load and resynchronizes;
+* `GetRegion` on an unloaded property, and the two refusals;
+* a head through a relay.
+
+The benchmark of `tensor-type.md` gains a 256 MiB load over loopback and over a 100 Mbit link, with
+the node idle and with the node writing, against the same bytes sent inline with raised limits.
+
+## Open questions
+
+1. **What changed since.** A head for a property the proxy already has loaded (a stale flush, a
+   region too large) makes it fetch everything, or the whole box. With the change log of
+   `tensor-reattach.md`, `GetPropertyRegion` could take an age and answer with the boxes changed
+   since.
+2. **The default of `MaximumTensorSize`.** 0 is safe and surprises typed code, which finds null
+   where it declared a tensor. Any other default lets a peer make a client download that much on
+   an attach.
+3. **Creating a large tensor from a client.** A client can write regions into a tensor the node
+   holds. It cannot give a property a new large tensor. A `SetProperty` with a head ("allocate
+   this shape, zeroed") followed by region writes would do it, without atomicity.
+4. **Arguments and return values.** A function that takes or returns a large tensor has to be
+   written as a stream of regions or around a resource. A general form would be a head in an
+   argument together with a temporary resource that serves its regions.
+5. **Compression.** Chunks of weights compress poorly and chunks of sparse data very well. A
+   per-chunk codec is cheap to add to `GetPropertyRegion` and costs a negotiation the protocol
+   has avoided so far.

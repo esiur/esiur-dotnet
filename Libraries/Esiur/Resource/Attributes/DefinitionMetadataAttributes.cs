@@ -157,7 +157,7 @@ public sealed class WarningAttribute : Attribute
     AllowMultiple = false, Inherited = true)]
 public sealed class RelatedMembersAttribute : Attribute
 {
-    public byte[] Indexes { get; }
+    public ushort[] Indexes { get; }
 
-    public RelatedMembersAttribute(params byte[] indexes) => Indexes = indexes;
+    public RelatedMembersAttribute(params ushort[] indexes) => Indexes = indexes;
 }

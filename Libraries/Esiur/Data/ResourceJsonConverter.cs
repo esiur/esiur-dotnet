@@ -54,12 +54,20 @@ class ResourceJsonConverter : JsonConverter<IResource>
         foreach (var pt in resource.Instance.Definition.Properties)
         {
             var rt = pt.PropertyInfo.GetValue(resource, null);
-            if (rt != null && rt.GetType().IsGenericType)
+
+            // A rectangular array is a tensor to every peer, and has no JSON form of its own.
+            if (rt is Array array && Tensor.IsRectangularArrayType(array.GetType()))
+                rt = Tensor.FromArray(array);
+
+            // Generic values other than tensors have no JSON form here and are left out.
+            if (rt != null && rt.GetType().IsGenericType && !(rt is Tensor))
                 continue;
 
             writer.WritePropertyName(options.PropertyNamingPolicy?.ConvertName(pt.Name) ?? pt.Name);
 
-            if (rt is IResource)
+            if (rt is Tensor tensor)
+                TensorJsonConverter.WriteTensor(writer, tensor);
+            else if (rt is IResource)
                 JsonSerializer.Serialize(writer, (IResource)rt, options);
             else
                 JsonSerializer.Serialize(writer, rt, options);

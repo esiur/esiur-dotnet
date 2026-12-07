@@ -10,9 +10,9 @@ namespace Esiur.Data.Types;
 /// </summary>
 internal sealed class TypeDefLayout
 {
-    internal Dictionary<string, byte> Properties { get; } = new();
-    internal Dictionary<string, byte> Functions { get; } = new();
-    internal Dictionary<string, byte> Events { get; } = new();
+    internal Dictionary<string, ushort> Properties { get; } = new();
+    internal Dictionary<string, ushort> Functions { get; } = new();
+    internal Dictionary<string, ushort> Events { get; } = new();
 
     internal static TypeDefLayout Of(TypeDef definition)
     {

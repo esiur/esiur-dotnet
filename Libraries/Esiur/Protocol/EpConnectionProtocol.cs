@@ -299,7 +299,7 @@ partial class EpConnection
 
     volatile int _callbackCounter = 0;
 
-    Dictionary<IResource, List<byte>> _subscriptions = new Dictionary<IResource, List<byte>>();
+    Dictionary<IResource, List<ushort>> _subscriptions = new Dictionary<IResource, List<ushort>>();
     readonly HashSet<uint> _peerAttachmentRequests = new HashSet<uint>();
 
     // resources might get attached by the client
@@ -603,12 +603,12 @@ partial class EpConnection
     }
 
 
-    internal AsyncReply SendSubscribeRequest(uint instanceId, byte index)
+    internal AsyncReply SendSubscribeRequest(uint instanceId, ushort index)
     {
         return SendSubscribeRequest(instanceId, index, new ResourceCursor(Guid.Empty, 0));
     }
 
-    internal AsyncReply SendSubscribeRequest(uint instanceId, byte index, ResourceCursor after)
+    internal AsyncReply SendSubscribeRequest(uint instanceId, ushort index, ResourceCursor after)
     {
         return SendRequest(
             EpPacketRequest.Subscribe,
@@ -618,13 +618,13 @@ partial class EpConnection
             after.Revision);
     }
 
-    internal AsyncReply SendUnsubscribeRequest(uint instanceId, byte index)
+    internal AsyncReply SendUnsubscribeRequest(uint instanceId, ushort index)
     {
         return SendRequest(EpPacketRequest.Unsubscribe, instanceId, index);
     }
 
 
-    public AsyncReply StaticCall(ulong typeId, byte index, object parameters)
+    public AsyncReply StaticCall(ulong typeId, ushort index, object parameters)
     {
         return SendRequest(EpPacketRequest.StaticCall, typeId, index, parameters);
     }
@@ -642,13 +642,13 @@ partial class EpConnection
     }
 
     /// <summary>Static call by type and function name; the index is resolved on the node's current definition.</summary>
-    public AsyncReply StaticCallByName(string typeName, string functionName, byte generatedIndex, object parameters)
+    public AsyncReply StaticCallByName(string typeName, string functionName, ushort generatedIndex, object parameters)
     {
         var definition = CachedTypeDefByName(typeName, functionName);
         return StaticCall(definition.Id, EpMemberBinding.Function(definition, functionName, generatedIndex), parameters);
     }
 
-    public AsyncStreamReply<T> StaticStreamCallByName<T>(string typeName, string functionName, byte generatedIndex,
+    public AsyncStreamReply<T> StaticStreamCallByName<T>(string typeName, string functionName, ushort generatedIndex,
         object parameters, StreamMode streamMode)
     {
         var definition = CachedTypeDefByName(typeName, functionName);
@@ -656,12 +656,12 @@ partial class EpConnection
             parameters, streamMode);
     }
 
-    public AsyncStreamReply<T> StaticStreamCall<T>(ulong typeId, byte index, object parameters, StreamMode streamMode)
+    public AsyncStreamReply<T> StaticStreamCall<T>(ulong typeId, ushort index, object parameters, StreamMode streamMode)
     {
         return SendStreamRequest<T>(streamMode, EpPacketRequest.StaticCall, typeId, index, parameters);
     }
 
-    public AsyncStreamReply StaticStreamCall(ulong typeId, byte index, object parameters, StreamMode streamMode)
+    public AsyncStreamReply StaticStreamCall(ulong typeId, ushort index, object parameters, StreamMode streamMode)
     {
         return SendStreamRequest(streamMode, EpPacketRequest.StaticCall, typeId, index, parameters);
     }
@@ -681,22 +681,22 @@ partial class EpConnection
         return SendRequest(EpPacketRequest.ProcedureCall, procedureCall, parameters);
     }
 
-    internal AsyncReply SendInvoke(uint instanceId, byte index, object parameters)
+    internal AsyncReply SendInvoke(uint instanceId, ushort index, object parameters)
     {
         return SendRequest(EpPacketRequest.InvokeFunction, instanceId, index, parameters);
     }
 
-    internal AsyncStreamReply SendStreamInvoke(uint instanceId, byte index, object parameters, StreamMode streamMode)
+    internal AsyncStreamReply SendStreamInvoke(uint instanceId, ushort index, object parameters, StreamMode streamMode)
     {
         return SendStreamRequest(streamMode, EpPacketRequest.InvokeFunction, instanceId, index, parameters);
     }
 
-    internal AsyncStreamReply<T> SendStreamInvoke<T>(uint instanceId, byte index, object parameters, StreamMode streamMode)
+    internal AsyncStreamReply<T> SendStreamInvoke<T>(uint instanceId, ushort index, object parameters, StreamMode streamMode)
     {
         return SendStreamRequest<T>(streamMode, EpPacketRequest.InvokeFunction, instanceId, index, parameters);
     }
 
-    internal AsyncReply SendSetProperty(uint instanceId, byte index, object value)
+    internal AsyncReply SendSetProperty(uint instanceId, ushort index, object value)
     {
         return SendRequest(EpPacketRequest.SetProperty, instanceId, index, value);
     }
@@ -1025,16 +1025,21 @@ partial class EpConnection
 
     }
 
-    void EpNotificationPropertyModified(PlainTdu tdu)
+    void EpNotificationPropertyModified(PlainTdu tdu, bool region = false)
     {
         // resourceId, generation, revision, recordedAt, index, value
+        // A region update has the age it builds on and the offset of the region before the
+        // value; the rest is shared, and so is the place in the ordered queue
+        // (docs/tensor-type.md, "Region updates").
         var (valueOffset, valueSize, args) =
-            DataDeserializer.LimitedCountListParser(tdu.Data, tdu.PayloadOffset, tdu.PayloadLength, Instance.Warehouse, 5);
+            DataDeserializer.LimitedCountListParser(tdu.Data, tdu.PayloadOffset, tdu.PayloadLength, Instance.Warehouse, region ? 7u : 5u);
 
         var rid = Convert.ToUInt32(args[0]);
         var cursor = new ResourceCursor(new Guid((byte[])args[1]), Convert.ToUInt64(args[2]));
         var recordedAt = ((DateTime)args[3]).ToUniversalTime();
-        var index = Convert.ToByte(args[4]);
+        var index = Convert.ToUInt16(args[4]);
+        var regionBase = region ? ReadRegionBase(args.Length > 5 ? args[5] : null) : 0;
+        var regionOffset = region ? ReadRegionOffset(args.Length > 6 ? args[6] : null) : null;
 
         FetchResource(rid, null).Then(r =>
         {
@@ -1054,14 +1059,14 @@ partial class EpConnection
                     {
                         item.Trigger(new EpResourceQueueItem((EpResource)r,
                                                         EpResourceQueueItem.DistributedResourceQueueItemType.Propery,
-                                                        result, index, cursor, recordedAt));
+                                                        result, index, cursor, recordedAt, regionOffset, regionBase));
                     });
                 }
                 else
                 {
                     _queue.Add(new AsyncReply<EpResourceQueueItem>(new EpResourceQueueItem((EpResource)r,
                                                     EpResourceQueueItem.DistributedResourceQueueItemType.Propery,
-                                                    value, index, cursor, recordedAt)), hasResource: false);
+                                                    value, index, cursor, recordedAt, regionOffset, regionBase)), hasResource: false);
                 }
             }
 
@@ -1087,6 +1092,51 @@ partial class EpConnection
     }
 
 
+    // A base that is missing or not a number matches no age, so the update is discarded like
+    // one that builds on another revision.
+    static ulong ReadRegionBase(object value)
+    {
+        if (value == null || value is string)
+            return ulong.MaxValue;
+
+        try
+        {
+            return Convert.ToUInt64(value);
+        }
+        catch (Exception)
+        {
+            return ulong.MaxValue;
+        }
+    }
+
+    /// <summary>
+    /// The offset of a region as the receiver uses it. An offset that is not a list of numbers
+    /// an index can hold becomes one no tensor has a region at, so the update is discarded and
+    /// the resource reattached like any other region that does not fit.
+    /// </summary>
+    static int[] ReadRegionOffset(object value)
+    {
+        if (!(value is System.Collections.IEnumerable items) || value is string)
+            return new[] { -1 };
+
+        var offset = new List<int>();
+
+        foreach (var item in items)
+        {
+            try
+            {
+                var start = Convert.ToUInt64(item);
+                offset.Add(start > int.MaxValue ? -1 : (int)start);
+            }
+            catch (Exception)
+            {
+                offset.Add(-1);
+            }
+        }
+
+        return offset.ToArray();
+    }
+
     void EpNotificationEventOccurred(PlainTdu tdu)
     {
         // resourceId, generation, revision, recordedAt, index, value
@@ -1097,7 +1147,7 @@ partial class EpConnection
         var resourceId = Convert.ToUInt32(args[0]);
         var cursor = new ResourceCursor(new Guid((byte[])args[1]), Convert.ToUInt64(args[2]));
         var recordedAt = ((DateTime)args[3]).ToUniversalTime();
-        var index = Convert.ToByte(args[4]);
+        var index = Convert.ToUInt16(args[4]);
 
         FetchResource(resourceId, null).Then(r =>
         {
@@ -1235,7 +1285,7 @@ partial class EpConnection
 
             var resourceId = res.Instance.Id;
 
-            if (!TryBeginPeerAttachment(resourceId, out var exceptionCode, out var exceptionMessage))
+            if (!TryBeginPeerAttachment(resourceId, out var exceptionCode, out var exceptionMessage, reattach: true))
             {
                 SendError(ErrorType.Management, callback, (ushort)exceptionCode, exceptionMessage);
                 return;
@@ -1258,6 +1308,11 @@ partial class EpConnection
                 r.Instance.SynchronizeJournal(head =>
                 {
                     var reset = requestedCursor.Generation != head.Generation;
+
+                    // What this connection skipped for a slow peer is older than the peer's
+                    // cursor may be, so the delta has to name it.
+                    var stale = TakeStaleProperties(r);
+
                     Unsubscribe(r);
                     Subscribe(r);
 
@@ -1274,7 +1329,7 @@ partial class EpConnection
                         reset,
                         reset
                             ? r.Instance.SerializeMap()
-                            : r.Instance.SerializeAfter(requestedCursor.Revision));
+                            : r.Instance.SerializeAfter(requestedCursor.Revision, stale));
                     return true;
                 });
             }
@@ -1364,7 +1419,7 @@ partial class EpConnection
             var localTypeDef = typeDef as LocalTypeDef;
 
 
-            var props = (Map<byte, object>)((object[])args)[2];
+            var props = (Map<ushort, object>)((object[])args)[2];
             var attrs = (Map<string, object>)((object[])args)[3];
 
             // Get store
@@ -1937,7 +1992,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse, 2);
 
         var typeId = Convert.ToUInt64(args[0]);
-        var index = Convert.ToByte(args[1]);
+        var index = Convert.ToUInt16(args[1]);
 
         var typeDef = Instance.Warehouse.GetLocalTypeDefById(typeId);
 
@@ -2024,7 +2079,7 @@ partial class EpConnection
                                                                              tdu.PayloadLength, Instance.Warehouse, 2);
 
         var resourceId = Convert.ToUInt32(args[0]);
-        var index = Convert.ToByte(args[1]);
+        var index = Convert.ToUInt16(args[1]);
 
         Instance.Warehouse.GetById(resourceId).Then((r) =>
         {
@@ -2194,7 +2249,190 @@ partial class EpConnection
             () => InvokeFunctionCore(ft, callback, arguments, actionType, target));
     }
 
+    /// <summary>
+    /// Checks the tensors among the arguments of a call against the declared argument types.
+    /// <paramref name="arguments"/> is in any of the forms a call takes: a map by argument index,
+    /// an array in declaration order, or a single first argument. Returns the reason for the
+    /// first one that is not accepted, or null.
+    /// </summary>
+    internal static string DescribeArgumentMismatch(FunctionDef ft, object arguments)
+    {
+        var declared = ft?.Arguments;
+        if (declared == null || declared.Length == 0)
+            return null;
+
+        string Check(int index, object value)
+        {
+            if (index < 0 || index >= declared.Length)
+                return null;
+
+            var mismatch = TruTensor.DescribeMismatch(declared[index].Type, value);
+            return mismatch == null
+                ? null
+                : $"Argument `{declared[index].Name}` of `{ft.Name}` {mismatch}";
+        }
+
+        if (arguments is Map<byte, object> indexed)
+        {
+            foreach (var kv in indexed)
+            {
+                var mismatch = Check(kv.Key, kv.Value);
+                if (mismatch != null)
+                    return mismatch;
+            }
+
+            return null;
+        }
+
+        if (arguments is object[] array)
+        {
+            for (var i = 0; i < array.Length; i++)
+            {
+                var mismatch = Check(i, array[i]);
+                if (mismatch != null)
+                    return mismatch;
+            }
+
+            return null;
+        }
+
+        return Check(0, arguments);
+    }
+
+    /// <summary>
+    /// Gives the arguments of an outgoing call the form their declarations have on the wire (see
+    /// <see cref="TensorCaster.ConformToDeclared"/>). The caller's collection is left untouched:
+    /// a copy is made when an argument changes.
+    /// </summary>
+    internal static object ConformArguments(FunctionDef ft, object arguments)
+    {
+        var declared = ft?.Arguments;
+        if (declared == null || declared.Length == 0 || arguments == null)
+            return arguments;
+
+        object Conform(int index, object value)
+            => index >= 0 && index < declared.Length
+                ? TensorCaster.ConformToDeclared(declared[index].Type, value)
+                : value;
+
+        if (arguments is Map<byte, object> indexed)
+        {
+            Map<byte, object> copy = null;
+
+            foreach (var kv in indexed)
+            {
+                var conformed = Conform(kv.Key, kv.Value);
+
+                if (ReferenceEquals(conformed, kv.Value))
+                    continue;
+
+                if (copy == null)
+                {
+                    copy = new Map<byte, object>();
+                    foreach (var entry in indexed)
+                        copy[entry.Key] = entry.Value;
+                }
+
+                copy[kv.Key] = conformed;
+            }
+
+            return copy ?? arguments;
+        }
+
+        if (arguments is object[] array)
+        {
+            object[] copy = null;
+
+            for (var i = 0; i < array.Length; i++)
+            {
+                var conformed = Conform(i, array[i]);
+
+                if (ReferenceEquals(conformed, array[i]))
+                    continue;
+
+                copy ??= (object[])array.Clone();
+                copy[i] = conformed;
+            }
+
+            return copy ?? arguments;
+        }
+
+        return Conform(0, arguments);
+    }
+
+    /// <summary>
+    /// Answers a call with its result, or with an execution error when the result is a tensor
+    /// that the declared return type does not accept.
+    /// </summary>
+    void SendFunctionResult(FunctionDef ft, uint callback, object result)
+    {
+        var mismatch = TruTensor.DescribeMismatch(ft.ReturnType, result);
+
+        if (mismatch != null)
+        {
+            SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
+                $"Return value of `{ft.Name}` {mismatch}");
+            return;
+        }
+
+        SendReply(EpPacketReply.Completed, callback, result);
+    }
+
     void InvokeFunctionCore(FunctionDef ft, uint callback, object arguments, EpPacketRequest actionType, object target = null)
+    {
+        object[] args;
+        InvocationContext context;
+
+        try
+        {
+            args = BindArguments(ft, callback, arguments, out context);
+        }
+        catch (Exception ex)
+        {
+            // A value that does not convert to the declared type is the caller's mistake. It is
+            // answered like any other failure of the call, not left for the caller to time out.
+            SendError(
+                ErrorType.Exception,
+                callback,
+                (ushort)ExceptionCode.RuntimeException,
+                $"Cannot bind the arguments of `{ft.Name}`: {ex.Message}");
+            return;
+        }
+
+        // Arguments are bound by position, so the first ft.Arguments.Length entries of args line
+        // up with the declarations; a trailing connection or context is not among them.
+        var argumentMismatch = DescribeArgumentMismatch(ft, args);
+        if (argumentMismatch != null)
+        {
+            SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException, argumentMismatch);
+            return;
+        }
+
+        object rt;
+
+        context?.BindOperation(target as IResource, ft);
+
+        try
+        {
+            rt = ft.MethodInfo.Invoke(target, args);
+        }
+        catch (Exception ex)
+        {
+            var (code, msg) = SummerizeException(ex);
+            msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
+
+            SendError(ErrorType.Exception, callback, code, msg);
+            return;
+        }
+
+        CompleteFunctionCall(ft, callback, rt, context, target);
+    }
+
+    /// <summary>
+    /// Converts the arguments of a call, in any of the forms a call takes, to the parameter
+    /// types of the method, by position. Throws when a value does not convert.
+    /// </summary>
+    object[] BindArguments(FunctionDef ft, uint callback, object arguments, out InvocationContext context)
     {
 
         // cast arguments
@@ -2202,7 +2440,7 @@ partial class EpConnection
 
         object[] args = new object[pis.Length];
 
-        InvocationContext context = null;
+        context = null;
 
         if (pis.Length > 0)
         {
@@ -2320,23 +2558,11 @@ partial class EpConnection
             }
         }
 
-        object rt;
+        return args;
+    }
 
-        context?.BindOperation(target as IResource, ft);
-
-        try
-        {
-            rt = ft.MethodInfo.Invoke(target, args);
-        }
-        catch (Exception ex)
-        {
-            var (code, msg) = SummerizeException(ex);
-            msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
-
-            SendError(ErrorType.Exception, callback, code, msg);
-            return;
-        }
-
+    void CompleteFunctionCall(FunctionDef ft, uint callback, object rt, InvocationContext context, object target)
+    {
         if (ft.StreamMode != StreamMode.None)
         {
             context ??= new InvocationContext(this, callback);
@@ -2390,7 +2616,7 @@ partial class EpConnection
                 var res = t.GetType().GetProperty("Result").GetValue(t);
 #endif
 
-                SendReply(EpPacketReply.Completed, callback, res);
+                SendFunctionResult(ft, callback, res);
             });
 
         }
@@ -2401,7 +2627,7 @@ partial class EpConnection
                 if (context != null)
                     context.Ended = true;
 
-                SendReply(EpPacketReply.Completed, callback, res);
+                SendFunctionResult(ft, callback, res);
 
             }).Error(ex =>
             {
@@ -2423,7 +2649,7 @@ partial class EpConnection
             if (context != null)
                 context.Ended = true;
 
-            SendReply(EpPacketReply.Completed, callback, rt);
+            SendFunctionResult(ft, callback, rt);
         }
     }
 
@@ -2711,7 +2937,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse);
 
         var resourceId = Convert.ToUInt32(args[0]);
-        var index = Convert.ToByte(args[1]);
+        var index = Convert.ToUInt16(args[1]);
         var requestedCursor = args.Length >= 4
             ? new ResourceCursor(new Guid((byte[])args[2]), Convert.ToUInt64(args[3]))
             : new ResourceCursor(Guid.Empty, 0);
@@ -2862,7 +3088,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse);
 
         var resourceId = Convert.ToUInt32(args[0]);
-        var index = Convert.ToByte(args[1]);
+        var index = Convert.ToUInt16(args[1]);
 
         Instance.Warehouse.GetById(resourceId).Then((r) =>
         {
@@ -2929,13 +3155,19 @@ partial class EpConnection
     void EpRequestQueryResourceJournal(uint callback, PlainTdu tdu)
     {
         // resourceId, generation, afterRevision, throughRevision?, fromTime?,
-        // toTime?, kind?, memberIndex?, limit
+        // toTime?, kind?, memberIndex?, limit, state?
         var (_, _, args) = DataDeserializer.LimitedCountListParser(
             tdu.Data,
             tdu.PayloadOffset,
             tdu.PayloadLength,
             Instance.Warehouse,
-            9);
+            10);
+
+        if (args.Length < 9)
+        {
+            SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ParseError);
+            return;
+        }
 
         var resourceId = Convert.ToUInt32(args[0]);
         var query = new ResourceJournalQuery
@@ -2947,8 +3179,11 @@ partial class EpConnection
             Kind = args[6] == null
                 ? null
                 : (ResourceJournalEntryKind?)Convert.ToByte(args[6]),
-            MemberIndex = args[7] == null ? null : (byte?)Convert.ToByte(args[7]),
+            MemberIndex = args[7] == null ? null : (ushort?)Convert.ToUInt16(args[7]),
             Limit = Convert.ToInt32(args[8]),
+
+            // Absent means false.
+            State = args.Length > 9 && args[9] is bool state && state,
         };
 
         Instance.Warehouse.GetById(resourceId).Then(resource =>
@@ -2968,12 +3203,28 @@ partial class EpConnection
                 }
             }
 
-            var page = resource.Instance.QueryJournal(query);
+            ResourceJournalPage page;
+
+            try
+            {
+                page = resource.Instance.QueryJournal(query);
+            }
+            catch (Exception exception)
+            {
+                // A filter that is not one, a state of a property that keeps no history, or a
+                // store that failed: the peer is told why and the connection goes on.
+                SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.GeneralFailure, exception.Message);
+                return;
+            }
+
             var permitted = page.Entries.Where(entry =>
             {
                 MemberDef member;
                 ActionType action;
-                if (entry.Kind == ResourceJournalEntryKind.PropertyModified)
+
+                // Both property kinds are judged as the property; properties and events are
+                // numbered separately.
+                if (entry.Kind != ResourceJournalEntryKind.EventOccurred)
                 {
                     member = resource.Instance.Definition.GetPropertyDefByIndex(entry.MemberIndex);
                     action = ActionType.GetProperty;
@@ -2992,7 +3243,7 @@ partial class EpConnection
                 entry.RecordedAt,
                 (byte)entry.Kind,
                 entry.MemberIndex,
-                entry.Value,
+                JournalValueToWire(entry),
             }).ToArray();
 
             SendReply(EpPacketReply.Completed, callback,
@@ -3007,6 +3258,24 @@ partial class EpConnection
                 permitted);
         }).Error(exception =>
             SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.GeneralFailure, exception.Message));
+    }
+
+    // A region entry is sent as [Offset, Value], the two values the notification carries.
+    internal static object JournalValueToWire(ResourceJournalEntry entry)
+        => entry.Kind == ResourceJournalEntryKind.PropertyRegionModified && entry.Value is TensorRegion region
+            ? new object[] { SharedPropertyPacket.ToWire(region.OffsetArray), region.Value }
+            : entry.Value;
+
+    internal static object JournalValueFromWire(ResourceJournalEntryKind kind, object value)
+    {
+        if (kind != ResourceJournalEntryKind.PropertyRegionModified)
+            return value;
+
+        if (!(value is object[] pair) || pair.Length != 2 || !(pair[1] is Tensor elements))
+            throw new FormatException("A region entry holds an offset and a tensor.");
+
+        // An offset no tensor has a region at is refused by the region itself.
+        return new TensorRegion(ReadRegionOffset(pair[0]), elements);
     }
 
     /// <summary>Queries retained resource changes without changing live subscriptions.</summary>
@@ -3026,7 +3295,8 @@ partial class EpConnection
             query.ToTime,
             query.Kind.HasValue ? (object)(byte)query.Kind.Value : null,
             query.MemberIndex,
-            query.Limit).Then(result =>
+            query.Limit,
+            query.State).Then(result =>
         {
             try
             {
@@ -3034,12 +3304,13 @@ partial class EpConnection
                 var entries = ((object[])values[8]).Select(raw =>
                 {
                     var item = (object[])raw;
+                    var kind = (ResourceJournalEntryKind)Convert.ToByte(item[3]);
                     return new ResourceJournalEntry(
                         new ResourceCursor(new Guid((byte[])item[0]), Convert.ToUInt64(item[1])),
                         ((DateTime)item[2]).ToUniversalTime(),
-                        (ResourceJournalEntryKind)Convert.ToByte(item[3]),
-                        Convert.ToByte(item[4]),
-                        item[5]);
+                        kind,
+                        Convert.ToUInt16(item[4]),
+                        JournalValueFromWire(kind, item[5]));
                 }).ToArray();
 
                 reply.Trigger(new ResourceJournalPage(
@@ -3071,7 +3342,7 @@ partial class EpConnection
                                                                      tdu.PayloadLength, Instance.Warehouse, 2);
 
         var rid = Convert.ToUInt32(args[0]);
-        var index = Convert.ToByte(args[1]);
+        var index = Convert.ToUInt16(args[1]);
 
         // un hold the socket to send data immediately
         this.Socket.Unhold();
@@ -3106,6 +3377,19 @@ partial class EpConnection
                 return;
 
 
+            // A tensor that the declared property type does not accept is answered with an
+            // execution error naming the property (docs/tensor-type.md, "Shape validation").
+            bool RejectShape(object value)
+            {
+                var mismatch = TruTensor.DescribeMismatch(pt.ValueType, value);
+                if (mismatch == null)
+                    return false;
+
+                SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
+                    $"Property `{pt.Name}` {mismatch}");
+                return true;
+            }
+
             if (r is IDynamicResource dynamicResource)
             {
                 Codec.ParseAsync(tdu.Data, offset, this, null).Then(pr =>
@@ -3114,6 +3398,9 @@ partial class EpConnection
                     {
                         asyncReply.Then((value) =>
                         {
+                            if (RejectShape(value))
+                                return;
+
                             // propagation
                             ExecuteRateControlled(callback, rateControlDelay, () =>
                                 dynamicResource.SetResourcePropertyAsync(index, value).Then((x) =>
@@ -3127,6 +3414,9 @@ partial class EpConnection
                     }
                     else
                     {
+                        if (RejectShape(pr.Value))
+                            return;
+
                         // propagation
                         ExecuteRateControlled(callback, rateControlDelay, () =>
                             dynamicResource.SetResourcePropertyAsync(index, pr.Value).Then((x) =>
@@ -3165,20 +3455,25 @@ partial class EpConnection
                     {
                         asyncReply.Then((value) =>
                         {
+                            if (RejectShape(value))
+                                return;
+
                             ExecuteRateControlled(callback, rateControlDelay, () =>
                             {
-                                if (pi.PropertyType.IsGenericType && pi.PropertyType.GetGenericTypeDefinition()
-                                        == typeof(PropertyContext<>))
-                                {
-                                    value = Activator.CreateInstance(pi.PropertyType, this, value);
-                                }
-                                else
-                                {
-                                    value = RuntimeCaster.Cast(value, pi.PropertyType);
-                                }
-
                                 try
                                 {
+                                    // The conversion is inside the try: a value that does not convert is answered
+                                    // with an error like a setter that throws, not left for the caller to time out.
+                                    if (pi.PropertyType.IsGenericType && pi.PropertyType.GetGenericTypeDefinition()
+                                            == typeof(PropertyContext<>))
+                                    {
+                                        value = Activator.CreateInstance(pi.PropertyType, this, value);
+                                    }
+                                    else
+                                    {
+                                        value = RuntimeCaster.Cast(value, pi.PropertyType);
+                                    }
+
                                     pi.SetValue(r, value);
                                     SendReply(EpPacketReply.Completed, callback);
                                 }
@@ -3193,20 +3488,25 @@ partial class EpConnection
                     {
                         var value = pr.Value;
 
+                        if (RejectShape(value))
+                            return;
+
                         ExecuteRateControlled(callback, rateControlDelay, () =>
                         {
-                            if (pi.PropertyType.IsGenericType && pi.PropertyType.GetGenericTypeDefinition()
-                                    == typeof(PropertyContext<>))
-                            {
-                                value = Activator.CreateInstance(pi.PropertyType, this, value);
-                            }
-                            else
-                            {
-                                value = RuntimeCaster.Cast(value, pi.PropertyType);
-                            }
-
                             try
                             {
+                                // The conversion is inside the try: a value that does not convert is answered
+                                // with an error like a setter that throws, not left for the caller to time out.
+                                if (pi.PropertyType.IsGenericType && pi.PropertyType.GetGenericTypeDefinition()
+                                        == typeof(PropertyContext<>))
+                                {
+                                    value = Activator.CreateInstance(pi.PropertyType, this, value);
+                                }
+                                else
+                                {
+                                    value = RuntimeCaster.Cast(value, pi.PropertyType);
+                                }
+
                                 pi.SetValue(r, value);
                                 SendReply(EpPacketReply.Completed, callback);
                             }
@@ -3811,6 +4111,49 @@ partial class EpConnection
 
 
     /// <summary>
+    /// Asks the node for the whole state of a resource that is attached on this connection,
+    /// and merges it. A proxy does this when a notification cannot be applied to the value it
+    /// holds, so that it never guesses (docs/tensor-type.md, "Region updates").
+    /// </summary>
+    internal AsyncReply<bool> Resynchronize(EpResource resource)
+    {
+        var reply = new AsyncReply<bool>();
+
+        // A cursor no node generation matches is answered with every property.
+        SendRequest(
+            EpPacketRequest.ReattachResource,
+            resource.ResourceInstanceId,
+            Guid.Empty.ToByteArray(),
+            (ulong)0).Then(result =>
+        {
+            if (result == null)
+            {
+                reply.TriggerError(new AsyncException(ErrorType.Management,
+                    (ushort)ExceptionCode.ResourceNotFound, "Null response"));
+                return;
+            }
+
+            // resolvedId, typeId, generation, revision, link, hops, reset, delta
+            var args = (object[])result;
+            var resolvedId = Convert.ToUInt32(args[0]);
+            var remoteCursor = new ResourceCursor(
+                new Guid((byte[])args[2]),
+                Convert.ToUInt64(args[3]));
+            var deltaData = (byte[])args[7];
+
+            DataDeserializer.PropertyValueMapParserAsync(deltaData, 0, (uint)deltaData.Length, this, new uint[] { resolvedId })
+                .Then(delta =>
+                {
+                    resource._Resynchronize(delta, remoteCursor);
+                    reply.Trigger(true);
+                })
+                .Error(ex => reply.TriggerError(ex));
+        }).Error(ex => reply.TriggerError(ex));
+
+        return reply;
+    }
+
+    /// <summary>
     /// Fetch a resource from the other end
     /// </summary>
     /// <param name="id">Resource Id</param>
@@ -4122,7 +4465,8 @@ partial class EpConnection
     private bool TryBeginPeerAttachment(
         uint resourceId,
         out ExceptionCode exceptionCode,
-        out string exceptionMessage)
+        out string exceptionMessage,
+        bool reattach = false)
     {
         lock (_subscriptionsLock)
         {
@@ -4130,8 +4474,13 @@ partial class EpConnection
             var alreadyAttached = _subscriptions.Keys.Any(
                 resource => resource.Instance?.Id == resourceId);
 
+            // A reattach of a resource this connection has attached is how a peer asks for the
+            // state again when its copy cannot be trusted (docs/tensor-type.md, "Region
+            // updates"). It replaces the attachment and does not add one.
+            var replaces = reattach && alreadyAttached;
+
             if (configuration.RejectDuplicateAttachments
-                && (alreadyAttached || _peerAttachmentRequests.Contains(resourceId)))
+                && ((alreadyAttached && !replaces) || _peerAttachmentRequests.Contains(resourceId)))
             {
                 exceptionCode = ExceptionCode.AlreadyAttached;
                 exceptionMessage = $"Resource {resourceId} is already attached or being attached by this connection.";
@@ -4147,7 +4496,7 @@ partial class EpConnection
             }
 
             if (configuration.MaximumAttachedResourcesPerConnection > 0
-                && _subscriptions.Count + _peerAttachmentRequests.Count
+                && _subscriptions.Count - (replaces ? 1 : 0) + _peerAttachmentRequests.Count
                     >= configuration.MaximumAttachedResourcesPerConnection)
             {
                 exceptionCode = ExceptionCode.AttachmentLimitExceeded;
@@ -4180,7 +4529,7 @@ partial class EpConnection
             resource.Instance.PropertyModified += Instance_PropertyModified;
             resource.Instance.Destroyed += Instance_ResourceDestroyed;
 
-            _subscriptions.Add(resource, new List<byte>());
+            _subscriptions.Add(resource, new List<ushort>());
         }
     }
 
@@ -4197,6 +4546,7 @@ partial class EpConnection
             _subscriptions.Remove(resource);
         }
 
+        TakeStaleProperties(resource);
     }
 
     private void UnsubscribeAll()
@@ -4214,6 +4564,8 @@ partial class EpConnection
             _subscriptions.Clear();
             _peerAttachmentRequests.Clear();
         }
+
+        ClearStaleProperties();
     }
 
     private void Instance_ResourceDestroyed(IResource resource)
@@ -4235,13 +4587,9 @@ partial class EpConnection
         if (!IsOperationAllowed(info.Resource, info.PropertyDef, ActionType.GetProperty))
             return;
 
-        SendNotification(EpPacketNotification.PropertyModified,
-                         info.Resource.Instance.Id,
-                         info.Cursor.Generation.ToByteArray(),
-                         info.Cursor.Revision,
-                         info.RecordedAt,
-                         info.PropertyDef.Index,
-                         info.Value);
+        // Whole value or region, composed once for all connections when it is a tensor, and
+        // never dropped silently when the peer is slow (EpConnectionStateDelivery.cs).
+        SendPropertyModification(info);
     }
 
     private void Instance_CustomEventOccurred(CustomEventOccurredInfo info)

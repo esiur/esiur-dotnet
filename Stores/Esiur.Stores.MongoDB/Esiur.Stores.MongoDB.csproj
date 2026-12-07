@@ -30,4 +30,8 @@
     <ProjectReference Include="..\..\Libraries\Esiur\Esiur.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Esiur.Tests.MongoDB" />
+  </ItemGroup>
+
 </Project>

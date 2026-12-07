@@ -443,8 +443,23 @@ public class LocalTypeDef:TypeDef
 
 
 
+    /// <summary>The most properties, functions or events a type has: each is named by a 16-bit index.</summary>
+    public const int MaximumMembers = 65536;
+
+    /// <summary>The most constants a type has: a constant is named by one byte.</summary>
+    public const int MaximumConstants = 256;
+
+    static string KindName(MemberTypes kind) => kind switch
+    {
+        MemberTypes.Property => "properties",
+        MemberTypes.Method => "functions",
+        MemberTypes.Event => "events",
+        _ => "constants",
+    };
+
     public static Dictionary<MemberTypes, List<MemberData>> GetHierarchy(Type type)
     {
+        var declared = type;
         var members = new List<MemberData>();
 
         var order = 0;
@@ -557,11 +572,19 @@ public class LocalTypeDef:TypeDef
 
         foreach (var group in groups)
         {
-            byte index = 0;
+            // A member is named by a 16-bit index, numbered within its kind. A constant is
+            // named by one byte, the form an enum value has on the wire.
+            var limit = group.Key == MemberTypes.Field ? MaximumConstants : MaximumMembers;
+            var index = 0;
+
             foreach (var mi in group)
             {
+                if (index == limit)
+                    throw new InvalidOperationException(
+                        $"{declared.FullName ?? declared.Name} has more than {limit} {KindName(group.Key)}.");
+
                 //if (mi.Parent == null)
-                mi.Index = index++;
+                mi.Index = (ushort)index++;
             }
         }
 

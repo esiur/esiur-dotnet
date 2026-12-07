@@ -38,7 +38,7 @@ using System.Threading.Tasks;
 using Esiur.Data;
 
 namespace Esiur.Net.Sockets;
-public class SSLSocket : ISocket
+public class SSLSocket : ISocket, IBoundedSendSocket
 {
 
     private sealed class PendingSend

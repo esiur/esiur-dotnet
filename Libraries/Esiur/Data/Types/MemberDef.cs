@@ -11,7 +11,7 @@ public class MemberDef
     IReadOnlyList<Attribute> memberPolicyAttributes = Array.Empty<Attribute>();
 
     // Core fields
-    public byte Index { get; set; }
+    public ushort Index { get; set; }
 
     public string Name { get; set; } = string.Empty;
 
@@ -70,7 +70,7 @@ public class MemberDef
 
     public List<string>? Warnings { get; set; }
 
-    public List<byte>? RelatedMembers { get; set; }
+    public List<ushort>? RelatedMembers { get; set; }
 
     // Compatibility guidance
     public string? DeprecationMessage { get; set; }

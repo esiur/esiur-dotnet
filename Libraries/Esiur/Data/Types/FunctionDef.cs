@@ -41,7 +41,7 @@ public class FunctionDef : MemberDef
     }
 
     public static async AsyncReply<ParseResult<FunctionDef>> ParseAsync(
-        byte[] data, uint offset, byte index, bool inherited,
+        byte[] data, uint offset, ushort index, bool inherited,
         EpConnection connection, ulong[] requestSequence)
     {
         var originalOffset = offset;
@@ -84,7 +84,7 @@ public class FunctionDef : MemberDef
     }
 
 
-    //public static async AsyncReply<ParseResult<FunctionDef>> ParseAsync(byte[] data, uint offset, byte index, bool inherited, EpConnection connection, ulong[] requestSequence)
+    //public static async AsyncReply<ParseResult<FunctionDef>> ParseAsync(byte[] data, uint offset, ushort index, bool inherited, EpConnection connection, ulong[] requestSequence)
     //{
 
     //    var oOffset = offset;
@@ -165,7 +165,7 @@ public class FunctionDef : MemberDef
     //}
 
 
-    public static FunctionDef MakeFunctionDef(Warehouse warehouse, Type type, MethodInfo mi, byte index, string name, TypeDef schema)
+    public static FunctionDef MakeFunctionDef(Warehouse warehouse, Type type, MethodInfo mi, ushort index, string name, TypeDef schema)
     {
 
         var genericRtType = mi.ReturnType.IsGenericType ? mi.ReturnType.GetGenericTypeDefinition() : null;
@@ -212,6 +212,9 @@ public class FunctionDef : MemberDef
                 ? Tru.FromType(null, warehouse)
                 : Tru.FromType(mi.ReturnType, warehouse);
         }
+
+        if (rtType != null)
+            rtType = TensorShapeAttribute.Apply(rtType, mi.ReturnParameter, $"{type.Name}.{mi.Name}");
 
         if (streamAttribute != null)
         {
@@ -296,12 +299,14 @@ public class FunctionDef : MemberDef
                 args = args.Take(args.Count() - 1).ToArray();
         }
 
-        var arguments = args.Select(x =>
+        var arguments = args.Select((x, argumentIndex) =>
         {
             var argType = Tru.FromType(x.ParameterType, warehouse);
 
             if (argType == null)
                 throw new Exception($"Unsupported type `{x.ParameterType}` in method `{type.Name}.{mi.Name}` parameter `{x.Name}`");
+
+            argType = TensorShapeAttribute.Apply(argType, x, $"{type.Name}.{mi.Name}({x.Name})");
 
 
             var argAnnotationAttrs = x.GetCustomAttributes<AnnotationAttribute>(true);
@@ -339,6 +344,10 @@ public class FunctionDef : MemberDef
 
             return new ArgumentDef()
             {
+                // The position is what a caller keys the argument by. Without it every
+                // argument is advertised with index 0 and a generated proxy sends them all
+                // under the same key.
+                Index = argumentIndex,
                 Name = x.Name,
                 Type = argType,
                 ParameterInfo = x,

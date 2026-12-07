@@ -509,6 +509,7 @@ public partial class EpConnection : NetworkConnection, IStore
     void PopulateLocalLimitHeaders()
     {
         var configuration = ParsingWarehouse.Configuration;
+        _session.LocalHeaders.Version = ProtocolVersion;
         _session.LocalHeaders.MaximumPacketSize = configuration.Parser.MaximumPacketSize;
         _session.LocalHeaders.MaximumAllocationSize = configuration.Parser.MaximumAllocationSize;
         _session.LocalHeaders.MaximumCollectionItems = configuration.Parser.MaximumCollectionItems;
@@ -613,6 +614,59 @@ public partial class EpConnection : NetworkConnection, IStore
 
         _session.EncryptionProvider = provider;
         return true;
+    }
+
+    /// <summary>
+    /// The wire protocol this library speaks. It is sent in <see cref="SessionHeaders.Version"/>
+    /// and a peer with a different one is refused during the handshake, so a mixed deployment
+    /// fails with a clear reason instead of at the first value it cannot parse. Version 1 is
+    /// every release that did not send the header; 2 added tensors and packed float lists
+    /// (docs/tensor-type.md).
+    /// </summary>
+    public const int ProtocolVersion = 2;
+
+    /// <summary>The protocol version a peer declared; a missing header means version 1.</summary>
+    internal static long ReadProtocolVersion(object value)
+    {
+        switch (value)
+        {
+            case null: return 1;
+            case byte or sbyte or short or ushort or int or uint or long:
+                return Convert.ToInt64(value);
+            case ulong unsigned:
+                return unsigned > long.MaxValue ? -1 : (long)unsigned;
+            default:
+                // Not an integer: no version this library knows.
+                return -1;
+        }
+    }
+
+    bool AcceptRemoteProtocolVersion()
+    {
+        var declared = _session.RemoteHeaders.Version;
+        var remote = ReadProtocolVersion(declared);
+
+        if (remote == ProtocolVersion)
+            return true;
+
+        var message = remote < 0
+            ? $"Protocol version mismatch: this peer speaks version {ProtocolVersion} and the remote peer sent a version that is not an integer."
+            : $"Protocol version mismatch: this peer speaks version {ProtocolVersion} and the remote peer speaks version {remote}.";
+
+        _invalidCredentials = true;
+
+        try
+        {
+            SendAuthMessage(EpAuthPacketMethod.ErrorTerminate, message);
+        }
+        catch (Exception ex)
+        {
+            Global.Log("EpConnection:ProtocolVersion", LogType.Warning, ex.Message);
+        }
+
+        FailPendingOpen(new AsyncException(ErrorType.Management, 0, message));
+        Task.Delay(100).ContinueWith(_ => Close());
+        return false;
     }
 
     bool RejectEncryption(string message)
@@ -1247,6 +1301,8 @@ public partial class EpConnection : NetworkConnection, IStore
         {
             if (x.Type == EpResourceQueueItem.DistributedResourceQueueItemType.Event)
                 x.Resource._EmitEventByIndex(x.Index, x.Value, x.Cursor, x.RecordedAt);
+            else if (x.RegionOffset != null)
+                x.Resource._UpdatePropertyRegionByIndex(x.Index, x.RegionBase, x.RegionOffset, x.Value, x.Cursor, x.RecordedAt);
             else
                 x.Resource._UpdatePropertyByIndex(x.Index, x.Value, x.Cursor, x.RecordedAt);
         }).Error(e =>
@@ -1366,7 +1422,8 @@ public partial class EpConnection : NetworkConnection, IStore
                     else if (_packet.Method == EpPacketMethod.Notification)
                     {
                         Interlocked.Increment(ref metrics.ReceivedNotifications);
-                        if (_packet.Notification == EpPacketNotification.PropertyModified)
+                        if (_packet.Notification == EpPacketNotification.PropertyModified ||
+                            _packet.Notification == EpPacketNotification.PropertyRegionModified)
                             Interlocked.Increment(ref metrics.ReceivedPropertyModifications);
                         else if (_packet.Notification == EpPacketNotification.EventOccurred)
                             Interlocked.Increment(ref metrics.ReceivedEvents);
@@ -1391,6 +1448,9 @@ public partial class EpConnection : NetworkConnection, IStore
                         // Invoke
                         case EpPacketNotification.PropertyModified:
                             EpNotificationPropertyModified(dt);
+                            break;
+                        case EpPacketNotification.PropertyRegionModified:
+                            EpNotificationPropertyModified(dt, region: true);
                             break;
                         case EpPacketNotification.EventOccurred:
                             EpNotificationEventOccurred(dt);
@@ -1696,6 +1756,8 @@ public partial class EpConnection : NetworkConnection, IStore
                     }
 
                     _session.RemoteHeaders = remoteHeaders;
+                    if (!AcceptRemoteProtocolVersion())
+                        return offset;
                     // Responder-side connections do not pass through the
                     // outbound EpConnectionContext path that initializes
                     // _remoteDomain. Keep the peer schema namespace from the
@@ -1849,6 +1911,8 @@ public partial class EpConnection : NetworkConnection, IStore
                             remoteHeaders.AuthenticationData = null;
                         }
                         _session.RemoteHeaders = remoteHeaders;
+                        if (!AcceptRemoteProtocolVersion())
+                            return offset;
 
                         _session.Authenticated = true;
                         _session.LocalIdentity = null;
@@ -1874,6 +1938,8 @@ public partial class EpConnection : NetworkConnection, IStore
                         }
 
                         _session.RemoteHeaders = remoteHeaders;
+                        if (!AcceptRemoteProtocolVersion())
+                            return offset;
                         if (!AcceptEncryptionAsInitiator())
                             return offset;
 
@@ -1932,6 +1998,8 @@ public partial class EpConnection : NetworkConnection, IStore
                         }
 
                         _session.RemoteHeaders = remoteHeaders;
+                        if (!AcceptRemoteProtocolVersion())
+                            return offset;
 
                         if (!AcceptEncryptionAsInitiator())
                             return offset;

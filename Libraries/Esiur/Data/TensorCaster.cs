@@ -1,0 +1,280 @@
+﻿#nullable enable
+using System;
+using System.Collections;
+using System.Collections.Generic;
+
+namespace Esiur.Data;
+
+/// <summary>
+/// The conversions <see cref="RuntimeCaster"/> makes to and from tensors (docs/tensor-type.md,
+/// "Tooling"):
+/// <list type="number">
+/// <item>The element type is never converted.</item>
+/// <item>A list of numbers becomes a rank-1 tensor, with the scalar rules per element.</item>
+/// <item>A rank-1 tensor becomes a list of the same element type.</item>
+/// <item>Nothing else converts: no change of rank, no flattening.</item>
+/// </list>
+/// A rectangular array (<c>T[,]</c>) is a tensor in CLR clothing, so it converts to and from a
+/// tensor of the same element type and rank.
+/// </summary>
+internal static class TensorCaster
+{
+    /// <summary>
+    /// Handles a conversion that has a tensor or a rectangular array on either side. Returns
+    /// false when neither side is one; throws <see cref="InvalidCastException"/> when one is and
+    /// the rules above do not allow the conversion.
+    /// </summary>
+    internal static bool TryConvert(object value, Type toType, RuntimeCastOptions options, out object? result)
+    {
+        result = null;
+
+        var fromType = value.GetType();
+        var tensor = value as Tensor;
+        var fromRectangular = tensor == null && Tensor.IsRectangularArrayType(fromType);
+
+        var toTensorElement = GetTensorElement(toType);
+        var toRectangular = toTensorElement == null && Tensor.IsRectangularArrayType(toType);
+
+        if (tensor == null && !fromRectangular && toTensorElement == null && !toRectangular)
+            return false;
+
+        // Text and untyped targets are not conversions of the elements.
+        if (toType == typeof(string))
+            return false;
+
+        if (tensor != null)
+        {
+            if (toTensorElement != null)
+            {
+                // Same element type would have been assignable, so this is rule 1.
+                throw ElementMismatch(tensor.ToString(), $"Tensor<{toTensorElement}>");
+            }
+
+            if (toRectangular)
+            {
+                RequireElement(tensor, toType.GetElementType()!, toType);
+
+                if (tensor.Rank != toType.GetArrayRank())
+                    throw new InvalidCastException(
+                        $"Cannot convert {tensor} to {Describe(toType)}: the rank of a tensor is never changed.");
+
+                result = tensor.ToRectangularArray();
+                return true;
+            }
+
+            var listElement = GetListElement(toType);
+
+            if (listElement != null)
+            {
+                // Rule 3. A list of another element type, nullable ones included, is rule 1.
+                RequireElement(tensor, listElement, toType);
+
+                if (tensor.Rank != 1)
+                    throw new InvalidCastException(
+                        $"Cannot convert {tensor} to {Describe(toType)}: only a tensor of rank 1 converts to a list.");
+
+                var array = tensor.ToRectangularArray();
+                result = toType.IsArray ? array : Activator.CreateInstance(toType, array);
+                return true;
+            }
+
+            throw new InvalidCastException($"Cannot convert {tensor} to {Describe(toType)}.");
+        }
+
+        if (fromRectangular)
+        {
+            var array = (Array)value;
+            var element = Tensor.GetElementIdentifier(fromType.GetElementType())!.Value;
+
+            if (toTensorElement != null)
+            {
+                if (toTensorElement != element)
+                    throw ElementMismatch(Describe(fromType), $"Tensor<{toTensorElement}>");
+
+                result = Tensor.FromArray(array);
+                return true;
+            }
+
+            // Another rectangular array type, or anything else: rules 1 and 4.
+            throw new InvalidCastException($"Cannot convert {Describe(fromType)} to {Describe(toType)}.");
+        }
+
+        if (toTensorElement != null)
+        {
+            // Rule 2. Raw data is not a list of numbers, except as the bytes it already is.
+            if (value is byte[] bytes)
+            {
+                if (toTensorElement != TruIdentifier.UInt8)
+                    throw ElementMismatch("raw data", $"Tensor<{toTensorElement}>");
+
+                result = new Tensor<byte>(bytes, bytes.Length);
+                return true;
+            }
+
+            if (value is IList list)
+            {
+                result = FromList(list, toTensorElement.Value, options);
+                return true;
+            }
+
+            throw new InvalidCastException($"Cannot convert {Describe(fromType)} to Tensor<{toTensorElement}>.");
+        }
+
+        // A list where a rectangular array is declared would be a change of rank.
+        throw new InvalidCastException(
+            $"Cannot convert {Describe(fromType)} to {Describe(toType)}: the rank of a tensor is never changed.");
+    }
+
+    /// <summary>
+    /// Gives a value that is about to be sent the form its declaration has on the wire, by rules
+    /// 2 and 3: a list of numbers becomes the rank-1 tensor of the declared element type, and a
+    /// rank-1 tensor becomes a list where a list of its element type is declared. Anything else
+    /// is returned as it is, for the shape check and the receiver to judge. Doing this on the
+    /// sending side keeps the rules independent of what the receiving library converts.
+    /// Throws <see cref="InvalidCastException"/> when an item of a list does not convert.
+    /// </summary>
+    internal static object? ConformToDeclared(Tru? declared, object? value)
+    {
+        if (value == null || declared == null)
+            return value;
+
+        if (declared is TruTensor declaration)
+        {
+            // Tensors and rectangular arrays are composed as tensors already.
+            if (value is Tensor || Tensor.IsRectangularArrayType(value.GetType()))
+                return value;
+
+            if (value is byte[] bytes)
+                return declaration.ElementType == TruIdentifier.UInt8 ? new Tensor<byte>(bytes, bytes.Length) : value;
+
+            return value is IList list
+                ? FromList(list, declaration.ElementType, RuntimeCastOptions.Default)
+                : value;
+        }
+
+        if (value is Tensor tensor
+            && tensor.Rank == 1
+            && declared is TruComposite { Identifier: TruIdentifier.TypedList } listType
+            && listType.SubTypes[0] is TruPrimitive { Nullable: false } element
+            && element.Identifier == tensor.ElementType)
+            return tensor.ToRectangularArray();
+
+        return value;
+    }
+
+    /// <summary>Whether a type is a tensor or a rectangular array of a tensor element type.</summary>
+    internal static bool Involves(Type type)
+        => typeof(Tensor).IsAssignableFrom(type) || Tensor.IsRectangularArrayType(type);
+
+    static TruIdentifier? GetTensorElement(Type type)
+        => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Tensor<>)
+            ? Tensor.GetElementIdentifier(type.GetGenericArguments()[0])
+            : null;
+
+    static Type? GetListElement(Type type)
+    {
+        if (type.IsArray)
+            return type.GetArrayRank() == 1 ? type.GetElementType() : null;
+
+        return type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>)
+            ? type.GetGenericArguments()[0]
+            : null;
+    }
+
+    static void RequireElement(Tensor tensor, Type element, Type toType)
+    {
+        if (element != tensor.ElementClrType)
+            throw ElementMismatch(tensor.ToString(), Describe(toType));
+    }
+
+    static InvalidCastException ElementMismatch(string? from, string to)
+        => new InvalidCastException(
+            $"Cannot convert {from} to {to}: the element type of a tensor is never converted.");
+
+    static string Describe(Type type)
+    {
+        if (type.IsArray)
+        {
+            var element = Tensor.GetElementIdentifier(type.GetElementType());
+            var name = element?.ToString() ?? type.GetElementType()!.Name;
+
+            return type.GetArrayRank() == 1
+                ? $"a list of {name}"
+                : $"{name}[{new string(',', type.GetArrayRank() - 1)}]";
+        }
+
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>))
+        {
+            var argument = type.GetGenericArguments()[0];
+            return $"a list of {Tensor.GetElementIdentifier(argument)?.ToString() ?? argument.Name}";
+        }
+
+        return type.Name;
+    }
+
+    static Tensor FromList(IList list, TruIdentifier element, RuntimeCastOptions options) => element switch
+    {
+        TruIdentifier.Bool => Build<bool>(list, options),
+        TruIdentifier.UInt8 => Build<byte>(list, options),
+        TruIdentifier.Int8 => Build<sbyte>(list, options),
+        TruIdentifier.UInt16 => Build<ushort>(list, options),
+        TruIdentifier.Int16 => Build<short>(list, options),
+        TruIdentifier.UInt32 => Build<uint>(list, options),
+        TruIdentifier.Int32 => Build<int>(list, options),
+        TruIdentifier.Float32 => Build<float>(list, options),
+        TruIdentifier.UInt64 => Build<ulong>(list, options),
+        TruIdentifier.Int64 => Build<long>(list, options),
+        TruIdentifier.Float64 => Build<double>(list, options),
+        TruIdentifier.Float16 => Build<Float16>(list, options),
+        _ => throw new InvalidCastException($"{element} is not a tensor element type."),
+    };
+
+    static Tensor<T> Build<T>(IList list, RuntimeCastOptions options) where T : unmanaged
+    {
+        // An array of the element type is wrapped, as the Tensor<T> constructor does.
+        if (list is T[] same)
+            return new Tensor<T>(same, same.Length);
+
+        var data = new T[list.Count];
+
+        for (var i = 0; i < data.Length; i++)
+        {
+            var item = list[i];
+
+            if (item is T typed)
+            {
+                data[i] = typed;
+                continue;
+            }
+
+            if (item == null)
+                throw new InvalidCastException(
+                    $"Cannot convert a list to Tensor<{Tensor.GetElementIdentifier(typeof(T))}>: item {i} is null.");
+
+            try
+            {
+                data[i] = (T)ConvertElement(item, typeof(T), options);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidCastException(
+                    $"Cannot convert a list to Tensor<{Tensor.GetElementIdentifier(typeof(T))}>: " +
+                    $"item {i} ({item.GetType().Name}) does not convert. {ex.Message}", ex);
+            }
+        }
+
+        return new Tensor<T>(data, data.Length);
+    }
+
+    static object ConvertElement(object item, Type elementType, RuntimeCastOptions options)
+    {
+        // Float16 is not one of the caster's numeric types: it goes through the nearest wider one.
+        if (elementType == typeof(Float16))
+            return (Float16)(double)RuntimeCaster.Cast(item, typeof(double), options)!;
+
+        if (item is Float16 half)
+            item = (float)half;
+
+        return RuntimeCaster.Cast(item, elementType, options)!;
+    }
+}

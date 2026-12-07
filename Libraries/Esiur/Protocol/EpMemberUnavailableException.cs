@@ -44,7 +44,7 @@ internal static class EpMemberBinding
             throw new EpMemberUnavailableException(definition.Name, memberName, kind, "the type no longer exists");
     }
 
-    internal static byte Function(TypeDef definition, string name, byte generatedIndex)
+    internal static ushort Function(TypeDef definition, string name, ushort generatedIndex)
     {
         EnsureAvailable(definition, name, "function");
 
@@ -57,7 +57,7 @@ internal static class EpMemberBinding
         return byName.Index;
     }
 
-    internal static byte Property(TypeDef definition, string name, byte generatedIndex)
+    internal static ushort Property(TypeDef definition, string name, ushort generatedIndex)
     {
         EnsureAvailable(definition, name, "property");
 
@@ -70,7 +70,7 @@ internal static class EpMemberBinding
         return byName.Index;
     }
 
-    internal static byte Event(TypeDef definition, string name, byte generatedIndex)
+    internal static ushort Event(TypeDef definition, string name, ushort generatedIndex)
     {
         EnsureAvailable(definition, name, "event");
 

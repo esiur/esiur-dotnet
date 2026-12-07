@@ -1091,7 +1091,7 @@ public class Warehouse
         return (T)Create(typeof(T), properties);
     }
 
-    public IResource CreateFromIndexedProperties(Type type, Map<byte, object> properties)
+    public IResource CreateFromIndexedProperties(Type type, Map<ushort, object> properties)
     {
         type = ResourceProxy.GetProxy(type);
         var res = Activator.CreateInstance(type) as IResource;

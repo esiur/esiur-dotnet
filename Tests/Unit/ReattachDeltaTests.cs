@@ -12,7 +12,7 @@ namespace Esiur.Tests.Unit;
 /// </summary>
 public class ReattachDeltaTests
 {
-    static Map<byte, PropertyValue> RoundTrip(Map<byte, PropertyValue> delta)
+    static Map<ushort, PropertyValue> RoundTrip(Map<ushort, PropertyValue> delta)
     {
         // Compose -> RawData TDU; parse the TDU back to its raw payload; run the delta parser.
         var tdu = Codec.Compose(delta, Warehouse.Default, null);
@@ -30,7 +30,7 @@ public class ReattachDeltaTests
         var date0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
         var date3 = new DateTime(2026, 2, 2, 8, 30, 0, DateTimeKind.Utc);
 
-        var delta = new Map<byte, PropertyValue>
+        var delta = new Map<ushort, PropertyValue>
         {
             [0] = new PropertyValue(42, 5UL, date0),
             [3] = new PropertyValue("hello", 9UL, date3),
@@ -52,7 +52,7 @@ public class ReattachDeltaTests
     [Fact]
     public void EmptyDelta_RoundTrips_ToEmptyMap()
     {
-        var parsed = RoundTrip(new Map<byte, PropertyValue>());
+        var parsed = RoundTrip(new Map<ushort, PropertyValue>());
         Assert.Empty(parsed);
     }
 
@@ -60,7 +60,7 @@ public class ReattachDeltaTests
     public void Delta_PreservesOnlyProvidedIndices()
     {
         // A sparse delta (only index 7 changed) must not introduce entries for other indices.
-        var delta = new Map<byte, PropertyValue>
+        var delta = new Map<ushort, PropertyValue>
         {
             [7] = new PropertyValue(true, 100UL, new DateTime(2026, 6, 2, 0, 0, 0, DateTimeKind.Utc)),
         };

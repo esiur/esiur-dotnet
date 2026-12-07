@@ -143,6 +143,15 @@ public static class RuntimeCaster
 
     private static Func<object?, RuntimeCastOptions, object?> BuildConverter(Type fromType, Type toType)
     {
+        var toUnderlying = Nullable.GetUnderlyingType(toType) ?? toType;
+
+        // Tensors have their own, narrower rules; decided once per type pair so that the
+        // ordinary conversions do not pay for the test.
+        if (TensorCaster.Involves(fromType) || TensorCaster.Involves(toUnderlying))
+            return (value, opts) => TensorCaster.TryConvert(value!, toUnderlying, opts, out var converted)
+                ? converted
+                : ConvertCore(value!, fromType, toType, opts);
+
         return (value, opts) => ConvertCore(value!, fromType, toType, opts);
     }
 

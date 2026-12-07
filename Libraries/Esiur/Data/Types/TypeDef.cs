@@ -83,7 +83,7 @@ public class TypeDef
         return null;
     }
 
-    public EventDef GetEventDefByIndex(byte index)
+    public EventDef GetEventDefByIndex(ushort index)
     {
         foreach (var i in _events)
             if (i.Index == index)
@@ -98,7 +98,7 @@ public class TypeDef
                 return i;
         return null;
     }
-    public FunctionDef GetFunctionDefByIndex(byte index)
+    public FunctionDef GetFunctionDefByIndex(ushort index)
     {
         foreach (var i in _functions)
             if (i.Index == index)
@@ -106,7 +106,7 @@ public class TypeDef
         return null;
     }
 
-    public PropertyDef GetPropertyDefByIndex(byte index)
+    public PropertyDef GetPropertyDefByIndex(ushort index)
     {
         foreach (var i in _properties)
             if (i.Index == index)
@@ -165,9 +165,9 @@ public class TypeDef
 
     }
 
-    public Map<byte, object> CastProperties(Map<string, object> properties)
+    public Map<ushort, object> CastProperties(Map<string, object> properties)
     {
-        var rt = new Map<byte, object>();
+        var rt = new Map<ushort, object>();
         foreach (var kv in properties)
         {
             var pt = GetPropertyDefByName(kv.Key);

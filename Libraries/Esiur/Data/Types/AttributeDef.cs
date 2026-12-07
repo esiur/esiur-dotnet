@@ -18,7 +18,7 @@ public class AttributeDef : MemberDef
     }
 
    
-    public static AttributeDef MakeAttributeDef(Type type, PropertyInfo pi, byte index, string name, TypeDef typeDef)
+    public static AttributeDef MakeAttributeDef(Type type, PropertyInfo pi, ushort index, string name, TypeDef typeDef)
     {
         return new AttributeDef()
         {

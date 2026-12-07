@@ -21,7 +21,7 @@ internal interface IPendingSendBudget
 /// <summary>
 /// Adapts a platform <see cref="WebSocket"/> to Esiur's socket abstraction.
 /// </summary>
-public sealed class FrameworkWebSocket : ISocket
+public sealed class FrameworkWebSocket : ISocket, IBoundedSendSocket
 {
     private sealed class PendingSend
     {

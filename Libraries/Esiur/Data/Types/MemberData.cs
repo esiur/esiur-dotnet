@@ -16,7 +16,7 @@ public class MemberData
     //public bool Inherited;
     public MemberData? Parent;
     public MemberData? Child;
-    public byte Index;
+    public ushort Index;
 
     public PropertyPermission PropertyPermission;
 

@@ -30,6 +30,7 @@ namespace Esiur.Data
                     TruIdentifier.List,
                     TruIdentifier.TypedList,
                     TruIdentifier.TypedMap,
+                    TruIdentifier.Tensor,
                     TruIdentifier.Tuple2,
                     TruIdentifier.Tuple3,
                     TruIdentifier.Tuple4,
@@ -393,6 +394,17 @@ namespace Esiur.Data
                     return new TruTypeDef(nullable, typeDef);
                 }
             }
+            else if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Tensor<>))
+            {
+                // The CLR type says nothing about the shape, so this is the free-rank
+                // declaration. TensorShapeAttribute narrows it where a member is declared.
+                var element = Tensor.GetElementIdentifier(type.GetGenericArguments()[0]);
+
+                if (element == null)
+                    throw new Exception("Unsupported tensor element type: " + type.GetGenericArguments()[0].FullName);
+
+                return new TruTensor(element.Value, nullable);
+            }
             else if (type.IsGenericType)
             {
                 var genericType = type.GetGenericTypeDefinition();
@@ -537,6 +549,18 @@ namespace Esiur.Data
                 }
                 else
                     return null;
+            }
+            else if (Tensor.IsRectangularArrayType(type))
+            {
+                // T[,] and T[,,] are tensors whose rank the CLR type fixes and whose sizes are
+                // free. TensorShapeAttribute narrows the sizes where a member is declared.
+                var sizes = new int[type.GetArrayRank()];
+
+                for (var i = 0; i < sizes.Length; i++)
+                    sizes[i] = -1;
+
+                return TruTensor.Declare(
+                    Tensor.GetElementIdentifier(type.GetElementType()).Value, nullable, sizes);
             }
             else if (type.IsArray)
             {
@@ -688,6 +712,19 @@ namespace Esiur.Data
             bool nullable = (header & 0x80) > 0;
             var identifier = (TruIdentifier)(header & 0x7F);
 
+            if (identifier == TruIdentifier.Tensor)
+            {
+                // One sub-type by the composite rule, but the element is followed by the rank
+                // and the sizes, so the tensor reads its own body. The element is a sub-type,
+                // one level below the tensor, as the element of a typed list is.
+                ParserGuard.EnsureTypeMetadataDepth(warehouse, depth + 1);
+                var tensor = TruTensor.ParseBody(data, ref offset, nullable);
+                return new ParseResult<TruTensor>(tensor, offset - oOffset);
+            }
+
+            if (identifier == TruIdentifier.Float16)
+                throw new ParserLimitException("Float16 is only valid as a tensor element type.");
+
             if ((header & 0x40) > 0)
             {
                 var subsCount = (header >> 3) & 0x7;
@@ -825,6 +862,19 @@ namespace Esiur.Data
             var header = data[offset++];
             bool nullable = (header & 0x80) > 0;
             var identifier = (TruIdentifier)(header & 0x7F);
+
+            if (identifier == TruIdentifier.Tensor)
+            {
+                // One sub-type by the composite rule, but the element is followed by the rank
+                // and the sizes, so the tensor reads its own body. The element is a sub-type,
+                // one level below the tensor, as the element of a typed list is.
+                ParserGuard.EnsureTypeMetadataDepth(ParserGuard.GetWarehouse(connection), depth + 1);
+                var tensor = TruTensor.ParseBody(data, ref offset, nullable);
+                return new ParseResult<TruTensor>(tensor, offset - oOffset);
+            }
+
+            if (identifier == TruIdentifier.Float16)
+                throw new ParserLimitException("Float16 is only valid as a tensor element type.");
 
             if ((header & 0x40) > 0)
             {

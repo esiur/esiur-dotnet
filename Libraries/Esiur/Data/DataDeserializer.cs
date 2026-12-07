@@ -8,6 +8,7 @@ using Esiur.Resource;
 using Esiur.Security.Membership;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System;
+using System.Runtime.InteropServices;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -1195,6 +1196,83 @@ public static class DataDeserializer
 
     }
 
+    /// <summary>
+    /// Parses a tensor. The descriptor in <paramref name="tru"/> carries the shape: it is the
+    /// value's own descriptor, or the declared one when a container left the value's out, and
+    /// in both cases it must fix every size. The content is the elements and nothing else.
+    /// </summary>
+    public static Tensor TensorParser(ParsedTdu tdu, TruTensor tru, Warehouse warehouse)
+    {
+        if (!tru.IsFixed)
+            throw new ParserLimitException(
+                $"A tensor value needs a descriptor with every size fixed; got {tru}.");
+
+        var byteLength = tru.ByteLength;
+
+        if (byteLength != tdu.PayloadLength)
+            throw new ParserLimitException(
+                $"Tensor content is {tdu.PayloadLength} bytes; {tru} requires {byteLength}.");
+
+        // Checked from the shape, before anything is allocated.
+        ParserGuard.EnsureAllocation(warehouse, byteLength, "tensor");
+
+        foreach (var size in tru.Sizes)
+            if (size > int.MaxValue)
+                throw new ParserLimitException($"Tensor dimension of {size} elements is not supported.");
+
+        return Tensor.FromBytes(
+            tru.ElementType,
+            tru.ToShape(),
+            tdu.Data.AsSpan((int)tdu.PayloadOffset, (int)tdu.PayloadLength));
+    }
+
+    /// <summary>
+    /// A typed list of Float32 or Float64 with a non-nullable element carries its elements as
+    /// one little-endian block. A nullable element keeps the per-element form, because it has
+    /// to be able to carry Null.
+    /// </summary>
+    static bool IsPackedFloatList(Tru elementTru)
+        => !elementTru.Nullable
+           && (elementTru.Identifier == TruIdentifier.Float32 || elementTru.Identifier == TruIdentifier.Float64);
+
+    static Array PackedFloatListParser(ParsedTdu tdu, Tru elementTru, Warehouse warehouse)
+    {
+        var elementSize = elementTru.Identifier == TruIdentifier.Float32 ? sizeof(float) : sizeof(double);
+
+        if (tdu.PayloadLength % (ulong)elementSize != 0)
+            throw new ParserLimitException(
+                $"{elementTru.Identifier} list content of {tdu.PayloadLength} bytes is not a multiple of {elementSize}.");
+
+        var count = tdu.PayloadLength / (ulong)elementSize;
+
+        if (count > int.MaxValue)
+            throw new ParserLimitException($"{elementTru.Identifier} list of {count} elements is not supported.");
+
+        // A list still counts against the collection limit; a block that outgrows it is a tensor.
+        ParserGuard.EnsureCollectionCount(warehouse, (int)count, elementSize);
+
+        var source = tdu.Data.AsSpan((int)tdu.PayloadOffset, (int)tdu.PayloadLength);
+
+        if (elementSize == sizeof(float))
+        {
+            var values = new float[(int)count];
+            var target = MemoryMarshal.AsBytes(values.AsSpan());
+            source.CopyTo(target);
+            if (!BitConverter.IsLittleEndian)
+                Tensor.SwapElements(target, elementSize);
+            return values;
+        }
+        else
+        {
+            var values = new double[(int)count];
+            var target = MemoryMarshal.AsBytes(values.AsSpan());
+            source.CopyTo(target);
+            if (!BitConverter.IsLittleEndian)
+                Tensor.SwapElements(target, elementSize);
+            return values;
+        }
+    }
+
     public static Array TypedArrayParser(ParsedTdu tdu, Tru elementTru, Warehouse warehouse)
     {
         var primitiveElementSize = elementTru.Identifier switch
@@ -1207,6 +1285,9 @@ public static class DataDeserializer
 
         if (primitiveElementSize > 0)
             EnsureTypedArrayBudget(tdu, warehouse, primitiveElementSize);
+
+        if (IsPackedFloatList(elementTru))
+            return PackedFloatListParser(tdu, elementTru, warehouse);
 
         switch (elementTru.Identifier)
         {
@@ -1297,7 +1378,11 @@ public static class DataDeserializer
 
                 var runtimeType = elementTru.RuntimeType;
                 var rt = Array.CreateInstance(runtimeType, list.Count);
-                Array.Copy(list.ToArray(), rt, rt.Length);
+
+                // An element can arrive in a narrower type than the list declares: a whole
+                // Float32 travels as an Int8, for one. Cast as the asynchronous parser does.
+                for (var i = 0; i < list.Count; i++)
+                    rt.SetValue(RuntimeCaster.Cast(list[i], runtimeType), i);
 
                 return rt;
         }
@@ -1318,6 +1403,9 @@ public static class DataDeserializer
 
         if (primitiveElementSize > 0)
             EnsureTypedArrayBudget(tdu, warehouse, primitiveElementSize);
+
+        if (IsPackedFloatList(elementTru))
+            return new AsyncReply(PackedFloatListParser(tdu, elementTru, warehouse));
 
         switch (elementTru.Identifier)
         {
@@ -1956,6 +2044,9 @@ public static class DataDeserializer
 
         // do we need to get all subtypes typedefs here ?
 
+        if (tru is TruTensor truTensor)
+            return new AsyncReply(TensorParser(tdu, truTensor, connection?.ParsingWarehouse));
+
         if (tru is TruComposite truComposite)
         {
             return tru.Identifier switch
@@ -1985,6 +2076,9 @@ public static class DataDeserializer
         var tru = tdu.Metadata;
 
         // do we need to get all subtypes typedefs here ?
+
+        if (tru is TruTensor truTensor)
+            return TensorParser(tdu, truTensor, warehouse);
 
         if (tru is TruComposite truComposite)
         {
@@ -2037,18 +2131,18 @@ public static class DataDeserializer
     /// reply): a flat sequence of (index, age, date, value) TDUs, returned as a map keyed by the
     /// property index. Mirrors <see cref="PropertyValueArrayParserAsync"/> but in groups of four.
     /// </summary>
-    public static AsyncReply<Map<byte, PropertyValue>> PropertyValueMapParserAsync(byte[] data, uint offset, uint length, EpConnection connection, uint[] requestSequence)
+    public static AsyncReply<Map<ushort, PropertyValue>> PropertyValueMapParserAsync(byte[] data, uint offset, uint length, EpConnection connection, uint[] requestSequence)
     {
-        var rt = new AsyncReply<Map<byte, PropertyValue>>();
+        var rt = new AsyncReply<Map<ushort, PropertyValue>>();
 
         ListParserAsync(new ParsedTdu() { Data = data, PayloadOffset = offset, PayloadLength = length }
                         , connection, requestSequence).Then(x =>
         {
             var ar = (object[])x;
-            var map = new Map<byte, PropertyValue>();
+            var map = new Map<ushort, PropertyValue>();
 
             for (var i = 0; i + 3 < ar.Length; i += 4)
-                map[Convert.ToByte(ar[i])] =
+                map[Convert.ToUInt16(ar[i])] =
                     new PropertyValue(ar[i + 3], Convert.ToUInt64(ar[i + 1]), (DateTime?)ar[i + 2]);
 
             rt.Trigger(map);
@@ -2103,7 +2197,8 @@ public static class DataDeserializer
         var ends = offset + length;
         while (offset < ends)
         {
-            var index = data[offset++];
+            var index = data.GetUInt16(offset, Endian.Little);
+            offset += 2;
             var pt = resource.Instance.Definition.GetPropertyDefByIndex(index);
             list.Add(pt, null);
             var cs = data.GetUInt32(offset, Endian.Little);

@@ -39,17 +39,34 @@ public class EpResourceQueueItem
     }
 
     DistributedResourceQueueItemType type;
-    byte index;
+    ushort index;
     object value;
     EpResource resource;
     ResourceCursor cursor;
     DateTime recordedAt;
+    int[] regionOffset;
+    ulong regionBase;
 
     public EpResourceQueueItem(
         EpResource resource,
         DistributedResourceQueueItemType type,
         object value,
-        byte index,
+        ushort index,
+        ResourceCursor cursor,
+        DateTime recordedAt,
+        int[] regionOffset,
+        ulong regionBase)
+        : this(resource, type, value, index, cursor, recordedAt)
+    {
+        this.regionOffset = regionOffset;
+        this.regionBase = regionBase;
+    }
+
+    public EpResourceQueueItem(
+        EpResource resource,
+        DistributedResourceQueueItemType type,
+        object value,
+        ushort index,
         ResourceCursor cursor,
         DateTime recordedAt)
     {
@@ -70,7 +87,7 @@ public class EpResourceQueueItem
         get { return type; }
     }
 
-    public byte Index
+    public ushort Index
     {
         get { return index; }
     }
@@ -79,6 +96,15 @@ public class EpResourceQueueItem
     {
         get { return value; }
     }
+
+    /// <summary>
+    /// Where the value goes in the property's tensor, when the item is a region update; null
+    /// when the value is the whole property.
+    /// </summary>
+    public int[] RegionOffset => regionOffset;
+
+    /// <summary>The age of the property a region update builds on.</summary>
+    public ulong RegionBase => regionBase;
 
     public ResourceCursor Cursor => cursor;
     public DateTime RecordedAt => recordedAt;

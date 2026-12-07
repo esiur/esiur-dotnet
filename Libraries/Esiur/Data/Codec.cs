@@ -495,7 +495,7 @@ public static class Codec
         [typeof(Map<object?, object?>)] = DataSerializer.MapComposer,
         [typeof(PropertyValue[])] = DataSerializer.PropertyValueArrayComposer,
         // Sparse property delta for the reattach reply (index -> value/age/date).
-        [typeof(Map<byte, PropertyValue>)] = DataSerializer.PropertyValueMapComposer
+        [typeof(Map<ushort, PropertyValue>)] = DataSerializer.PropertyValueMapComposer
         // Typed
         // [typeof(bool[])] = (value, con) => DataSerializer.TypedListComposer((IEnumerable)value, typeof(bool), con),
         // [typeof(bool?[])] = (value, con) => (TransmissionDataUnitIdentifier.TypedList, new byte[] { (byte)value }),
@@ -548,6 +548,16 @@ public static class Codec
         if (valueOrSource is Tru)
         {
             return DataSerializer.TruComposer(valueOrSource, warehouse, connection);
+        }
+        else if (valueOrSource is Tensor)
+        {
+            return DataSerializer.TensorComposer(valueOrSource, warehouse, connection);
+        }
+        else if (Tensor.IsRectangularArrayType(type))
+        {
+            // T[,] and T[,,] travel as tensors. The elements are copied once on the way; a
+            // member that is sent often is better declared as Tensor<T>.
+            return DataSerializer.TensorComposer(Tensor.FromArray((Array)valueOrSource), warehouse, connection);
         }
         else if (valueOrSource is Types.TypeDefInfo)
         {

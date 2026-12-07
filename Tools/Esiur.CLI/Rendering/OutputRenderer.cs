@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Globalization;
 using System.Text.Json;
+using Esiur.Data;
 using Esiur.Resource;
 
 namespace Esiur.CLI.Rendering;
@@ -135,10 +136,16 @@ public sealed class OutputRenderer(TextWriter output)
     public static object? Normalize(object? value)
     {
         if (value is null || value is string || value.GetType().IsPrimitive
-            || value is decimal || value is DateTime || value is DateTimeOffset || value is Guid)
+            || value is decimal || value is DateTime || value is DateTimeOffset || value is Guid
+            || value is JsonElement)
             return value;
         if (value is Enum) return value.ToString();
         if (value is byte[] bytes) return Convert.ToBase64String(bytes);
+        // A tensor prints in its JSON form: element type, shape and the base64 of its elements.
+        if (value is Array rectangular && Tensor.IsRectangularArrayType(rectangular.GetType()))
+            value = Tensor.FromArray(rectangular);
+        if (value is Tensor tensor)
+            return JsonSerializer.SerializeToElement(tensor);
         if (value is IResource resource) return resource.Instance?.Link;
         if (value is IDictionary dictionary)
         {

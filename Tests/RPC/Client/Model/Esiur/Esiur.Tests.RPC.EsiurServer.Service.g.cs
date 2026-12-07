@@ -183,7 +183,7 @@ namespace Esiur.Tests.RPC.EsiurServer
             get => (object)_properties[1];
             set => SetResourceProperty(1, value);
         }
-        protected override void _EmitEventByIndex(byte index, object args, ResourceCursor cursor, DateTime recordedAt)
+        protected override void _EmitEventByIndex(ushort index, object args, ResourceCursor cursor, DateTime recordedAt)
         {
             switch (index)
             {

@@ -83,25 +83,31 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     // `On`/`Off` listener bags, keyed by property/event index — separate from
     // the single-slot `_events[]` dynamic-member mechanism (`resource.Foo +=
     // handler`) above, which only ever holds one delegate per event.
-    readonly Dictionary<byte, List<Action<object>>> _propertyListeners = new();
-    readonly Dictionary<byte, List<Action<object>>> _eventListeners = new();
+    readonly Dictionary<ushort, List<Action<object>>> _propertyListeners = new();
+    readonly Dictionary<ushort, List<Action<object>>> _eventListeners = new();
     // Events we believe the server currently has us subscribed to — checked
     // before sending a Subscribe/Unsubscribe request, since the server errors
     // (AlreadyListened/AlreadyUnsubscribed) on a redundant one.
-    readonly HashSet<byte> _subscribedEvents = new();
+    readonly HashSet<ushort> _subscribedEvents = new();
     // Last committed occurrence for each event. The sequence belongs to the
     // resource-wide journal; separate checkpoints let subscriptions filter
     // unrelated members without losing replay position.
-    readonly Dictionary<byte, ResourceCursor> _eventCursors = new();
+    readonly Dictionary<ushort, ResourceCursor> _eventCursors = new();
     // Set when the definition changed in place: the next reattach must transfer every property,
     // because the cursor this resource holds describes the old member layout.
     bool _needsFullReattach;
+    // Properties whose value here cannot be trusted until the node sends it whole: a region
+    // could not be applied to it, or a value arrived that its declaration does not accept. The
+    // number is the newest revision discarded for the property.
+    readonly Dictionary<ushort, ulong> _unsynchronized = new();
+    // A request for the whole state is in flight.
+    bool _resynchronizing;
     // Event indices with a subscription-reconciliation loop currently running.
-    readonly HashSet<byte> _reconciling = new();
+    readonly HashSet<ushort> _reconciling = new();
     // Callers of OnAsync wait here until the shared reconciliation loop has
     // confirmed the server-side subscription. This prevents an invocation
     // from racing the first Subscribe request on a newly attached proxy.
-    readonly Dictionary<byte, List<AsyncReply>> _subscriptionWaiters = new();
+    readonly Dictionary<ushort, List<AsyncReply>> _subscriptionWaiters = new();
 
 
 
@@ -239,10 +245,10 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
         _events = new EpResourceEvent[Instance.Definition.Events.Length];
 
-        for (byte i = 0; i < properties.Length; i++)
+        for (var i = 0; i < properties.Length; i++)
         {
-            Instance.SetAge(i, properties[i].Age);
-            Instance.SetModificationDate(i, properties[i].Date);
+            Instance.SetAge((ushort)i, properties[i].Age);
+            Instance.SetModificationDate((ushort)i, properties[i].Date);
             this._properties[i] = properties[i].Value;
         }
 
@@ -271,7 +277,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     /// prior state to merge into), in which case the caller should perform a full attach.
     /// </summary>
     /// <param name="delta">Modified properties keyed by their property index.</param>
-    internal bool _Reattach(Map<byte, PropertyValue> delta, ResourceCursor cursor)
+    internal bool _Reattach(Map<ushort, PropertyValue> delta, ResourceCursor cursor)
     {
         if (_properties == null || _events == null)
             return false; // no prior state — caller should perform a full attach instead.
@@ -352,7 +358,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         _needsFullReattach = true;
     }
 
-    static void RemapKeys<T>(Dictionary<byte, T> map, Dictionary<string, byte> previous, Func<string, byte?> newIndexOf)
+    static void RemapKeys<T>(Dictionary<ushort, T> map, Dictionary<string, ushort> previous, Func<string, ushort?> newIndexOf)
     {
         lock (map)
         {
@@ -364,7 +370,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
             map.Clear();
 
             foreach (var entry in entries)
-                if (oldNames.TryGetValue(entry.Key, out var name) && newIndexOf(name) is byte newIndex)
+                if (oldNames.TryGetValue(entry.Key, out var name) && newIndexOf(name) is ushort newIndex)
                     map[newIndex] = entry.Value;
         }
     }
@@ -374,13 +380,13 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     // have renumbered or extended its type since (docs/typedef-sync.md). Generated proxies call
     // these with the generated index as a fast path; a member that no longer exists throws
     // EpMemberUnavailableException.
-    protected byte _FunctionIndex(string name, byte generatedIndex)
+    protected ushort _FunctionIndex(string name, ushort generatedIndex)
         => EpMemberBinding.Function(Instance.Definition, name, generatedIndex);
 
-    protected byte _PropertyIndex(string name, byte generatedIndex)
+    protected ushort _PropertyIndex(string name, ushort generatedIndex)
         => EpMemberBinding.Property(Instance.Definition, name, generatedIndex);
 
-    protected byte _EventIndex(string name, byte generatedIndex)
+    protected ushort _EventIndex(string name, ushort generatedIndex)
         => EpMemberBinding.Event(Instance.Definition, name, generatedIndex);
 
     /// <summary>
@@ -390,7 +396,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     protected static T _Cast<T>(object value) => (T)RuntimeCaster.Cast(value, typeof(T))!;
 
     /// <summary>The current value of the property <paramref name="name"/>.</summary>
-    protected object _PropertyValue(string name, byte generatedIndex)
+    protected object _PropertyValue(string name, ushort generatedIndex)
         => _properties[_PropertyIndex(name, generatedIndex)];
 
     /// <summary>
@@ -402,7 +408,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     }
 
     protected internal virtual void _EmitEventByIndex(
-        byte index,
+        ushort index,
         object args,
         ResourceCursor cursor,
         DateTime recordedAt)
@@ -423,7 +429,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         DispatchListeners(_eventListeners, index, args);
     }
 
-    public AsyncReply _Invoke(byte index, object args)
+    public AsyncReply _Invoke(ushort index, object args)
     {
 
         if (_status == ResourceStatus.Destroyed)
@@ -440,6 +446,14 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         if (ft == null)
             throw new Exception("Function definition not found.");
 
+        var mismatch = EpConnection.DescribeArgumentMismatch(ft, args);
+        if (mismatch != null)
+            throw new ArgumentException(mismatch);
+
+        // A list given for a tensor, or a rank-1 tensor given for a list, is sent in the
+        // declared form.
+        args = EpConnection.ConformArguments(ft, args);
+
         if (ft.IsStatic)
             return ft.StreamMode == StreamMode.None
                 ? _connection.StaticCall(Instance.Definition.Id, index, args)
@@ -450,7 +464,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
             : _connection.SendStreamInvoke(_instanceId, index, args, ft.StreamMode);
     }
 
-    public AsyncStreamReply<T> _InvokeStream<T>(byte index, object args)
+    public AsyncStreamReply<T> _InvokeStream<T>(ushort index, object args)
     {
         if (_status == ResourceStatus.Destroyed)
             throw new Exception("Trying to access a destroyed object.");
@@ -629,7 +643,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         return this;
     }
 
-    static void AddListener(Dictionary<byte, List<Action<object>>> map, byte index, Action<object> callback)
+    static void AddListener(Dictionary<ushort, List<Action<object>>> map, ushort index, Action<object> callback)
     {
         lock (map)
         {
@@ -642,20 +656,20 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         }
     }
 
-    static void RemoveListener(Dictionary<byte, List<Action<object>>> map, byte index, Action<object> callback)
+    static void RemoveListener(Dictionary<ushort, List<Action<object>>> map, ushort index, Action<object> callback)
     {
         lock (map)
             if (map.TryGetValue(index, out var list))
                 list.Remove(callback);
     }
 
-    static int ListenerCount(Dictionary<byte, List<Action<object>>> map, byte index)
+    static int ListenerCount(Dictionary<ushort, List<Action<object>>> map, ushort index)
     {
         lock (map)
             return map.TryGetValue(index, out var list) ? list.Count : 0;
     }
 
-    static void DispatchListeners(Dictionary<byte, List<Action<object>>> map, byte index, object value)
+    static void DispatchListeners(Dictionary<ushort, List<Action<object>>> map, ushort index, object value)
     {
         Action<object>[] callbacks;
         lock (map)
@@ -756,7 +770,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         });
     }
 
-    void CompleteSubscriptionReconciliation(byte eventIndex, AsyncException error)
+    void CompleteSubscriptionReconciliation(ushort eventIndex, AsyncException error)
     {
         lock (_reconciling) _reconciling.Remove(eventIndex);
 
@@ -845,11 +859,11 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     ///// </summary>
     ///// <param name="index">Zero-based property index.</param>
     ///// <returns>Value</returns>
-    //protected internal object _Get(byte index)
+    //protected internal object _Get(ushort index)
     //{
     //}
 
-    public bool TryGetPropertyValue(byte index, out object value)
+    public bool TryGetPropertyValue(ushort index, out object value)
     {
         if (index >= _properties.Length)
         {
@@ -895,7 +909,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
 
     internal void _UpdatePropertyByIndex(
-        byte index,
+        ushort index,
         object value,
         ResourceCursor cursor,
         DateTime recordedAt)
@@ -903,9 +917,221 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
         var pt = Instance.Definition.GetPropertyDefByIndex(index);
         if (!Instance.IsNewerPropertyRevision(index, cursor))
             return;
+
+        // The node validates before it sends, so this is a peer that broke its own declaration.
+        // The update is dropped, the copy keeps its last valid value and revision, and the
+        // node is asked for the whole state.
+        var mismatch = TruTensor.DescribeMismatch(pt?.ValueType, value);
+        if (mismatch != null)
+        {
+            Global.Log("EpResource:PropertyModified", LogType.Warning,
+                $"Dropped an update of `{Instance.Definition.Name}`: property `{pt.Name}` {mismatch}");
+            RequestResynchronization(index, cursor.Revision);
+            return;
+        }
+
+        // A whole value is something later regions can build on again.
+        lock (_unsynchronized)
+            _unsynchronized.Remove(index);
+
         _properties[index] = value;
         Instance.ApplyRemotePropertyModification(pt, value, cursor, recordedAt);
         DispatchListeners(_propertyListeners, index, value);
+    }
+
+    /// <summary>
+    /// Applies a region update: the elements are copied into the buffer this proxy holds, and
+    /// the tensor object is replaced with a new one over that buffer, so that code comparing
+    /// references sees a change. An update that does not fit the value held, or that builds on
+    /// another revision than the one held, is never guessed at: it is discarded and the node is
+    /// asked for the whole state.
+    /// </summary>
+    internal void _UpdatePropertyRegionByIndex(
+        ushort index,
+        ulong baseAge,
+        int[] offset,
+        object value,
+        ResourceCursor cursor,
+        DateTime recordedAt)
+    {
+        var pt = Instance.Definition.GetPropertyDefByIndex(index);
+        if (pt == null || !Instance.IsNewerPropertyRevision(index, cursor))
+            return;
+
+        bool waiting;
+        lock (_unsynchronized)
+            waiting = _unsynchronized.ContainsKey(index);
+
+        if (waiting)
+        {
+            // The whole value is on its way; this region may or may not be in it.
+            RequestResynchronization(index, cursor.Revision);
+            return;
+        }
+
+        var current = _properties[index] as Tensor;
+        var elements = value as Tensor;
+        var heldAge = Instance.GetAge(index) ?? 0;
+        string reason = null;
+
+        // The region is a change to one revision of the tensor. A copy at another revision
+        // has missed an update, whatever lost it, and the elements would land on old content.
+        if (cursor.Generation != Instance.Generation)
+            reason = "belongs to another generation than the update";
+        else if (heldAge != baseAge)
+            reason = $"is at revision {heldAge} and the update builds on revision {baseAge}";
+        else if (current == null)
+            reason = "holds no tensor";
+        else if (elements == null)
+            reason = $"is {current} and the update carries no tensor";
+        else if (elements.ElementType != current.ElementType)
+            reason = $"is {current} and cannot take a region of {elements.ElementType}";
+        else if (!TensorRegion.Fits(current.ShapeArray, offset, elements.ShapeArray))
+            reason = $"is {current} and {TensorRegion.DescribeMissing(offset, elements.Shape)}";
+
+        if (reason != null)
+        {
+            Global.Log("EpResource:PropertyRegionModified", LogType.Warning,
+                $"Discarded a region update of `{Instance.Definition.Name}`: property `{pt.Name}` {reason}.");
+            RequestResynchronization(index, cursor.Revision);
+            return;
+        }
+
+        var region = new TensorRegion(offset, elements);
+        current.AssignRegion(region);
+
+        var replaced = current.WithSameBuffer();
+
+        _properties[index] = replaced;
+        Instance.ApplyRemotePropertyModification(pt, replaced, cursor, recordedAt, region);
+        DispatchListeners(_propertyListeners, index, replaced);
+    }
+
+    /// <summary>
+    /// Marks a property as not trustworthy and asks the node for the whole state, once for any
+    /// number of properties that fail while the request is in flight.
+    /// </summary>
+    void RequestResynchronization(ushort index, ulong discardedRevision)
+    {
+        lock (_unsynchronized)
+        {
+            if (!_unsynchronized.TryGetValue(index, out var newest) || discardedRevision > newest)
+                _unsynchronized[index] = discardedRevision;
+
+            // A proxy without a connection keeps the mark; the reattach of the next
+            // connection brings the state.
+            if (_resynchronizing || _connection == null)
+                return;
+
+            _resynchronizing = true;
+        }
+
+        _connection.Resynchronize(this).Error(ex =>
+        {
+            // The properties stay marked, so the next update that cannot be applied asks again.
+            lock (_unsynchronized)
+                _resynchronizing = false;
+
+            Global.Log("EpResource:Resynchronize", LogType.Warning,
+                $"`{Instance.Definition.Name}` could not be resynchronized: {ex.Message}");
+        });
+    }
+
+    /// <summary>
+    /// Merges the whole state the node sent in answer to <see cref="RequestResynchronization"/>.
+    /// A property this proxy already holds at a newer revision is kept, and so is the last valid
+    /// value of a property whose new value breaks its declaration.
+    /// </summary>
+    internal void _Resynchronize(Map<ushort, PropertyValue> state, ResourceCursor cursor)
+    {
+        if (_properties == null)
+            return;
+
+        var sameGeneration = Instance.Generation == cursor.Generation;
+        var again = false;
+
+        foreach (var kv in state)
+        {
+            var index = kv.Key;
+            if (index >= _properties.Length)
+                continue;
+
+            var pt = Instance.Definition.GetPropertyDefByIndex(index);
+            if (pt == null)
+                continue;
+
+            var age = kv.Value.Age ?? 0;
+            var propertyCursor = new ResourceCursor(cursor.Generation, age);
+
+            ulong discarded;
+            bool marked;
+            lock (_unsynchronized)
+                marked = _unsynchronized.TryGetValue(index, out discarded);
+
+            // An update newer than this snapshot was discarded while it was on its way.
+            if (marked && sameGeneration && discarded > age)
+            {
+                again = true;
+                continue;
+            }
+
+            var mismatch = TruTensor.DescribeMismatch(pt.ValueType, kv.Value.Value);
+            if (mismatch != null)
+            {
+                Global.Log("EpResource:Resynchronize", LogType.Warning,
+                    $"Kept the last value of `{Instance.Definition.Name}`: property `{pt.Name}` {mismatch}");
+                lock (_unsynchronized)
+                    _unsynchronized.Remove(index);
+                continue;
+            }
+
+            lock (_unsynchronized)
+                _unsynchronized.Remove(index);
+
+            // Marked properties take the snapshot even at the revision already recorded: the
+            // revision is right and the content is what could not be trusted.
+            if (!marked && sameGeneration && !Instance.IsNewerPropertyRevision(index, propertyCursor))
+                continue;
+
+            _properties[index] = kv.Value.Value;
+            Instance.SetAge(index, kv.Value.Age);
+            Instance.SetModificationDate(index, kv.Value.Date);
+            Instance.ApplyRemotePropertyModification(pt, kv.Value.Value, propertyCursor, kv.Value.Date ?? DateTime.UtcNow);
+            DispatchListeners(_propertyListeners, index, kv.Value.Value);
+        }
+
+        Instance.ObserveRemoteCursor(cursor, DateTime.MinValue);
+
+        if (!sameGeneration)
+        {
+            lock (_eventCursors)
+                foreach (var eventDef in Instance.Definition.Events)
+                    _eventCursors[eventDef.Index] = cursor;
+        }
+
+        lock (_unsynchronized)
+            _resynchronizing = false;
+
+        // The node replaced the attachment, which dropped its event subscriptions.
+        ReconcileAllSubscriptions();
+
+        if (again)
+        {
+            ushort index = 0;
+            ulong revision = 0;
+
+            lock (_unsynchronized)
+            {
+                foreach (var kv in _unsynchronized)
+                {
+                    index = kv.Key;
+                    revision = kv.Value;
+                    break;
+                }
+            }
+
+            RequestResynchronization(index, revision);
+        }
     }
 
     /// <summary>
@@ -914,7 +1140,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     /// <param name="index">Zero-based property index.</param>
     /// <param name="value">Value</param>
     /// <returns>Indicator when the property is set.</returns>
-    //protected object _SetSync(byte index, object value)
+    //protected object _SetSync(ushort index, object value)
     //{
     //}
 
@@ -924,7 +1150,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     ///// <param name="index">Zero-based property index.</param>
     ///// <param name="value">Value</param>
     ///// <returns>Indicator when the property is set.</returns>
-    //protected internal AsyncReply<object> _Set(byte index, object value)
+    //protected internal AsyncReply<object> _Set(ushort index, object value)
     //{
     //}
 
@@ -1027,23 +1253,23 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
     {
         var props = new PropertyValue[_properties.Length];
 
-        for (byte i = 0; i < _properties.Length; i++)
+        for (var i = 0; i < _properties.Length; i++)
             props[i] = new PropertyValue(_properties[i],
-                                        Instance.GetAge(i),
-                                        Instance.GetModificationDate(i));
+                                        Instance.GetAge((ushort)i),
+                                        Instance.GetModificationDate((ushort)i));
 
         return props;
     }
 
-    public Map<byte, PropertyValue> SerializeResourceAfter(ulong age = 0)
+    public Map<ushort, PropertyValue> SerializeResourceAfter(ulong age = 0)
     {
-        var rt = new Map<byte, PropertyValue>();
+        var rt = new Map<ushort, PropertyValue>();
 
-        for (byte i = 0; i < _properties.Length; i++)
-            if (Instance.GetAge(i) > age)
-                rt.Add(i, new PropertyValue(_properties[i],
-                                            Instance.GetAge(i),
-                                            Instance.GetModificationDate(i)));
+        for (var i = 0; i < _properties.Length; i++)
+            if (Instance.GetAge((ushort)i) > age)
+                rt.Add((ushort)i, new PropertyValue(_properties[i],
+                                            Instance.GetAge((ushort)i),
+                                            Instance.GetModificationDate((ushort)i)));
 
 
         return rt;
@@ -1052,14 +1278,14 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
 
 
-    public object GetResourceProperty(byte index)
+    public object GetResourceProperty(ushort index)
     {
         if (index >= _properties.Length)
             return null;
         return _properties[index];
     }
 
-    public AsyncReply SetResourcePropertyAsync(byte index, object value)
+    public AsyncReply SetResourcePropertyAsync(ushort index, object value)
     {
         if (_status == ResourceStatus.Destroyed)
             throw new Exception("Trying to access a destroyed object.");
@@ -1072,6 +1298,13 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
         if (index >= _properties.Length)
             throw new Exception("Property index not found."); ;
+
+        var definition = Instance.Definition.GetPropertyDefByIndex(index);
+        var mismatch = TruTensor.DescribeMismatch(definition?.ValueType, value);
+        if (mismatch != null)
+            throw new ArgumentException($"Property `{definition.Name}` {mismatch}");
+
+        value = TensorCaster.ConformToDeclared(definition?.ValueType, value);
 
         var reply = new AsyncReply<object>();
 
@@ -1089,7 +1322,7 @@ public class EpResource : DynamicObject, IResource, INotifyPropertyChanged, IDyn
 
     }
 
-    public void SetResourceProperty(byte index, object value)
+    public void SetResourceProperty(ushort index, object value)
     {
         // Don't set the same current value
         if (_properties[index] == value)

@@ -27,6 +27,10 @@ public static class TypeScriptTypeMapper
         TruTypeDef { TypeDef: not null } reference =>
             names.TryGetValue(reference.TypeDef.Id, out var name) ? name : "unknown",
         TruTypeDef => "unknown",
+        // esiur-ts decodes every tensor as its `Tensor` class (exported from "esiur"), whose
+        // element type and shape are runtime values. The declared ones go into the member's
+        // documentation comment: see DescribeTensors.
+        TruTensor => "Tensor",
         TruComposite composite => MapComposite(composite, names),
         TruPrimitive primitive => MapPrimitive(primitive.Identifier),
         _ => "unknown",
@@ -53,7 +57,7 @@ public static class TypeScriptTypeMapper
         TruIdentifier.UInt8 or TruIdentifier.Int8
             or TruIdentifier.UInt16 or TruIdentifier.Int16
             or TruIdentifier.UInt32 or TruIdentifier.Int32
-            or TruIdentifier.Float32 or TruIdentifier.Float64 => "number",
+            or TruIdentifier.Float16 or TruIdentifier.Float32 or TruIdentifier.Float64 => "number",
         // esiur-ts decodes 64-bit integers as `bigint` to avoid precision loss.
         TruIdentifier.Int64 or TruIdentifier.UInt64 => "bigint",
         // esiur-ts decodes Decimal as its own Decimal128 class (exported from "esiur").
@@ -77,4 +81,41 @@ public static class TypeScriptTypeMapper
         TruComposite composite => composite.SubTypes.Any(UsesDecimal128),
         _ => false,
     };
+
+    /// <summary>True when any type reachable from <paramref name="type"/> is a tensor, so the
+    /// emitter knows whether to import <c>Tensor</c>.</summary>
+    public static bool UsesTensor(Tru? type) => type switch
+    {
+        null => false,
+        TruTensor => true,
+        TruComposite composite => composite.SubTypes.Any(UsesTensor),
+        _ => false,
+    };
+
+    /// <summary>
+    /// The wire type of a declaration that involves a tensor, for example
+    /// <c>Tensor&lt;Float32&gt;[*,768]</c> or <c>Tensor&lt;Float32&gt;[768][]</c>, or null when it
+    /// involves none. The TypeScript type says only <c>Tensor</c>, so this is what tells the
+    /// reader of a generated stub which element type and shape the member takes.
+    /// </summary>
+    public static string? DescribeTensors(Tru? type) => UsesTensor(type) ? Describe(type!) : null;
+
+    static string Describe(Tru type)
+    {
+        // A tensor descriptor prints itself, nullable marker included.
+        if (type is TruTensor tensor)
+            return tensor.ToString();
+
+        var text = type switch
+        {
+            TruComposite { Identifier: TruIdentifier.TypedList } list => $"{Describe(list.SubTypes[0])}[]",
+            TruComposite { Identifier: TruIdentifier.TypedMap } map =>
+                $"Map<{Describe(map.SubTypes[0])}, {Describe(map.SubTypes[1])}>",
+            TruComposite tuple => $"({string.Join(", ", tuple.SubTypes.Select(Describe))})",
+            TruTypeDef { TypeDef: not null } reference => reference.TypeDef.Name,
+            _ => type.Identifier.ToString(),
+        };
+
+        return type.Nullable ? text + "?" : text;
+    }
 }

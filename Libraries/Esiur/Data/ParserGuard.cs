@@ -131,6 +131,10 @@ internal static class ParserGuard
 
     static int GetTypeMetadataDepth(Tru tru)
     {
+        // A tensor and its element type, like a typed list and its element.
+        if (tru is TruTensor)
+            return 2;
+
         if (tru is not TruComposite composite || composite.SubTypes == null || composite.SubTypes.Length == 0)
             return 1;
 

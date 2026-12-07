@@ -281,6 +281,78 @@ public struct Tdu
     }
 
 
+    /// <summary>
+    /// Creates a <see cref="TduIdentifier.Typed"/> TDU with room for
+    /// <paramref name="contentLength"/> bytes of content, which the caller writes in place at
+    /// <paramref name="contentOffset"/>. This avoids building the content in a separate array
+    /// and copying it, which matters when the content is megabytes of tensor elements.
+    /// </summary>
+    internal static Tdu CreateTyped(Tru metadata, ulong contentLength, EpConnection? connection, out int contentOffset)
+    {
+        if (metadata == null)
+            throw new ArgumentNullException(nameof(metadata));
+
+        ParserGuard.EnsureRemoteTypeMetadataDepth(connection, metadata);
+        var metadataData = metadata.Compose(connection);
+        var length = (ulong)metadataData.Length + contentLength;
+
+        // The length is written big-endian in the fewest bytes that hold it, as in the constructor.
+        var lengthBytes = 1;
+        while (lengthBytes < 7 && (length >> (8 * lengthBytes)) != 0)
+            lengthBytes++;
+
+        if ((ulong)(1 + lengthBytes) + length > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(contentLength), "The value is too large for one TDU.");
+
+        var composed = new byte[1 + lengthBytes + (int)length];
+        composed[0] = (byte)((byte)TduIdentifier.Typed | (lengthBytes << 3));
+
+        for (var i = 0; i < lengthBytes; i++)
+            composed[1 + i] = (byte)(length >> (8 * (lengthBytes - 1 - i)));
+
+        Buffer.BlockCopy(metadataData, 0, composed, 1 + lengthBytes, metadataData.Length);
+        contentOffset = 1 + lengthBytes + metadataData.Length;
+
+        return new Tdu
+        {
+            Identifier = TduIdentifier.Typed,
+            Class = TduClass.Typed,
+            Metadata = metadata,
+            Composed = composed,
+            ContentOffset = (uint)contentOffset,
+        };
+    }
+
+    /// <summary>
+    /// Bytes the header of a dynamic or typed TDU takes: the identifier and the length, written
+    /// big-endian in the fewest bytes that hold it. An empty TDU is the identifier alone.
+    /// </summary>
+    internal static int HeaderSize(ulong length)
+    {
+        if (length == 0)
+            return 1;
+
+        var lengthBytes = 1;
+        while (lengthBytes < 7 && (length >> (8 * lengthBytes)) != 0)
+            lengthBytes++;
+
+        return 1 + lengthBytes;
+    }
+
+    /// <summary>Writes the header <see cref="HeaderSize"/> measures and returns its size.</summary>
+    internal static int WriteHeader(byte[] target, int offset, TduIdentifier identifier, ulong length)
+    {
+        var size = HeaderSize(length);
+        var lengthBytes = size - 1;
+
+        target[offset] = (byte)((byte)identifier | (lengthBytes << 3));
+
+        for (var i = 0; i < lengthBytes; i++)
+            target[offset + 1 + i] = (byte)(length >> (8 * (lengthBytes - 1 - i)));
+
+        return size;
+    }
+
     public bool MatchType(Tdu with)
     {
         if (Identifier != with.Identifier)

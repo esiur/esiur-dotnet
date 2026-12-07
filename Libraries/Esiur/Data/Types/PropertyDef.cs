@@ -63,7 +63,7 @@ public class PropertyDef : MemberDef
     }
 
     public static async AsyncReply<ParseResult<PropertyDef>> ParseAsync(
-        byte[] data, uint offset, byte index, bool inherited,
+        byte[] data, uint offset, ushort index, bool inherited,
         EpConnection connection, ulong[] requestSequence)
     {
         var originalOffset = offset;
@@ -127,7 +127,7 @@ public class PropertyDef : MemberDef
         return $"{Name}: {ValueType}";
     }
 
-    //public static async AsyncReply<ParseResult<PropertyDef>> ParseAsync(byte[] data, uint offset, byte index, bool inherited, EpConnection connection, ulong[] requestSequence)
+    //public static async AsyncReply<ParseResult<PropertyDef>> ParseAsync(byte[] data, uint offset, ushort index, bool inherited, EpConnection connection, ulong[] requestSequence)
     //{
     //    var oOffset = offset;
 
@@ -244,7 +244,7 @@ public class PropertyDef : MemberDef
 
  
 
-    public static PropertyDef MakePropertyDef(Warehouse warehouse, Type type, PropertyInfo pi, string name, byte index, TypeDef typeDef)
+    public static PropertyDef MakePropertyDef(Warehouse warehouse, Type type, PropertyInfo pi, string name, ushort index, TypeDef typeDef)
     {
         var genericPropType = pi.PropertyType.IsGenericType ? pi.PropertyType.GetGenericTypeDefinition() : null;
         // @TODO: need to check if the type is remote
@@ -255,6 +255,8 @@ public class PropertyDef : MemberDef
 
         if (propType == null)
             throw new Exception($"Unsupported type `{pi.PropertyType}` in property `{type.Name}.{pi.Name}`");
+
+        propType = TensorShapeAttribute.Apply(propType, pi, $"{type.Name}.{pi.Name}");
 
         var annotationAttrs = pi.GetCustomAttributes<AnnotationAttribute>(true);
         var historicalAttr = pi.GetCustomAttribute<HistoricalAttribute>(true);
@@ -335,7 +337,7 @@ public class PropertyDef : MemberDef
     }
 
     public static PropertyDef MakePropertyDef(
-        Warehouse warehouse, Type type, PropertyInfo pi, string name, byte index,
+        Warehouse warehouse, Type type, PropertyInfo pi, string name, ushort index,
         PropertyPermission permission, TypeDef typeDef)
     {
         var definition = MakePropertyDef(warehouse, type, pi, name, index, typeDef);

@@ -19,7 +19,7 @@ public class ConstantDef : MemberDef
     public FieldInfo FieldInfo { get; set; }
 
 
-    public static async AsyncReply< ParseResult<ConstantDef>> ParseAsync(byte[] data, uint offset, byte index, bool inherited, EpConnection connection, ulong[] requestSequence)
+    public static async AsyncReply< ParseResult<ConstantDef>> ParseAsync(byte[] data, uint offset, ushort index, bool inherited, EpConnection connection, ulong[] requestSequence)
     {
         var oOffset = offset;
 
@@ -102,7 +102,7 @@ public class ConstantDef : MemberDef
     }
 
 
-    public static ConstantDef MakeConstantDef(Warehouse warehouse, Type type, FieldInfo ci, byte index = 0, string customName = null, TypeDef typeDef = null)
+    public static ConstantDef MakeConstantDef(Warehouse warehouse, Type type, FieldInfo ci, ushort index = 0, string customName = null, TypeDef typeDef = null)
     {
         var annotationAttrs = ci.GetCustomAttributes<AnnotationAttribute>(true);
 

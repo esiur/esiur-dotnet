@@ -22,6 +22,14 @@ namespace Esiur.Proxy
     [Generator(LanguageNames.CSharp)]
     public sealed class ResourceGenerator : IIncrementalGenerator
     {
+        // How a field's type is written on the property generated for it: the compiler's own
+        // spelling, except that a rectangular array is `float[,]` and not `float[*,*]`, which
+        // is how messages show it and is not C#.
+        static readonly SymbolDisplayFormat MemberTypeFormat =
+            SymbolDisplayFormat.CSharpErrorMessageFormat.WithMiscellaneousOptions(
+                SymbolDisplayFormat.CSharpErrorMessageFormat.MiscellaneousOptions
+                & ~SymbolDisplayMiscellaneousOptions.UseAsterisksInMultiDimensionalArrays);
+
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             // 1) Discover candidate classes via a cheap syntax filter
@@ -132,11 +140,11 @@ namespace Esiur.Proxy
                             
                             if (f.Type.Name.StartsWith("ResourceEventHandler") || f.Type.Name.StartsWith("CustomResourceEventHandler"))
                             {
-                                code.AppendLine($"\tpublic event {f.Type} {pn};");
+                                code.AppendLine($"\tpublic event {f.Type.ToDisplayString(MemberTypeFormat)} {pn};");
                             }
                             else
                             {
-                                code.AppendLine($"\tpublic {f.Type} {pn} {{");
+                                code.AppendLine($"\tpublic {f.Type.ToDisplayString(MemberTypeFormat)} {pn} {{");
                                 code.AppendLine($"\t\t get => {fn};");
                                 code.AppendLine($"\t\t set {{");
                                 code.AppendLine($"\t\t this.{fn} = value;");

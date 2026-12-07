@@ -160,6 +160,43 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
         }
     }
 
+    /// <summary>
+    /// Queues a buffer that nothing changes after this call. A socket that can keeps the array
+    /// itself and skips its defensive copy. A refusal by the socket is returned as a failed
+    /// reply and not swallowed, because the caller has to know the data was not queued.
+    /// </summary>
+    internal AsyncReply<bool> SendOwnedAsync(byte[] message)
+    {
+        var socket = sock;
+        if (socket == null)
+            return new AsyncReply<bool>(false);
+
+        try
+        {
+            lastAction = DateTime.Now;
+
+            if (socket is IOwnedSendSocket owned)
+                return owned.SendOwnedAsync(message);
+
+            try
+            {
+                return socket.SendAsync(message, 0, message.Length);
+            }
+            catch (NotImplementedException)
+            {
+                // A socket without an asynchronous send reports nothing about completion.
+                socket.Send(message);
+                return new AsyncReply<bool>(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            var failed = new AsyncReply<bool>();
+            failed.TriggerError(ex);
+            return failed;
+        }
+    }
+
     public virtual void Send(byte[] msg)
     {
         try

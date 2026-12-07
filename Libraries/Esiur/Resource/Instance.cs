@@ -255,7 +255,7 @@ public class Instance
 	/// </summary>
 	/// <param name="index">Zero-based property index.</param>
 	/// <returns>Age.</returns>
-	public ulong? GetAge(byte index)
+	public ulong? GetAge(ushort index)
 	{
 		if (index < ages.Count)
 			return ages[index];
@@ -268,7 +268,7 @@ public class Instance
 	/// </summary>
 	/// <param name="index">Zero-based property index.</param>
 	/// <param name="value">Age.</param>
-	public void SetAge(byte index, ulong? value)
+	public void SetAge(ushort index, ulong? value)
 	{
 		if (index < ages.Count)
 		{
@@ -283,7 +283,7 @@ public class Instance
 	/// </summary>
 	/// <param name="index">Zero-based property index.</param>
 	/// <param name="value">Modification date.</param>
-	public void SetModificationDate(byte index, DateTime? value)
+	public void SetModificationDate(ushort index, DateTime? value)
 	{
 		if (index < modificationDates.Count)
 		{
@@ -298,7 +298,7 @@ public class Instance
 	/// </summary>
 	/// <param name="index">Zero-based property index</param>
 	/// <returns>Modification date.</returns>
-	public DateTime? GetModificationDate(byte index)
+	public DateTime? GetModificationDate(ushort index)
 	{
 		if (index < modificationDates.Count)
 			return modificationDates[index];
@@ -431,9 +431,9 @@ public class Instance
 	/// <returns></returns>
 	public bool Deserialize(PropertyValue[] properties)
 	{
-		for (byte i = 0; i < properties.Length; i++)
+		for (var i = 0; i < properties.Length; i++)
 		{
-			var pt = this.definition.GetPropertyDefByIndex(i);
+			var pt = this.definition.GetPropertyDefByIndex((ushort)i);
 			if (pt != null)
 			{
 				var pv = properties[i];
@@ -483,7 +483,14 @@ public class Instance
 	/// Export all properties with ResourceProperty attributed as bytes array after a specific age.
 	/// </summary>
 	/// <returns></returns>
-	public Map<byte, PropertyValue> SerializeAfter(ulong age = 0)
+	public Map<ushort, PropertyValue> SerializeAfter(ulong age = 0)
+		=> SerializeAfter(age, null);
+
+	/// <summary>
+	/// Exports the properties modified after an age, and those in <paramref name="always"/>
+	/// whatever their age.
+	/// </summary>
+	internal Map<ushort, PropertyValue> SerializeAfter(ulong age, ICollection<ushort> always)
 	{
 		IResource res;
 
@@ -491,13 +498,23 @@ public class Instance
 			throw new Exception("Resource no longer available.");
 
 		if (res is IDynamicResource dynamicResource)
-			return dynamicResource.SerializeResourceAfter(age);
+		{
+			var after = dynamicResource.SerializeResourceAfter(age);
 
-		var props = new Map<byte, PropertyValue>();
+			if (always != null)
+				foreach (var index in always)
+					if (!after.ContainsKey(index) && index < ages.Count)
+						after.Add(index, new PropertyValue(
+							dynamicResource.GetResourceProperty(index), ages[index], modificationDates[index]));
+
+			return after;
+		}
+
+		var props = new Map<ushort, PropertyValue>();
 
 		foreach (var pt in definition.Properties)
 		{
-			if (res.Instance.GetAge(pt.Index) > age)
+			if (res.Instance.GetAge(pt.Index) > age || (always != null && always.Contains(pt.Index)))
 			{
 				var rt = pt.PropertyInfo.GetValue(res, null);
 				props.Add(pt.Index,
@@ -511,12 +528,12 @@ public class Instance
 	}
 
 	/// <summary>Exports every property keyed by its member index.</summary>
-	public Map<byte, PropertyValue> SerializeMap()
+	public Map<ushort, PropertyValue> SerializeMap()
 	{
 		var values = Serialize();
-		var map = new Map<byte, PropertyValue>();
-		for (byte index = 0; index < values.Length; index++)
-			map.Add(index, values[index]);
+		var map = new Map<ushort, PropertyValue>();
+		for (var index = 0; index < values.Length; index++)
+			map.Add((ushort)index, values[index]);
 		return map;
 	}
 
@@ -539,6 +556,11 @@ public class Instance
 
 	internal void EmitModification(PropertyDef pt, object value)
 	{
+		// A tensor that its declaration does not accept is refused before it is stored,
+		// journaled or sent (docs/tensor-type.md, "Shape validation").
+		var mismatch = TruTensor.DescribeMismatch(pt.ValueType, value);
+		if (mismatch != null)
+			throw new ArgumentException($"Property `{pt.Name}` {mismatch}");
 
 		IResource res;
 		if (this.resource.TryGetTarget(out res))
@@ -566,6 +588,85 @@ public class Instance
 	}
 
 	/// <summary>
+	/// Publishes a change to part of a tensor property that was made in place
+	/// (docs/tensor-type.md, "Region updates"). The region is copied out of the tensor once,
+	/// here, and that copy is what the attached connections receive.
+	/// </summary>
+	internal void EmitRegionModification(PropertyDef pt, object value, int[] offset, int[] size)
+	{
+		var mismatch = TruTensor.DescribeMismatch(pt.ValueType, value);
+		if (mismatch != null)
+			throw new ArgumentException($"Property `{pt.Name}` {mismatch}");
+
+		var tensor = value as Tensor;
+		var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
+			? (Array)value
+			: null;
+
+		if (tensor == null && array == null)
+			throw new ArgumentException($"Property `{pt.Name}` holds no tensor to take a region of.");
+
+		var shape = tensor != null ? tensor.ShapeArray : ShapeOf(array);
+
+		if (!TensorRegion.Fits(shape, offset, size))
+			throw new ArgumentException(
+				$"Property `{pt.Name}` is {(tensor != null ? tensor.ToString() : $"Tensor<{Tensor.GetElementIdentifier(array.GetType().GetElementType())}>{Tensor.FormatShape(shape)}")} " +
+				$"and {TensorRegion.DescribeMissing(offset, size)}.");
+
+		IResource res;
+		if (this.resource.TryGetTarget(out res))
+		{
+			lock (journalSync)
+			{
+				// Copied inside the lock, so that two region updates of the same elements are
+				// applied by a receiver in the order their contents were read.
+				var region = new TensorRegion(
+					offset,
+					tensor != null ? tensor.CopyRegion(offset, size) : Tensor.CopyRegionOf(array, offset, size));
+
+				// The revision this region builds on. A receiver whose copy is at another
+				// revision has missed something and asks for the whole value.
+				var baseAge = ages[pt.Index] ?? 0;
+
+				var cursor = NextCursor();
+				var now = DateTime.UtcNow;
+
+				ages[pt.Index] = cursor.Revision;
+				modificationDates[pt.Index] = now;
+				instanceModificationDate = now;
+
+				// A store that can use the region is given it; any other writes the whole value.
+				if (store is IRegionStore regions)
+					regions.ModifyRegion(res, pt, region, value, cursor.Revision, now);
+				else
+					store.Modify(res, pt, value, cursor.Revision, now);
+
+				// The journal keeps the region. The whole value goes with it for a journal that
+				// holds nothing the region applies to, and is valid only during the call.
+				CommitJournal(res, new ResourceJournalEntry(
+					cursor,
+					now,
+					ResourceJournalEntryKind.PropertyRegionModified,
+					pt.Index,
+					region,
+					value), pt.Historical);
+
+				PropertyModified?.Invoke(new PropertyModificationInfo(res, pt, value, cursor, now, region, baseAge));
+			}
+		}
+	}
+
+	static int[] ShapeOf(Array array)
+	{
+		var shape = new int[array.Rank];
+
+		for (var i = 0; i < shape.Length; i++)
+			shape[i] = array.GetLength(i);
+
+		return shape;
+	}
+
+	/// <summary>
 	/// Notify listeners that a property was modified.
 	/// </summary>
 	/// <param name="propertyName"></param>
@@ -582,6 +683,30 @@ public class Instance
 			var pt = definition.GetPropertyDefByName(propertyName);
 			EmitModification(pt, value);
 		}
+	}
+
+	/// <summary>
+	/// Notifies listeners that part of a tensor property was changed in place. The attached
+	/// peers receive only the region: <paramref name="offset"/> is where it starts and
+	/// <paramref name="size"/> its extent, one entry per dimension. The shape of the tensor
+	/// must not have changed; a change of shape is published with <see cref="Modified"/>.
+	/// </summary>
+	public void ModifiedRegion(string propertyName, int[] offset, int[] size)
+	{
+		if (loading)
+			return;
+
+		var pt = definition.GetPropertyDefByName(propertyName);
+		if (pt == null)
+			throw new ArgumentException($"`{definition.Name}` has no property `{propertyName}`.", nameof(propertyName));
+
+		if (offset == null)
+			throw new ArgumentNullException(nameof(offset));
+		if (size == null)
+			throw new ArgumentNullException(nameof(size));
+
+		if (TryGetPropertyValue(propertyName, out var value))
+			EmitRegionModification(pt, value, offset, size);
 	}
 
 
@@ -620,7 +745,7 @@ public class Instance
 		}
 	}
 
-	internal void EmitResourceEventByIndex(byte eventIndex, object value)
+	internal void EmitResourceEventByIndex(ushort eventIndex, object value)
 	{
 		IResource res;
 		if (this.resource.TryGetTarget(out res))
@@ -630,7 +755,7 @@ public class Instance
 		}
 	}
 
-	internal void EmitCustomResourceEventByIndex(object issuer, Func<Session, bool> receivers, byte eventIndex, object value)
+	internal void EmitCustomResourceEventByIndex(object issuer, Func<Session, bool> receivers, ushort eventIndex, object value)
 	{
 		IResource res;
 		if (this.resource.TryGetTarget(out res))
@@ -644,6 +769,10 @@ public class Instance
 	{
 		if (eventDef == null)
 			return;
+
+		var mismatch = TruTensor.DescribeMismatch(eventDef.ArgumentType, value);
+		if (mismatch != null)
+			throw new ArgumentException($"Event `{eventDef.Name}` {mismatch}");
 
 		lock (journalSync)
 		{
@@ -674,9 +803,52 @@ public class Instance
 				$"The store rejected resource journal revision {entry.Cursor} for `{Link}`.");
 	}
 
+	/// <summary>
+	/// Calls <paramref name="reader"/> with the current value of a property and the revision and
+	/// time of its last modification, while no modification of the resource is published. A
+	/// store that writes a value later than it was modified uses it to write the value together
+	/// with the age it has. A tensor that is being changed in place may already hold elements
+	/// that are not published yet; the age is never ahead of the content. The reader runs inside
+	/// the instance's journal lock and must not wait for anything that modifies the resource.
+	/// </summary>
+	/// <returns>False when the resource is gone or has no such property.</returns>
+	public bool ReadProperty(PropertyDef propertyDef, Action<object, ulong?, DateTime?> reader)
+	{
+		if (propertyDef == null)
+			throw new ArgumentNullException(nameof(propertyDef));
+		if (reader == null)
+			throw new ArgumentNullException(nameof(reader));
+
+		if (!resource.TryGetTarget(out _))
+			return false;
+
+		lock (journalSync)
+		{
+			if (propertyDef.Index >= ages.Count || !TryGetPropertyValue(propertyDef.Name, out var value))
+				return false;
+
+			reader(value, ages[propertyDef.Index], modificationDates[propertyDef.Index]);
+			return true;
+		}
+	}
+
 	/// <summary>Reads retained changes from this resource's owning store.</summary>
 	public ResourceJournalPage QueryJournal(ResourceJournalQuery query)
 	{
+		query?.EnsureValid();
+
+		if (query != null && query.State)
+		{
+			// Only a historical property has a retained history to build a state from; for
+			// any other the answer would be an empty page that reads as "never modified".
+			var pt = definition.GetPropertyDefByIndex(query.MemberIndex.Value);
+			if (pt == null)
+				throw new ArgumentException($"`{definition.Name}` has no property with index {query.MemberIndex.Value}.");
+			if (!pt.Historical)
+				throw new InvalidOperationException(
+					$"Property `{pt.Name}` is not historical, so the journal holds no state of it.");
+		}
+
 		lock (journalSync)
 		{
 			if (resource.TryGetTarget(out var res) && store is IResourceJournalStore journal)
@@ -729,7 +901,7 @@ public class Instance
 		}
 	}
 
-	internal bool IsNewerPropertyRevision(byte index, ResourceCursor cursor)
+	internal bool IsNewerPropertyRevision(ushort index, ResourceCursor cursor)
 	{
 		lock (journalSync)
 		{
@@ -743,7 +915,8 @@ public class Instance
 		PropertyDef propertyDef,
 		object value,
 		ResourceCursor cursor,
-		DateTime recordedAt)
+		DateTime recordedAt,
+		TensorRegion region = null)
 	{
 		if (!resource.TryGetTarget(out var res))
 			return;
@@ -751,10 +924,15 @@ public class Instance
 		lock (journalSync)
 		{
 			ObserveRemoteCursor(cursor, recordedAt);
+
+			// What a relayed region builds on is the age this copy had: the region was applied
+			// only because that is the age the node named.
+			var baseAge = ages[propertyDef.Index] ?? 0;
+
 			ages[propertyDef.Index] = cursor.Revision;
 			modificationDates[propertyDef.Index] = recordedAt;
 			PropertyModified?.Invoke(new PropertyModificationInfo(
-				res, propertyDef, value, cursor, recordedAt));
+				res, propertyDef, value, cursor, recordedAt, region, baseAge));
 		}
 	}
 
@@ -1020,7 +1198,7 @@ public class Instance
 		}
 
 		// set ages
-		for (byte i = 0; i < definition.Properties.Length; i++)
+		for (var i = 0; i < definition.Properties.Length; i++)
 		{
 			ages.Add(0);
 			modificationDates.Add(DateTime.MinValue);

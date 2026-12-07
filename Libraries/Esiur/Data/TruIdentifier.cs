@@ -30,6 +30,10 @@ namespace Esiur.Data
         Record,
         List,
         Map,
+
+        /// <summary>IEEE-754 half precision. Valid only as a tensor element type.</summary>
+        Float16 = 0x18,
+
         //Enum = 0x44,
         //TypedResource = 0x45, // Followed by UUID
         //TypedRecord = 0x46, // Followed by UUID
@@ -43,6 +47,12 @@ namespace Esiur.Data
         RemoteType64 = 0x47,
 
         TypedList = 0x48, // Followed by element type
+
+        /// <summary>
+        /// N-dimensional array of one fixed-width element type. Followed by the element type,
+        /// the rank and one UInt32 size per dimension (see docs/tensor-type.md).
+        /// </summary>
+        Tensor = 0x49,
 
         Tuple2 = 0x50, // Followed by element type
         TypedMap = 0x51, // Followed by key type and value type

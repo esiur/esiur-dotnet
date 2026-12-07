@@ -168,6 +168,7 @@ interface CachePolicy {
   invalidates?: string[]; // tags purged after a successful call (for write functions)
   trustServerHints?: boolean; // honor server `cache.*` annotations other than `cache.deny`
   maxEntryBytes?: number;
+  tensors?: "mirror" | "exclude"; // resource policies; default mirror (see "Tensor properties")
 }
 ```
 
@@ -237,6 +238,46 @@ sent at the next attach, and function calls go through the call policy.
 References to other resources are stored as `(link, type name)` and mirrored lazily. If the referenced
 mirror is not in the store, the value is `undefined` and the owner is marked `partial`. How much of a
 graph to snapshot is an open question below.
+
+### Tensor properties
+
+A tensor property (`tensor-type.md`) can be megabytes, is changed in place, and receives region
+updates (`PropertyRegionModified`) as well as whole values. Three rules cover it.
+
+**A region is applied to the mirror as the proxy applies it.** The mirror's value of the property
+is the proxy's tensor, so the region is written once and both have it. The proxy applies a region
+only when its copy is at the revision the region builds on (`Base`) and in the same generation;
+otherwise it discards the region and takes the whole state, and the mirror takes that whole value
+when it arrives. A region is never applied to a stored tensor that the proxy did not apply it to.
+The entry keeps the cursor of the last update applied, whole or region, as it does for every
+property.
+
+**The store is not rewritten for every region.** A mirror is already written debounced. For a
+tensor the write is coalesced further: a property that changes by regions is marked, and the entry
+is written at most once per interval (1 s unless the store says otherwise) with the tensor as it is
+then. The tensor and its cursor are read in one step, so what is on disk is always a whole tensor
+with the cursor it corresponds to, never a region, a list of regions to replay, or a tensor ahead
+of its cursor. A whole value is written on the same schedule. What is marked is also written when
+the resource is detached, when the connection closes and when the store is closed. After a process
+that stops without that, the stored tensor can be one interval old; its cursor is as old, so the
+next reattach brings what is missing.
+
+The value is stored in the stored form of a tensor (descriptor and elements, the bytes a connection
+sends for it), like every other property value in the payload.
+
+**Tensor bytes count, and a policy can leave them out.** The bytes of a tensor count against the
+store's size budget and against `maxEntryBytes`. `tensors: "exclude"` keeps the tensor properties
+of the matched resources out of the mirror: they are not stored and regions for them are not
+tracked. A mirror whose tensors would take it past `maxEntryBytes` leaves them out in the same way,
+largest first. A mirror with a property left out is marked `partial`, and that property reads as
+`undefined` while the resource is detached. Such a mirror is revalidated with a full attach and not
+with a reattach from its cursor: a reattach returns the properties modified after the cursor, and
+would leave out a tensor that has not changed since. The attach delivers the property as it
+delivers any other, and until then a consumer sees the mirror without it.
+
+A reattach returns whole values, tensors included, so a mirror that is revalidated with a cursor
+downloads every tensor that was modified after it, whatever the size of the change. Regions on
+reattach are a separate design (`tensor-reattach.md`).
 
 ### Function calls
 
@@ -318,7 +359,9 @@ Adapters: memory (reference implementation and tests), IndexedDB (browser), SQLi
 a Hive or Isar adapter for Dart. Every adapter must make a write atomic, treat a corrupt or
 unreadable entry as a miss (never an error), enforce a size budget with least-recently-used eviction
 (definitions last), and carry a schema version. In a browser, writes from several tabs are reconciled
-by revision (higher wins) and announced to other tabs (`BroadcastChannel`).
+by revision (higher wins) and announced to other tabs (`BroadcastChannel`). Writes of entries that
+hold tensors are coalesced as "Tensor properties" describes, and the tensor bytes count against the
+size budget like any other bytes.
 
 A language-independent conformance suite (key construction vectors, entry encoding vectors, and a
 behavioral test every adapter must pass) is part of the deliverable.
@@ -341,7 +384,8 @@ behavioral test every adapter must pass) is part of the deliverable.
 ## Invalidation and consistency
 
 * A live resource writes every received property change through to its mirror, so the mirror is the last
-  state the server sent plus the cursor.
+  state the server sent plus the cursor. A region update of a tensor property counts as a change of
+  that property and follows "Tensor properties".
 * Call entries leave by `ttl`, by `invalidates` tags, and by definition change.
 * A definition change (`Updated` or `Removed` in the sync reply, or a changed signature on a fresh
   attach) purges every mirror and call of that type.
@@ -385,6 +429,8 @@ policy is explicit.
 * **Needs a change to `EpResource`:** it must be able to exist, and be read, without a live connection.
 * **Dart** needs the cursor/reattach, definition-signature and effects parts of the 3.x protocol
   ported before it can use anything but the memory store.
+* **Tensors** exist from protocol version 2 (`tensor-type.md`), which is the same release. The cache
+  adds nothing to the wire for them: a mirror holds what the attach and the notifications deliver.
 * Optional protocol additions (`CachePurge`, cache epoch) are separate proposals.
 
 ## Phasing
@@ -429,6 +475,10 @@ before use, and it removes the definition downloads from every page load.
   generation change, signature change, revoked access during revalidation.
 * Property tests for key canonicalization (equal arguments, equal keys) and for scope isolation (no
   entry is ever returned across identities).
+* Tensor mirrors: a region applied to the proxy is in the mirror; a region the proxy discards never
+  reaches the store; many regions inside one interval cause one write; the stored tensor and its
+  cursor agree after a write that races with a region; an excluded or oversized tensor leaves a
+  `partial` mirror and arrives with the attach.
 * With no policy configured, the existing suites run unchanged.
 
 ## Appendix: an example configuration (non-normative)

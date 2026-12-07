@@ -15,7 +15,7 @@ public sealed record ResourceSummary(
 
 public sealed record PropertyDescription(
     string Name,
-    byte Index,
+    ushort Index,
     string Type,
     bool ReadOnly,
     bool Constant,
@@ -26,7 +26,7 @@ public sealed record PropertyDescription(
 
 public sealed record FunctionDescription(
     string Name,
-    byte Index,
+    ushort Index,
     string Arguments,
     string ReturnType,
     string Flags,
@@ -35,7 +35,7 @@ public sealed record FunctionDescription(
 
 public sealed record EventDescription(
     string Name,
-    byte Index,
+    ushort Index,
     string ArgumentType,
     bool Subscribable,
     bool Inherited,
@@ -43,7 +43,7 @@ public sealed record EventDescription(
 
 public sealed record ConstantDescription(
     string Name,
-    byte Index,
+    ushort Index,
     string Type,
     object? Value,
     bool Inherited,
@@ -62,7 +62,7 @@ public sealed record ResourceDescription(
     IReadOnlyList<EventDescription> Events,
     IReadOnlyList<ConstantDescription> Constants);
 
-public sealed record PropertyResult(string Resource, string Property, byte Index, object? Value);
+public sealed record PropertyResult(string Resource, string Property, ushort Index, object? Value);
 
 public sealed class ResourceInspectionService
 {

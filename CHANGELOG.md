@@ -1,5 +1,100 @@
 # Release notes
 
+## Unreleased (the release after 3.2)
+
+Tensor values and region updates. The design, the wire vectors and the benchmark are in
+`docs/tensor-type.md`.
+
+- **Breaking protocol change: protocol version 2.** A peer states its protocol version in the
+  session header `Version` (index 0) and refuses a handshake whose version differs from its own;
+  an absent header means version 1, which is what 3.2 and earlier speak. The refusal names both
+  versions (`Protocol version mismatch: this peer speaks version 2 and the remote peer speaks
+  version 1.`). Nothing is negotiated and there is no fallback encoding.
+  `EpConnection.ProtocolVersion` is the constant.
+- **Tensors.** `Esiur.Data.Tensor<T>` (`int[] Shape`, `Memory<T> Data`) is a block of numbers with
+  a shape, sent as one descriptor and the raw little-endian elements: no per-element header and one
+  copy on each side. Element types are `Bool`, the 8 to 64-bit integers, `Float32`, `Float64` and
+  the new `Float16` (`Half`), which exists as a tensor element only. A member declares its shape
+  with `[TensorShape(-1, 768)]`, `-1` for a free size; without the attribute the rank is free.
+  The shape is checked where a value enters or leaves a member (property, argument, return value,
+  event), and a mismatch names the member: ``Property `X` is declared Tensor<Float32>[*,4] and
+  cannot hold Tensor<Float32>[2,3].`` A tensor is bounded by `MaximumAllocationSize` and
+  `MaximumPacketSize`, not by `MaximumCollectionItems`.
+- **Rectangular arrays** (`T[,]` up to rank 8) are declared and sent as tensors, and a received
+  tensor is converted to the array type of the member. A one-dimensional array stays a typed list.
+- **Packed float lists.** `TypedList<Float32>` and `TypedList<Float64>` (`float[]`, `List<double>`)
+  carry their elements raw instead of one TDU per element. NaN and the infinities now survive in a
+  list. A nullable element type keeps the per-element encoding.
+- **Region updates.** `Instance.ModifiedRegion(name, offset, size)` publishes a part of a tensor
+  property that was changed in place. Subscribers receive the new notification
+  `PropertyRegionModified` (0x2) with the region and the revision it builds on; a proxy applies it
+  only to a copy at that revision and otherwise takes the whole state by reattach.
+  `PropertyModificationInfo` gains `Region` and `BaseAge`. `Tensor.CopyRegion` and
+  `Tensor.AssignRegion` are public.
+- **Delivery.** A property notification whose value is a tensor or a region is composed once and
+  shared by every connection. A connection that cannot keep up no longer loses property
+  notifications: a property that would overflow the send queue becomes stale on that connection and
+  is sent once, whole and current, when the queue drains. This holds for properties of every type.
+  `EpConnectionMetrics` gains `ConflatedNotifications`, `OutstandingStateBytes` and
+  `StaleProperties`.
+- **Journal.** A region of a `[Historical]` property is a journal entry of the new kind
+  `PropertyRegionModified` (2). `ResourceJournalBuffer` copies the tensors it retains and is bounded
+  by bytes as well as by entries (`maximumBytesPerResource`, 64 MiB). `QueryResourceJournal` gains
+  the argument `State` (`ResourceJournalQuery.State`): the whole value of one property as of a
+  revision.
+- **Stores.** A stored tensor is its composed TDU (`tensor.Compose()`, `Tensor.Parse(byte[])`). A
+  store can implement `IRegionStore` to receive regions; `Instance.ReadProperty` reads a value and
+  its age together for a store that writes later. `Esiur.Stores.EntityCore` maps `Tensor<T>` to a
+  binary column (`UseEsiurTensors()`, `HasTensorConversion()`). `Esiur.Stores.MongoDB` stores a
+  tensor as one binary value of subtype `0x80` and writes a tensor that changes by regions whole,
+  at most once per `TensorFlushInterval` (1 s); `FlushTensors()` writes what is pending.
+- **Tooling.** The proxy generator names a tensor `Tensor<T>` and restates the declared shape as
+  `[TensorShape(...)]`. `Tensor` and `Tensor<T>` have a JSON form
+  (`{"dtype":"float32","shape":[2,3],"data":"<base64>"}`), which `ResourceJsonConverter` and the
+  `esiur` command line write. The LLM schema names the type (`Tensor<Float32>[*,768]`) and gives
+  the shape of a value without its elements.
+- **Casting.** The element type of a tensor is never converted. A list of numbers is accepted
+  where a tensor is declared, as a rank-1 tensor, and a rank-1 tensor where a list of the same
+  element type is declared.
+- **Member indexes are 16 bits.** A type can have 65,536 properties, functions and events each; the
+  index was a byte, and the 257th property of a type silently took the index of the first. An
+  index is sent in the fewest bytes, so indexes 0 to 255 keep their encoding. A type keeps at most
+  256 constants.
+- Fix: the source generator wrote the type of a rectangular array field as `float[*,*]`, which is
+  not C#.
+- Fix: a `ResourceJsonConverter` left every property of a generic type out of its output without
+  notice; tensors and rectangular arrays are now written.
+- Fix: an argument or a property value that the node cannot convert is answered with an execution
+  error. The conversion ran outside the handler that reports failures, and the caller waited for
+  its timeout.
+
+### Migration notes
+
+- Upgrade a node and its clients together. A peer of this release and a 3.2 peer refuse each
+  other at connection time with the version message above. Every library on a connection has to
+  speak version 2: esiur-ts, esiur-python and esiur-go do from their matching releases; esiur-dart
+  does not.
+- The content of a `float[]` or `double[]` on the wire has changed. Anything that keeps composed
+  values outside a connection (a file, a queue, a database column written with `Codec.Compose`)
+  has to be read with the library that wrote it and written again.
+- A member declared as a rectangular array used to have no wire form; it is a tensor now, and its
+  type definition, and therefore the TypeDef signature, says so. Declare `Tensor<T>` for a member
+  that is sent often: an array is copied once more in each direction.
+- Regenerate proxies. A member that declares a tensor needs the generated `Tensor<T>` type and
+  its `TensorShape`.
+- A store that keeps a reference to the value `IStore.Modify` gives it has to copy a tensor: the
+  application changes it in place afterwards. `ResourceJournalBuffer` does so; a journal store of
+  your own has to.
+- A journal reader that follows one property filters by `Kind = PropertyModified`, which selects
+  whole values and regions. `PropertyRegionModified` is refused as a filter.
+- An Entity Framework model with a `Tensor<T>` property calls `UseEsiurTensors()` or
+  `HasTensorConversion()`; without one the property has no mapping. A `float[,]` property is not
+  mapped.
+- A MongoDB document is limited to 16 MiB, tensors included. After a process that stops without a
+  clean shutdown a tensor that was changed by regions can be one flush interval old.
+- Code that kept a member index in a `byte` (a custom `IStore`, a tool that reads type
+  definitions) takes a `ushort`.
+
 ## 3.2.0 (2026-11-10)
 
 - **ASP.NET Core: `OnWebSocketAccepted`.** `EsiurBuilder.OnWebSocketAccepted((context, connection) => …)`

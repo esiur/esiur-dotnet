@@ -11,7 +11,7 @@ using Esiur.Resource;
 
 namespace Esiur.Net.Sockets;
 
-public class TcpSocket : ISocket
+public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
 {
     private sealed class PendingSend
     {
@@ -315,6 +315,16 @@ public class TcpSocket : ISocket
     }
 
     public AsyncReply<bool> SendAsync(byte[] message, int offset, int length)
+        => QueueAsync(message, offset, length, copy: true);
+
+    /// <summary>
+    /// Queues a buffer the caller gives up, without the defensive copy. See
+    /// <see cref="IOwnedSendSocket"/>.
+    /// </summary>
+    AsyncReply<bool> IOwnedSendSocket.SendOwnedAsync(byte[] message)
+        => QueueAsync(message, 0, message?.Length ?? 0, copy: false);
+
+    AsyncReply<bool> QueueAsync(byte[] message, int offset, int length, bool copy)
     {
         var rt = new AsyncReply<bool>();
 
@@ -356,14 +366,21 @@ public class TcpSocket : ISocket
                 return rt;
             }
 
-            var copy = new byte[length];
-            Buffer.BlockCopy(message, offset, copy, 0, length);
+            var queued = message;
+            var queuedOffset = offset;
+
+            if (copy)
+            {
+                queued = new byte[length];
+                queuedOffset = 0;
+                Buffer.BlockCopy(message, offset, queued, 0, length);
+            }
 
             sendQueue.Enqueue(new PendingSend
             {
-                Buffer = copy,
-                Offset = 0,
-                Count = copy.Length,
+                Buffer = queued,
+                Offset = queuedOffset,
+                Count = length,
                 Reply = rt
             });
             Interlocked.Add(ref pendingSendBytes, length);

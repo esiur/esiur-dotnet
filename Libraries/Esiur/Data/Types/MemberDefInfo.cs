@@ -9,7 +9,7 @@ namespace Esiur.Data.Types;
 public class MemberDefInfo : IndexedStructure
 {
     [Index((int)MemberDefField.Index)]
-    public byte Index { get; set; }
+    public ushort Index { get; set; }
 
     [Index((int)MemberDefField.Name)]
     public string Name { get; set; } = string.Empty;
@@ -64,7 +64,7 @@ public class MemberDefInfo : IndexedStructure
     public List<string>? Warnings { get; set; }
 
     [Index((int)MemberDefField.RelatedMembers)]
-    public List<byte>? RelatedMembers { get; set; }
+    public List<ushort>? RelatedMembers { get; set; }
 
     [Index((int)MemberDefField.DeprecationMessage)]
     public string? DeprecationMessage { get; set; }

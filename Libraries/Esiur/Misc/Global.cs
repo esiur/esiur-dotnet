@@ -81,7 +81,8 @@ public static class Global
         Converters =
             {
                 new ResourceJsonConverter(),
-                new DoubleJsonConverter()
+                new DoubleJsonConverter(),
+                new TensorJsonConverter()
             }
     };
 

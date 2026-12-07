@@ -117,9 +117,9 @@ public class RemoteTypeDef:TypeDef
         ushort methodsCount = data.GetUInt16(offset, Endian.Little);
         offset += 2;
 
-        byte functionIndex = 0;
-        byte propertyIndex = 0;
-        byte eventIndex = 0;
+        ushort functionIndex = 0;
+        ushort propertyIndex = 0;
+        ushort eventIndex = 0;
         byte constantIndex = 0;
 
         for (int i = 0; i < methodsCount; i++)

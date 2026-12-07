@@ -39,9 +39,30 @@ using Esiur.Data.Types;
 
 namespace Esiur.Stores.MongoDB;
 
-public class MongoDBStore : IStore
+public class MongoDBStore : IStore, IRegionStore
 {
     public Instance Instance { get; set; }
+
+    readonly TensorFlushQueue tensorWrites;
+
+    /// <summary>
+    /// How long a tensor property that was changed by region updates waits to be written. A
+    /// binary value cannot be updated in part, so the whole tensor is written, at most once per
+    /// interval for each property, whatever the number of regions (docs/tensor-type.md, "Stores").
+    /// What is lost when the process stops without a clean shutdown is at most this interval.
+    /// </summary>
+    public TimeSpan TensorFlushInterval { get; set; } = TimeSpan.FromSeconds(1);
+
+    public MongoDBStore()
+    {
+        tensorWrites = new TensorFlushQueue(
+            () => TensorFlushInterval,
+            value => Compose(value),
+            (resource, property, content, age, date) => WriteValue(resource, property.Name, (BsonValue)content, age, date));
+    }
+
+    /// <summary>Writes the tensor properties that region updates have changed, now.</summary>
+    public void FlushTensors() => tensorWrites.Flush();
 
     public event DestroyedEvent OnDestroy;
     MongoClient client;
@@ -72,6 +93,7 @@ public class MongoDBStore : IStore
 
     public void Destroy()
     {
+        tensorWrites.Dispose();
         OnDestroy?.Invoke(this);
     }
 
@@ -218,9 +240,13 @@ public class MongoDBStore : IStore
             return default(T);
     }
 
-    AsyncReply Parse(BsonValue value)
+    internal AsyncReply Parse(BsonValue value)
     {
-        if (value.BsonType == BsonType.Document)
+        if (TensorBson.TryParse(value, out var tensor))
+        {
+            return new AsyncReply<object>(tensor);
+        }
+        else if (value.BsonType == BsonType.Document)
         {
             var doc = value.AsBsonDocument;
             if (doc["type"] == 0)
@@ -464,8 +490,11 @@ public class MongoDBStore : IStore
         return rt;
     }
 
-    private BsonValue Compose(object valueObj)
+    internal BsonValue Compose(object valueObj)
     {
+        // A tensor is one binary value: its descriptor and its elements.
+        if (TensorBson.IsTensor(valueObj))
+            return TensorBson.Compose(valueObj);
 
         //@TODO : Rewrite
         //var (type, value) = Tra Codec.GetDataType(valueObj, null);
@@ -576,6 +605,9 @@ public class MongoDBStore : IStore
         }
         else if (operation == ResourceOperation.Terminate)
         {
+            // what region updates left to be written is covered by the save below
+            tensorWrites.Flush();
+
             // save all resources
             foreach (var resource in resources.Values)
                 if (resource.IsAlive)
@@ -786,18 +818,44 @@ public class MongoDBStore : IStore
         if (resource == this)
             return true;
 
+        var composed = Compose(value);
+
+        // Through the queue, so that a whole value replaces a pending write of the property and
+        // a write of older content that is on its way does not land on top of it.
+        tensorWrites.WriteNow(resource, propertyDef, age,
+            () => WriteValue(resource, propertyDef.Name, composed, age, dateTime));
+
+        return true;
+
+    }
+
+    /// <summary>
+    /// A region of a tensor property changed. Nothing is written here: the property is marked
+    /// and written whole after <see cref="TensorFlushInterval"/>, with the age its content has
+    /// then. The stored age is never ahead of the stored content.
+    /// </summary>
+    public bool ModifyRegion(IResource resource, PropertyDef propertyDef, TensorRegion region, object whole, ulong? age, DateTime? dateTime)
+    {
+        if (resource == this)
+            return true;
+
+        tensorWrites.MarkDirty(resource, propertyDef);
+
+        return true;
+    }
+
+    /// <summary>Writes one property of a resource to its document.</summary>
+    protected virtual void WriteValue(IResource resource, string propertyName, BsonValue value, ulong? age, DateTime? dateTime)
+    {
         var objectId = resource.Instance.Variables["objectId"].ToString();
 
         var filter = Builders<BsonDocument>.Filter.Eq("_id", new BsonObjectId(new ObjectId(objectId)));
         var update = Builders<BsonDocument>.Update
-            .Set("values." + propertyDef.Name, new BsonDocument { { "age", BsonValue.Create(age) },
+            .Set("values." + propertyName, new BsonDocument { { "age", BsonValue.Create(age) },
                                      { "modification", dateTime },
-                                     { "value", Compose(value) } });
+                                     { "value", value } });
 
         resourcesCollection.UpdateOne(filter, update);
-
-        return true;
-
     }
 
 

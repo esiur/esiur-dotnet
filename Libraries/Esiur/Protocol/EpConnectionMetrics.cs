@@ -33,6 +33,15 @@ public sealed class EpConnectionRuntimeMetricsSnapshot
     public long ReceivedEvents { get; set; }
     public long SentErrors { get; set; }
     public long ReceivedErrors { get; set; }
+    /// <summary>
+    /// Property notifications that were not sent because the peer was not keeping up. Each is
+    /// covered by the whole value the property is sent as once the connection has drained.
+    /// </summary>
+    public long ConflatedNotifications { get; set; }
+    /// <summary>Bytes of property notifications queued and not yet written.</summary>
+    public long OutstandingStateBytes { get; set; }
+    /// <summary>Properties whose notifications are currently being skipped.</summary>
+    public int StaleProperties { get; set; }
     public double BytesPerSecond { get; set; }
     public double PacketsPerSecond { get; set; }
     public double NotificationsPerSecond { get; set; }
@@ -64,6 +73,7 @@ sealed class EpConnectionMetricsCollector
     internal long SentNotifications, ReceivedNotifications;
     internal long SentPropertyModifications, ReceivedPropertyModifications;
     internal long SentEvents, ReceivedEvents, SentErrors, ReceivedErrors;
+    internal long ConflatedNotifications;
     readonly object sampleLock = new();
     DateTime previousSampledAt;
     long previousBytes, previousPackets, previousNotifications, previousProperties, previousEvents;
@@ -117,6 +127,9 @@ sealed class EpConnectionMetricsCollector
                 ReceivedEvents = receivedEvents,
                 SentErrors = Interlocked.Read(ref SentErrors),
                 ReceivedErrors = Interlocked.Read(ref ReceivedErrors),
+                ConflatedNotifications = Interlocked.Read(ref ConflatedNotifications),
+                OutstandingStateBytes = state.OutstandingStateBytes,
+                StaleProperties = state.StaleProperties,
                 BytesPerSecond = (totalBytes - previousBytes) / seconds,
                 PacketsPerSecond = (totalPackets - previousPackets) / seconds,
                 NotificationsPerSecond = (totalNotifications - previousNotifications) / seconds,
@@ -197,6 +210,8 @@ public partial class EpConnection
             NeededTypeDefinitions = _neededTypeDefs.Count,
             ActiveInvocations = invocations,
             QueuedNotificationWork = _queue.Count,
+            OutstandingStateBytes = OutstandingStateBytes,
+            StaleProperties = StalePropertyCount,
             RemoteMaximumPacketSize = _session?.RemoteMaximumPacketSize ?? 0,
             RemoteMaximumAllocationSize = _session?.RemoteMaximumAllocationSize ?? 0,
             RemoteMaximumCollectionItems = _session?.RemoteMaximumCollectionItems ?? 0,

@@ -38,7 +38,7 @@ public class EventDef : MemberDef
     public Tru ArgumentType { get; set; }
 
     public static async AsyncReply<ParseResult<EventDef>> ParseAsync(
-        byte[] data, uint offset, byte index, bool inherited,
+        byte[] data, uint offset, ushort index, bool inherited,
         EpConnection connection, ulong[] requestSequence)
     {
         var originalOffset = offset;
@@ -71,7 +71,7 @@ public class EventDef : MemberDef
 
     
 
-    //public static async AsyncReply<ParseResult<EventDef>> ParseAsync(byte[] data, uint offset, byte index, bool inherited, EpConnection connection, ulong[] requestSequence)
+    //public static async AsyncReply<ParseResult<EventDef>> ParseAsync(byte[] data, uint offset, ushort index, bool inherited, EpConnection connection, ulong[] requestSequence)
     //{
     //    var oOffset = offset;
 
@@ -143,7 +143,7 @@ public class EventDef : MemberDef
     //}
 
 
-    public static EventDef MakeEventDef(Warehouse warehouse, Type type, EventInfo ei, byte index, string name, TypeDef schema)
+    public static EventDef MakeEventDef(Warehouse warehouse, Type type, EventInfo ei, ushort index, string name, TypeDef schema)
     {
 
         if (!ei.EventHandlerType.IsGenericType)
@@ -160,6 +160,8 @@ public class EventDef : MemberDef
 
         if (evtType == null)
             throw new Exception($"Unsupported type `{argType}` in event `{type.Name}.{ei.Name}`");
+
+        evtType = TensorShapeAttribute.Apply(evtType, ei, $"{type.Name}.{ei.Name}");
 
         var annotationAttrs = ei.GetCustomAttributes<AnnotationAttribute>(true);
         var autoDeliveryAttr = ei.GetCustomAttribute<AutoDeliveryAttribute>(true);

@@ -10,11 +10,11 @@ namespace Esiur.Data
     public interface IDynamicResource
     {
         public PropertyValue[] SerializeResource();
-        public Map<byte, PropertyValue> SerializeResourceAfter(ulong age);
+        public Map<ushort, PropertyValue> SerializeResourceAfter(ulong age);
 
-        public object GetResourceProperty(byte index);
-        public AsyncReply SetResourcePropertyAsync(byte index, object value);
-        public void SetResourceProperty(byte index, object value);
+        public object GetResourceProperty(ushort index);
+        public AsyncReply SetResourcePropertyAsync(ushort index, object value);
+        public void SetResourceProperty(ushort index, object value);
 
         public TypeDef ResourceDefinition { get; }
     }
@@ -28,12 +28,12 @@ namespace Esiur.Data
     public interface IDynamicResourceFunctionHandler
     {
         public AsyncReply InvokeResourceFunctionAsync(
-            byte index,
+            ushort index,
             object arguments,
             InvocationContext context);
     }
 
-    public delegate void DynamicResourceEventHandler(byte index, object value);
+    public delegate void DynamicResourceEventHandler(ushort index, object value);
 
     /// <summary>
     /// Optional event bridge for a local runtime-defined resource.

@@ -102,7 +102,7 @@ public static class TypeDefGenerator
             }
 
 
-            rt.AppendLine($"public {pdTypeName} {p.Name} {{ get; set; }}");
+            rt.AppendLine($"{GetTensorShapeAttribute(p.ValueType)}public {pdTypeName} {p.Name} {{ get; set; }}");
             rt.AppendLine();
         }
 
@@ -144,13 +144,22 @@ public static class TypeDefGenerator
     }
 
 
-    static string GetTypeName(Tru tru, TypeDef[] typeDefs)
+    /// <summary>
+    /// The C# name of a type descriptor, as the generated proxies spell it. A tensor is
+    /// <c>Tensor&lt;element&gt;</c>; its declared shape is not part of the C# type and is emitted
+    /// by <see cref="GetTensorShapeAttribute"/>.
+    /// </summary>
+    public static string GetTypeName(Tru tru, TypeDef[] typeDefs)
     {
         string name = null;
 
         if (tru is TruTypeDef truTypeDef)
         {
             name = truTypeDef.TypeDef.Name;// typeDefs.First(x => x.Id == tru.TypeDef.Value.Value).Name;
+        }
+        else if (tru is TruTensor truTensor)
+        {
+            name = "Tensor<" + GetTensorElementName(truTensor.ElementType) + ">";
         }
         //if (tru.Identifier == TruIdentifier.TypedResource)// == DataType.Resource)
         //    name = typeDefs.First(x => x.Id == tru.UUID && (x.Kind == TypeDefKind.Resource)).Name;
@@ -186,6 +195,7 @@ public static class TypeDefGenerator
                 TruIdentifier.Char => "char",
                 TruIdentifier.DateTime => "DateTime",
                 TruIdentifier.Decimal => "decimal",
+                TruIdentifier.Float16 => "Float16",
                 TruIdentifier.Float32 => "float",
                 TruIdentifier.Float64 => "double",
                 TruIdentifier.Int16 => "short",
@@ -208,6 +218,54 @@ public static class TypeDefGenerator
         if (name == null) return "object";
 
         return (tru.Nullable) ? name + "?" : name;
+    }
+
+    static string GetTensorElementName(TruIdentifier element) => element switch
+    {
+        TruIdentifier.Bool => "bool",
+        TruIdentifier.UInt8 => "byte",
+        TruIdentifier.Int8 => "sbyte",
+        TruIdentifier.UInt16 => "ushort",
+        TruIdentifier.Int16 => "short",
+        TruIdentifier.UInt32 => "uint",
+        TruIdentifier.Int32 => "int",
+        TruIdentifier.UInt64 => "ulong",
+        TruIdentifier.Int64 => "long",
+        TruIdentifier.Float16 => "Float16",
+        TruIdentifier.Float32 => "float",
+        TruIdentifier.Float64 => "double",
+        _ => throw new NotSupportedException($"{element} is not a tensor element type."),
+    };
+
+    /// <summary>
+    /// The <c>[TensorShape(...)]</c> attribute that restates a declared tensor shape on a
+    /// generated member, followed by a space, or an empty string when the descriptor is not a
+    /// tensor or leaves its rank free. <paramref name="target"/> is the attribute target, for
+    /// example <c>return</c>.
+    /// <para>
+    /// Only a member's own type can carry the attribute: a shape declared for the tensors inside
+    /// a list, map or tuple has no place in C# and is left to the type definition.
+    /// </para>
+    /// </summary>
+    public static string GetTensorShapeAttribute(Tru tru, string target = null)
+    {
+        if (!(tru is TruTensor tensor) || tensor.AnyRank)
+            return "";
+
+        // The attribute takes signed sizes with -1 for a free one. A fixed size that an array
+        // cannot have is no constraint a .NET value could meet, so it is written as free.
+        var sizes = tensor.Sizes.Select(size =>
+            size == TruTensor.FreeSize || size > int.MaxValue ? "-1" : size.ToString());
+
+        return $"[{(target == null ? "" : target + ": ")}TensorShape({String.Join(", ", sizes)})] ";
+    }
+
+    static string GetArgumentDeclaration(ArgumentDef argument, TypeDef[] typeDefs, bool optional)
+    {
+        var type = optional ? argument.Type.ToNullable() : argument.Type;
+
+        return GetTensorShapeAttribute(argument.Type) + GetTypeName(type, typeDefs) + " " + argument.Name
+            + (optional ? " = null" : "");
     }
 
     public static string GetTypes(string url, string dir = null, bool tempDir = false, string username = null, string password = null, bool asyncSetters = false)
@@ -425,6 +483,11 @@ public static class TypeDefGenerator
             if (isStream)
                 rt.AppendLine($"[Stream(StreamMode.{f.StreamMode}, Pausable = {f.Pausable.ToString().ToLowerInvariant()})]");
 
+            var returnShape = GetTensorShapeAttribute(f.ReturnType, "return");
+
+            if (returnShape.Length > 0)
+                rt.AppendLine(returnShape.TrimEnd());
+
             if (f.IsStatic)
             {
 
@@ -432,11 +495,11 @@ public static class TypeDefGenerator
 
                 if (positionalArgs.Length > 0)
                     rt.Append(", " +
-                        String.Join(", ", positionalArgs.Select((a) => GetTypeName(a.Type, typeDefs) + " " + a.Name)));
+                        String.Join(", ", positionalArgs.Select((a) => GetArgumentDeclaration(a, typeDefs, false))));
 
                 if (optionalArgs.Length > 0)
                     rt.Append(", " +
-                        String.Join(", ", optionalArgs.Select((a) => GetTypeName(a.Type.ToNullable(), typeDefs) + " " + a.Name + " = null")));
+                        String.Join(", ", optionalArgs.Select((a) => GetArgumentDeclaration(a, typeDefs, true))));
 
             }
             else
@@ -445,14 +508,14 @@ public static class TypeDefGenerator
 
                 if (positionalArgs.Length > 0)
                     rt.Append(
-                        String.Join(", ", positionalArgs.Select((a) => GetTypeName(a.Type, typeDefs) + " " + a.Name)));
+                        String.Join(", ", positionalArgs.Select((a) => GetArgumentDeclaration(a, typeDefs, false))));
 
                 if (optionalArgs.Length > 0)
                 {
                     if (positionalArgs.Length > 0) rt.Append(",");
 
                     rt.Append(
-                        String.Join(", ", optionalArgs.Select((a) => GetTypeName(a.Type.ToNullable(), typeDefs) + " " + a.Name + " = null")));
+                        String.Join(", ", optionalArgs.Select((a) => GetArgumentDeclaration(a, typeDefs, true))));
                 }
             }
 
@@ -507,7 +570,7 @@ public static class TypeDefGenerator
             }
 
             var ptTypeName = GetTypeName(p.ValueType, typeDefs);
-            rt.AppendLine($"[Export] public {ptTypeName} {p.Name} {{");
+            rt.AppendLine($"[Export] {GetTensorShapeAttribute(p.ValueType)}public {ptTypeName} {p.Name} {{");
             rt.AppendLine($"get => _Cast<{ptTypeName}>(_PropertyValue({ToLiteral(p.Name)}, {p.Index}));");
             if (asyncSetters)
                 rt.AppendLine($"set => SetResourcePropertyAsync(_PropertyIndex({ToLiteral(p.Name)}, {p.Index}), value);");
@@ -554,7 +617,7 @@ public static class TypeDefGenerator
                         eventsList.AppendLine($"[Annotation({ToLiteral(ann.Key)}, {ToLiteral(ann.Value)})]");
                 }
 
-                eventsList.AppendLine($"[Export] public event ResourceEventHandler<{etTypeName}> {e.Name};");
+                eventsList.AppendLine($"[Export] {GetTensorShapeAttribute(e.ArgumentType)}public event ResourceEventHandler<{etTypeName}> {e.Name};");
             }
 
             rt.AppendLine("}");

@@ -1,4 +1,5 @@
-﻿using Esiur.Data.Types;
+﻿using Esiur.Data;
+using Esiur.Data.Types;
 using Esiur.Resource;
 using System;
 using System.Collections.Generic;
@@ -55,11 +56,43 @@ namespace Esiur.Schema.Llm
                 if (prop != null)
                 {
                     var v = prop.GetValue(value);
-                    p.Value = v;
+                    p.Value = SummariseTensor(v) ?? v;
                 }
             }
             return JsonSerializer.Serialize(this, new JsonSerializerOptions() { WriteIndented = true });
 
+        }
+
+        /// <summary>
+        /// What a model is told about a tensor value: its element type and shape, as
+        /// <c>{ "dtype": "float32", "shape": [2, 768] }</c>. The elements are left out, since a
+        /// megabyte of base64 in a prompt helps nobody. Returns null for any other value.
+        /// </summary>
+        static object? SummariseTensor(object? value)
+        {
+            if (value is Tensor tensor)
+                return new Dictionary<string, object>
+                {
+                    ["dtype"] = TensorJsonConverter.GetDtype(tensor.ElementType),
+                    ["shape"] = tensor.Shape.ToArray(),
+                };
+
+            if (value is Array array && Tensor.IsRectangularArrayType(array.GetType()))
+            {
+                var shape = new int[array.Rank];
+
+                for (var i = 0; i < shape.Length; i++)
+                    shape[i] = array.GetLength(i);
+
+                return new Dictionary<string, object>
+                {
+                    ["dtype"] = TensorJsonConverter.GetDtype(
+                        Tensor.GetElementIdentifier(array.GetType().GetElementType())!.Value),
+                    ["shape"] = shape,
+                };
+            }
+
+            return null;
         }
 
         public static LlmTypeModel FromTypeDef(TypeDef typeDef)

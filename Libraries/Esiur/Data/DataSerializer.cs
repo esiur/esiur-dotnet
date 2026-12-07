@@ -6,6 +6,7 @@ using Esiur.Protocol;
 using Esiur.Resource;
 using Microsoft.CodeAnalysis;
 using System;
+using System.Runtime.InteropServices;
 using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
@@ -402,7 +403,7 @@ public static class DataSerializer
             return new Tdu(TduIdentifier.Null, null, 0, null, null);
 
 
-        return new Tdu(TduIdentifier.Typed, new byte[] { ct.Index }, 1,
+        return new Tdu(TduIdentifier.Typed, new byte[] { checked((byte)ct.Index) }, 1,
             Tru.FromType(valueType, warehouse), connection);
 
     }
@@ -553,6 +554,14 @@ public static class DataSerializer
         {
             composed = GroupUInt16Codec.Encode((IList<ushort>)value);
         }
+        else if (tru.Identifier == TruIdentifier.Float32 && !tru.Nullable)
+        {
+            composed = ComposePackedFloat32(value);
+        }
+        else if (tru.Identifier == TruIdentifier.Float64 && !tru.Nullable)
+        {
+            composed = ComposePackedFloat64(value);
+        }
         //else if (tru.Identifier == TruIdentifier.Enum)
         //{
         //    var rt = new List<byte>();
@@ -586,7 +595,7 @@ public static class DataSerializer
                     ? null
                     : Tru.FromType(i?.GetType(), warehouse);
 
-                if (tdu.Class == TduClass.Typed && currentTru != null && tru.Match(currentTru))
+                if (tdu.Class == TduClass.Typed && DeclaredTypeDescribes(tru, currentTru, tdu))
                 {
                     var d = tdu.Composed.Clip(tdu.ContentOffset,
                         (uint)tdu.Composed.Length - tdu.ContentOffset);
@@ -627,6 +636,16 @@ public static class DataSerializer
         // collection type after parsing.
         if (elementTru == null)
             return ListComposer(value, warehouse, connection);
+
+        // A float array is written straight into the TDU: one allocation and one copy.
+        if (!elementTru.Nullable)
+        {
+            if (value is float[] floats && elementTru.Identifier == TruIdentifier.Float32)
+                return ComposePackedList(MemoryMarshal.AsBytes(floats.AsSpan()), floats.Length, sizeof(float), elementTru, value.GetType(), connection);
+
+            if (value is double[] doubles && elementTru.Identifier == TruIdentifier.Float64)
+                return ComposePackedList(MemoryMarshal.AsBytes(doubles.AsSpan()), doubles.Length, sizeof(double), elementTru, value.GetType(), connection);
+        }
 
         byte[] composed = TypedArrayComposer(value, elementTru, warehouse, connection);
 
@@ -671,7 +690,7 @@ public static class DataSerializer
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
         var rt = new List<byte>();
-        var map = (Map<byte, PropertyValue>)value;
+        var map = (Map<ushort, PropertyValue>)value;
 
         foreach (var kv in map)
         {
@@ -890,12 +909,120 @@ public static class DataSerializer
         return new Tdu(TduIdentifier.Map, rt.ToArray(), (uint)rt.Count, null, null);
     }
 
+    /// <summary>
+    /// Whether a container may leave out an element's descriptor (the <c>TypeOfTarget</c> form)
+    /// because the type it declares for that element already says everything.
+    /// <para>
+    /// For every type but one, a descriptor derived from the value's CLR type is the whole type.
+    /// A tensor's shape lives in the descriptor that travels with the value, so the declared
+    /// descriptor describes it only when it fixes every size and equals the value's.
+    /// </para>
+    /// </summary>
+    static bool DeclaredTypeDescribes(Tru declared, Tru valueClrTru, Tdu tdu)
+    {
+        if (declared == null)
+            return false;
+
+        if (tdu.Metadata is TruTensor valueTensor)
+            return declared is TruTensor declaredTensor
+                   && declaredTensor.IsFixed
+                   && declaredTensor.Match(valueTensor);
+
+        return valueClrTru != null && declared.Match(valueClrTru);
+    }
+
+    /// <summary>
+    /// Composes a tensor: the Typed TDU whose metadata is the value's own descriptor, with every
+    /// size fixed, and whose content is the elements alone, little-endian and row-major.
+    /// </summary>
+    public static Tdu TensorComposer(object value, Warehouse warehouse, EpConnection connection)
+    {
+        if (value == null)
+            return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
+
+        var tensor = (Tensor)value;
+        var byteLength = (ulong)tensor.ByteLength;
+
+        // A tensor is one object whatever its element count, so it is bounded by the peer's
+        // allocation limit and not by its collection-item limit.
+        ParserGuard.EnsureRemoteAllocation(connection, byteLength, "tensor");
+
+        var tdu = Tdu.CreateTyped(TruTensor.ForValue(tensor), byteLength, connection, out var contentOffset);
+        tensor.CopyBytesTo(tdu.Composed.AsSpan(contentOffset, (int)byteLength));
+        return tdu;
+    }
+
+    /// <summary>
+    /// Content of a <c>TypedList&lt;Float32&gt;</c> with a non-nullable element: the raw
+    /// little-endian elements. Bit patterns are kept, so NaN and both infinities survive.
+    /// </summary>
+    static byte[] ComposePackedFloat32(IEnumerable value)
+    {
+        if (!(value is float[] array))
+        {
+            var list = new List<float>();
+            foreach (var item in value)
+                list.Add(item is float f ? f : Convert.ToSingle(item));
+            array = list.ToArray();
+        }
+
+        var composed = new byte[array.Length * sizeof(float)];
+        MemoryMarshal.AsBytes(array.AsSpan()).CopyTo(composed);
+
+        if (!BitConverter.IsLittleEndian)
+            Tensor.SwapElements(composed, sizeof(float));
+
+        return composed;
+    }
+
+    /// <summary>
+    /// The whole <c>TypedList</c> TDU of a float array, with the elements copied once, from the
+    /// array into their place in the TDU.
+    /// </summary>
+    static Tdu ComposePackedList(ReadOnlySpan<byte> elements, int count, int elementSize, Tru elementTru, Type listType, EpConnection connection)
+    {
+        ParserGuard.EnsureRemoteCollectionCount(connection, count, elementSize);
+
+        var metadata = new TruComposite(TruIdentifier.TypedList, false, new Tru[] { elementTru }, listType);
+        var tdu = Tdu.CreateTyped(metadata, (ulong)elements.Length, connection, out var contentOffset);
+        var content = tdu.Composed.AsSpan(contentOffset, elements.Length);
+
+        elements.CopyTo(content);
+
+        if (!BitConverter.IsLittleEndian)
+            Tensor.SwapElements(content, elementSize);
+
+        return tdu;
+    }
+
+    /// <summary>The <c>Float64</c> counterpart of <see cref="ComposePackedFloat32"/>.</summary>
+    static byte[] ComposePackedFloat64(IEnumerable value)
+    {
+        if (!(value is double[] array))
+        {
+            var list = new List<double>();
+            foreach (var item in value)
+                list.Add(item is double d ? d : Convert.ToDouble(item));
+            array = list.ToArray();
+        }
+
+        var composed = new byte[array.Length * sizeof(double)];
+        MemoryMarshal.AsBytes(array.AsSpan()).CopyTo(composed);
+
+        if (!BitConverter.IsLittleEndian)
+            Tensor.SwapElements(composed, sizeof(double));
+
+        return composed;
+    }
+
     static int GetTypedArrayElementSize(Tru tru)
         => tru.Identifier switch
         {
             TruIdentifier.Int16 or TruIdentifier.UInt16 => 2,
             TruIdentifier.Int32 or TruIdentifier.UInt32 => 4,
             TruIdentifier.Int64 or TruIdentifier.UInt64 => 8,
+            TruIdentifier.Float32 when !tru.Nullable => 4,
+            TruIdentifier.Float64 when !tru.Nullable => 8,
             _ => IntPtr.Size
         };
 
@@ -970,7 +1097,7 @@ public static class DataSerializer
 
 
             if (tdu.Class == TduClass.Typed && // pt.ValueType.IsTyped() &&
-                pt.ValueType.Match(tru))
+                DeclaredTypeDescribes(pt.ValueType, tru, tdu))
             {
                 // strip metadata
                 var len = (uint)tdu.Composed.Length - tdu.ContentOffset;
@@ -993,7 +1120,7 @@ public static class DataSerializer
         var rt = new BinaryList();
 
         for (var i = 0; i < history.Count; i++)
-            rt.AddUInt8(history.Keys.ElementAt(i).Index)
+            rt.AddUInt16(history.Keys.ElementAt(i).Index)
               .AddUInt8Array(Codec.Compose(history.Values.ElementAt(i), warehouse, connection));
 
         if (prependLength)
@@ -1024,7 +1151,7 @@ public static class DataSerializer
             var valueTru = Tru.FromType(tupleValue?.GetType(), warehouse);
 
             if (tdu.Class == TduClass.Typed && // targetTru.IsTyped() &&
-                targetTru.Match(valueTru))
+                DeclaredTypeDescribes(targetTru, valueTru, tdu))
             {
                 // strip metadata
                 var len = (uint)tdu.Composed.Length - tdu.ContentOffset;

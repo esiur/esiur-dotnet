@@ -42,6 +42,8 @@
 	<ItemGroup>
 		<!-- Allow the unit test project to exercise internal helpers (e.g. wait-for cycle detection). -->
 		<InternalsVisibleTo Include="Esiur.Tests.Unit" />
+		<!-- The tensor benchmark measures the shared notification packet (docs/tensor-type.md). -->
+		<InternalsVisibleTo Include="Esiur.Tests.Tensor" />
 		<!-- The ASP.NET adapter supplies a host-wide transport memory budget. -->
 		<InternalsVisibleTo Include="Esiur.AspNetCore" />
 	</ItemGroup>
