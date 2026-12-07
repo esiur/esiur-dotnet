@@ -100,6 +100,19 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
   error. The conversion ran outside the handler that reports failures, and the caller waited for
   its timeout.
 
+- **Compatibility contract** (`docs/protocol-compatibility.md`). Protocol version 2 is meant to
+  be the last version two peers have to share exactly. A peer lists what it answers in the new
+  session header `Features` (23): `EpFeature`, `EpConnection.RemoteFeatures` and `Supports`. A
+  proxy reattaches only to a node that lists `Reattach` and otherwise attaches again and merges
+  the whole state. What a peer does not know no longer costs more than it has to: an unknown
+  reply code ends its request instead of leaving it pending, a notification whose value cannot be
+  decoded is dropped and the property taken whole again instead of failing the read, a request
+  without arguments or with too few is answered with `ParseError`, and a packet that cannot be
+  handled no longer takes the rest of the socket read with it. An unknown TDU is refused with
+  `NotSupportedException`.
+- Fixed: a request or notification sent without arguments was sent twice, and a progress reply
+  could not be read once its counters were narrowed.
+
 ### Migration notes
 
 - Upgrade a node and its clients together. A peer of this release and a 3.2 peer refuse each

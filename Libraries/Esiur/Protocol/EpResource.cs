@@ -709,6 +709,9 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     /// listeners, so subscriptions survive an unexpected disconnect +
     /// automatic reconnect transparently.
     /// </summary>
+    /// <summary>Makes the event subscriptions again after the node forgot them.</summary>
+    internal void _Resubscribe() => ReconcileAllSubscriptions();
+
     void ReconcileAllSubscriptions()
     {
         lock (_subscribedEvents) _subscribedEvents.Clear();
@@ -1090,6 +1093,12 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     /// Marks a property as not trustworthy and asks the node for the whole state, once for any
     /// number of properties that fail while the request is in flight.
     /// </summary>
+    /// <summary>
+    /// A notification of this property carried a value this library cannot decode: the copy
+    /// is behind and is taken whole again (docs/protocol-compatibility.md).
+    /// </summary>
+    internal void _ValueNotDecoded(ushort index, ulong revision) => RequestResynchronization(index, revision);
+
     void RequestResynchronization(ushort index, ulong discardedRevision)
     {
         lock (_unsynchronized)

@@ -115,6 +115,13 @@ public sealed class SessionHeaders : IndexedStructure
     [Index((int)EpAuthPacketHeader.MaximumEncryptedRecordSize)]
     public uint? MaximumEncryptedRecordSize { get; set; }
 
+    /// <summary>
+    /// The features the sender lists (docs/protocol-compatibility.md). Any value is accepted
+    /// here: what is not a list of integers reads as no features.
+    /// </summary>
+    [Index((int)EpAuthPacketHeader.Features)]
+    public object? Features { get; set; }
+
     internal SessionHeaders Copy() => (SessionHeaders)MemberwiseClone();
 }
 

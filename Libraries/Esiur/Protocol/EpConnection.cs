@@ -510,6 +510,7 @@ public partial class EpConnection : NetworkConnection, IStore
     {
         var configuration = ParsingWarehouse.Configuration;
         _session.LocalHeaders.Version = ProtocolVersion;
+        _session.LocalHeaders.Features = new List<ushort>(LocalFeaturesOverride ?? LocalFeatures).ToArray();
         _session.LocalHeaders.MaximumPacketSize = configuration.Parser.MaximumPacketSize;
         _session.LocalHeaders.MaximumAllocationSize = configuration.Parser.MaximumAllocationSize;
         _session.LocalHeaders.MaximumCollectionItems = configuration.Parser.MaximumCollectionItems;
@@ -1326,6 +1327,9 @@ public partial class EpConnection : NetworkConnection, IStore
         if (!IsConnected)
             return;
 
+        // A peer that does not list the feature would answer with an error.
+        if (!Supports(EpFeature.KeepAlive))
+            return;
 
         _keepAliveTimer.Stop();
 
@@ -1430,6 +1434,28 @@ public partial class EpConnection : NetworkConnection, IStore
                         else if (_packet.Notification == EpPacketNotification.EventOccurred)
                             Interlocked.Increment(ref metrics.ReceivedEvents);
                     }
+                }
+
+                var failedMethod = _packet.Method;
+                var failedCallback = _packet.CallbackId;
+                var failedCode = failedMethod == EpPacketMethod.Request ? (byte)_packet.Request
+                    : failedMethod == EpPacketMethod.Reply ? (byte)_packet.Reply
+                    : failedMethod == EpPacketMethod.Notification ? (byte)_packet.Notification
+                    : (byte)0;
+
+                try
+                {
+
+                if (_packet.Tdu == null && _packet.Method == EpPacketMethod.Request)
+                {
+                    // Every request is answered (docs/protocol-compatibility.md).
+                    if (Enum.IsDefined(typeof(EpPacketRequest), _packet.Request))
+                        SendError(ErrorType.Management, _packet.CallbackId, (ushort)ExceptionCode.ParseError,
+                            $"Request 0x{(byte)_packet.Request:X2} needs arguments.");
+                    else
+                        SendError(ErrorType.Management, _packet.CallbackId, (ushort)ExceptionCode.NotSupported,
+                            $"Request 0x{(byte)_packet.Request:X2} is not supported.");
+                    return offset;
                 }
 
                 if (_packet.Tdu == null &&
@@ -1594,12 +1620,10 @@ public partial class EpConnection : NetworkConnection, IStore
                                 EpReplyPropagated(_packet.CallbackId, dt.Value);
                             break;
                         case EpPacketReply.PermissionError:
-                            if (dt.HasValue)
-                                EpReplyError(_packet.CallbackId, dt.Value, ErrorType.Management);
+                            EpReplyError(_packet.CallbackId, dt, ErrorType.Management);
                             break;
                         case EpPacketReply.ExecutionError:
-                            if (dt.HasValue)
-                                EpReplyError(_packet.CallbackId, dt.Value, ErrorType.Exception);
+                            EpReplyError(_packet.CallbackId, dt, ErrorType.Exception);
                             break;
 
                         case EpPacketReply.Progress:
@@ -1617,11 +1641,24 @@ public partial class EpConnection : NetworkConnection, IStore
                                 EpReplyWarning(_packet.CallbackId, dt.Value);
                             break;
 
+                        default:
+                            // A reply this library does not know never leaves its request
+                            // pending (docs/protocol-compatibility.md).
+                            EpReplyUnknown(_packet.CallbackId, (byte)_packet.Reply);
+                            break;
                     }
                 }
                 else if (_packet.Method == EpPacketMethod.Extension)
                 {
                     EpExtensionAction(_packet.Extension, _packet.Tdu);
+                }
+
+                }
+                catch (Exception ex) when (!(ex is ParserLimitException)
+                    && !(ex is CryptographicException)
+                    && !(ex is InvalidDataException))
+                {
+                    PacketFailed(failedMethod, failedCallback, failedCode, ex);
                 }
             }
         }

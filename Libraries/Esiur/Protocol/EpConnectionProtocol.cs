@@ -319,7 +319,7 @@ partial class EpConnection
     /// <returns></returns>
     /// 
 
-    AsyncReply SendRequest(EpPacketRequest action, params object[] args)
+    internal AsyncReply SendRequest(EpPacketRequest action, params object[] args)
     {
 #if VERBOSE
         Console.WriteLine($"Send request {action}");
@@ -357,7 +357,7 @@ partial class EpConnection
               .AddUInt32(callbackId);
             Send(bl.ToArray());
         }
-        if (args.Length == 1)
+        else if (args.Length == 1)
         {
             var bl = new BinaryList();
             bl.AddUInt8((byte)(0x60 | (byte)action))
@@ -530,7 +530,7 @@ partial class EpConnection
         {
             Send(new byte[] { (byte)action });
         }
-        if (args.Length == 1)
+        else if (args.Length == 1)
         {
             var bl = new BinaryList();
             bl.AddUInt8((byte)(0x20 | (byte)action))
@@ -877,7 +877,7 @@ partial class EpConnection
         //}).Error(req.TriggerError);
     }
 
-    void EpReplyError(uint callbackId, PlainTdu plainTdu, ErrorType type)
+    void EpReplyError(uint callbackId, PlainTdu? received, ErrorType type)
     {
         var req = _requests.Take(callbackId);
 
@@ -887,12 +887,30 @@ partial class EpConnection
             return;
         }
 
-        var tdu = ParsedTdu.ParseSync(plainTdu.Data, plainTdu.TduOffset, plainTdu.Ends, Instance.Warehouse);
-        var args = DataDeserializer.ListParser(tdu, Instance.Warehouse)
-                                                as object[];
+        // An error that says nothing, or something that cannot be read, is still an error:
+        // the request ends either way.
+        ushort errorCode = 0;
+        var errorMsg = "";
 
-        var errorCode = Convert.ToUInt16(args[0]);
-        var errorMsg = (string)args[1];
+        try
+        {
+            if (received is PlainTdu plainTdu)
+            {
+                var tdu = ParsedTdu.ParseSync(plainTdu.Data, plainTdu.TduOffset, plainTdu.Ends, Instance.Warehouse);
+
+                if (DataDeserializer.ListParser(tdu, Instance.Warehouse) is object[] args)
+                {
+                    if (args.Length > 0)
+                        errorCode = Convert.ToUInt16(args[0]);
+                    if (args.Length > 1)
+                        errorMsg = args[1]?.ToString() ?? "";
+                }
+            }
+        }
+        catch (Exception ex) when (!(ex is ParserLimitException))
+        {
+            errorMsg = $"The error could not be read: {ex.Message}";
+        }
 
         req.TriggerError(new AsyncException(type, errorCode, errorMsg));
     }
@@ -911,8 +929,9 @@ partial class EpConnection
         var args = DataDeserializer.ListParser(tdu, Instance.Warehouse)
                                                 as object[];
 
-        var current = (uint)args[0];
-        var total = (uint)args[1];
+        // Integers travel in the narrowest width that holds them.
+        var current = Convert.ToUInt32(args[0]);
+        var total = Convert.ToUInt32(args[1]);
 
         req.TriggerProgress(ProgressType.Execution, current, total);
     }
@@ -1047,13 +1066,34 @@ partial class EpConnection
             if (pt == null)
                 return;
 
+            // A value this library cannot decode costs the notification and not the
+            // connection: the copy is marked, in its place in the order, and taken whole
+            // again (docs/protocol-compatibility.md).
+            EpResourceQueueItem NotDecoded(Exception ex)
+            {
+                Global.Log("EpConnection:Notification", LogType.Warning,
+                    $"Dropped a modification of `{r.Instance.Definition.Name}`.`{pt.Name}`: its value could not be decoded ({ex.Message}).");
+                return new EpResourceQueueItem(() => ((EpResource)r)._ValueNotDecoded(index, cursor.Revision));
+            }
+
             void EnqueueParsedProperty(ParsedTdu parsed)
             {
                 // The value of a property notification is one of the positions where a tensor
                 // may arrive without its elements (docs/tensor-large.md).
-                var value = TensorHead.TryRead(parsed, out var tensorHead)
-                    ? tensorHead
-                    : Codec.ParseAsync(parsed, this, null);
+                object value;
+
+                try
+                {
+                    value = TensorHead.TryRead(parsed, out var tensorHead)
+                        ? tensorHead
+                        : Codec.ParseAsync(parsed, this, null);
+                }
+                catch (Exception ex) when (!(ex is ParserLimitException))
+                {
+                    _queue.Add(new AsyncReply<EpResourceQueueItem>(NotDecoded(ex)), hasResource: false);
+                    return;
+                }
+
                 if (value is AsyncReply asyncReply)
                 {
                     var item = new AsyncReply<EpResourceQueueItem>();
@@ -1064,7 +1104,7 @@ partial class EpConnection
                         item.Trigger(new EpResourceQueueItem((EpResource)r,
                                                         EpResourceQueueItem.DistributedResourceQueueItemType.Propery,
                                                         result, index, cursor, recordedAt, regionOffset, regionBase));
-                    });
+                    }).Error(ex => item.Trigger(NotDecoded(ex)));
                 }
                 else
                 {
@@ -1074,22 +1114,38 @@ partial class EpConnection
                 }
             }
 
-            var parsed = ParsedTdu.Parse(tdu.Data, valueOffset, (uint)tdu.Data.Length, this);
+            object parsed;
+
+            try
+            {
+                parsed = ParsedTdu.Parse(tdu.Data, valueOffset, (uint)tdu.Data.Length, this);
+            }
+            catch (Exception ex) when (!(ex is ParserLimitException))
+            {
+                _queue.Add(new AsyncReply<EpResourceQueueItem>(NotDecoded(ex)), hasResource: false);
+                return;
+            }
+
             if (parsed is ParsedTdu parsedTdu)
             {
                 EnqueueParsedProperty(parsedTdu);
             }
             else if (parsed is AsyncReply<ParsedTdu> parsedReply)
             {
-                parsedReply.Then(EnqueueParsedProperty).Error((ex) =>
+                // The type of the value is being fetched: the notification keeps its place.
+                var placeholder = new AsyncReply<EpResourceQueueItem>();
+                _queue.Add(placeholder, hasResource: true);
+
+                parsedReply.Then(late =>
                 {
-                    //.Error(x => SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ParseError));
-                    throw ex;
-                });
+                    placeholder.Trigger(new EpResourceQueueItem(() => { }));
+                    EnqueueParsedProperty(late);
+                }).Error(ex => placeholder.Trigger(NotDecoded(ex)));
             }
             else
             {
-                throw new NullReferenceException("DataType can't be parsed.");
+                _queue.Add(new AsyncReply<EpResourceQueueItem>(
+                    NotDecoded(new FormatException("The value has no type that can be parsed."))), hasResource: false);
             }
 
         });
@@ -1164,8 +1220,28 @@ partial class EpConnection
             var item = new AsyncReply<EpResourceQueueItem>();
             _queue.Add(item);
 
+            // An argument this library cannot decode costs the event and not the connection
+            // (docs/protocol-compatibility.md). The item still takes its turn in the queue.
+            void NotDecoded(Exception ex)
+            {
+                Global.Log("EpConnection:Notification", LogType.Warning,
+                    $"Dropped an occurrence of `{r.Instance.Definition.Name}`.`{et.Name}`: its argument could not be decoded ({ex.Message}).");
+                item.Trigger(new EpResourceQueueItem(() => { }));
+            }
 
-            Codec.ParseAsync(tdu.Data, valueOffset, this, null).Then(pr =>
+            AsyncReply<ParseResult<object>> parsing;
+
+            try
+            {
+                parsing = Codec.ParseAsync(tdu.Data, valueOffset, this, null);
+            }
+            catch (Exception ex) when (!(ex is ParserLimitException))
+            {
+                NotDecoded(ex);
+                return;
+            }
+
+            parsing.Then(pr =>
             {
                 if (pr.Value is AsyncReply asyncReply)
                 {
@@ -1183,9 +1259,7 @@ partial class EpConnection
                                   pr.Value, index, cursor, recordedAt));
                 }
 
-            }).Error((ex) => throw ex);
-            // @TODO: Send general error
-            //.Error(x => SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ParseError));
+            }).Error(NotDecoded);
         });
 
     }
@@ -4181,16 +4255,97 @@ partial class EpConnection
     /// and merges it. A proxy does this when a notification cannot be applied to the value it
     /// holds, so that it never guesses (docs/tensor-type.md, "Region updates").
     /// </summary>
+    /// <summary>
+    /// The whole state of a resource from a node that does not answer a reattach, in the shape
+    /// of a reattach reply: the id, the type, the cursor, the link, the hops, a reset, and the
+    /// properties as an attach sends them.
+    /// </summary>
+    AsyncReply RequestWholeState(object resourceLinkOrId, bool detachFirst)
+    {
+        var reply = new AsyncReply();
+        Interlocked.Increment(ref WholeStateRequestCount);
+
+        void Attach(uint id)
+        {
+            SendRequest(EpPacketRequest.AttachResource, id).Then(result =>
+            {
+                if (!(result is object[] args) || args.Length < 6)
+                {
+                    reply.TriggerError(new AsyncException(ErrorType.Management,
+                        (ushort)ExceptionCode.ParseError, "The attach reply could not be read."));
+                    return;
+                }
+
+                reply.Trigger(new object[] { id, args[0], args[1], args[2], args[3], args[4], true, args[5] });
+            }).Error(ex => reply.TriggerError(ex));
+        }
+
+        void Start(uint id)
+        {
+            if (detachFirst)
+                SendRequest(EpPacketRequest.DetachResource, id).Then(_ => Attach(id)).Error(_ => Attach(id));
+            else
+                Attach(id);
+        }
+
+        if (resourceLinkOrId is string link)
+        {
+            SendRequest(EpPacketRequest.GetResourceIdByLink, link).Then(result =>
+            {
+                if (result == null)
+                    reply.TriggerError(new AsyncException(ErrorType.Management,
+                        (ushort)ExceptionCode.ResourceNotFound, "Null response"));
+                else
+                    Start(Convert.ToUInt32(result));
+            }).Error(ex => reply.TriggerError(ex));
+        }
+        else
+        {
+            Start(Convert.ToUInt32(resourceLinkOrId));
+        }
+
+        return reply;
+    }
+
+    // The properties of an attach reply, keyed as a reattach keys them.
+    AsyncReply<Map<ushort, PropertyValue>> ParseWholeState(byte[] data, uint[] sequence)
+    {
+        var reply = new AsyncReply<Map<ushort, PropertyValue>>();
+
+        DataDeserializer.PropertyValueArrayParserAsync(data, 0, (uint)data.Length, this, sequence).Then(results =>
+        {
+            var state = new Map<ushort, PropertyValue>();
+
+            if (results is PropertyValue[] values)
+                for (var i = 0; i < values.Length; i++)
+                    state.Add((ushort)i, values[i]);
+
+            reply.Trigger(state);
+        }).Error(ex => reply.TriggerError(ex));
+
+        return reply;
+    }
+
+    /// <summary>How often a whole state was asked for by attaching again. For tests.</summary>
+    internal int WholeStateRequestCount;
+
     internal AsyncReply<bool> Resynchronize(EpResource resource)
     {
         var reply = new AsyncReply<bool>();
 
+        // A node that does not reattach is asked by detaching and attaching again
+        // (docs/protocol-compatibility.md, "Features"). The node forgets the event
+        // subscriptions of a detached resource, so they are made again.
+        var whole = !Supports(EpFeature.Reattach);
+
         // A cursor no node generation matches is answered with every property.
-        SendRequest(
-            EpPacketRequest.ReattachResource,
-            resource.ResourceInstanceId,
-            Guid.Empty.ToByteArray(),
-            (ulong)0).Then(result =>
+        (whole
+            ? RequestWholeState(resource.ResourceInstanceId, detachFirst: true)
+            : SendRequest(
+                EpPacketRequest.ReattachResource,
+                resource.ResourceInstanceId,
+                Guid.Empty.ToByteArray(),
+                (ulong)0)).Then(result =>
         {
             if (result == null)
             {
@@ -4207,10 +4362,14 @@ partial class EpConnection
                 Convert.ToUInt64(args[3]));
             var deltaData = (byte[])args[7];
 
-            DataDeserializer.PropertyValueMapParserAsync(deltaData, 0, (uint)deltaData.Length, this, new uint[] { resolvedId })
+            (whole
+                ? ParseWholeState(deltaData, new uint[] { resolvedId })
+                : DataDeserializer.PropertyValueMapParserAsync(deltaData, 0, (uint)deltaData.Length, this, new uint[] { resolvedId }))
                 .Then(delta =>
                 {
                     resource._Resynchronize(delta, remoteCursor);
+                    if (whole)
+                        resource._Resubscribe();
                     reply.Trigger(true);
                 })
                 .Error(ex => reply.TriggerError(ex));
@@ -4268,7 +4427,13 @@ partial class EpConnection
         // that changed and not with the tensor (docs/tensor-reattach.md).
         var proxyAges = resource._ReattachAges(ReattachWithAges);
 
-        (proxyAges != null
+        // A node that does not reattach is attached to again, and its whole state merged
+        // into this proxy (docs/protocol-compatibility.md, "Features").
+        var whole = !Supports(EpFeature.Reattach);
+
+        (whole
+            ? RequestWholeState(resourceLinkOrId, detachFirst: false)
+            : proxyAges != null
             ? SendRequest(
                 EpPacketRequest.ReattachResource,
                 resourceLinkOrId,
@@ -4299,7 +4464,9 @@ partial class EpConnection
             var sequence = new uint[] { resolvedId };
             var oldId = resource.ResourceInstanceId;
 
-            DataDeserializer.PropertyValueMapParserAsync(deltaData, 0, (uint)deltaData.Length, this, sequence)
+            (whole
+                ? ParseWholeState(deltaData, sequence)
+                : DataDeserializer.PropertyValueMapParserAsync(deltaData, 0, (uint)deltaData.Length, this, sequence))
                 .Then(delta =>
                 {
                     if (resolvedId != oldId)

@@ -28,6 +28,8 @@ namespace Esiur.Net.Packets
         MaximumAllocationSize,
         MaximumCollectionItems,
         MaximumTypeMetadataDepth,
-        MaximumEncryptedRecordSize
+        MaximumEncryptedRecordSize,
+        /// <summary>What the sender answers or understands (docs/protocol-compatibility.md).</summary>
+        Features
     }
 }

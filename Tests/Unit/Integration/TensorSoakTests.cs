@@ -1,4 +1,4 @@
-namespace Esiur.Tests.Unit.Integration;
+﻿namespace Esiur.Tests.Unit.Integration;
 
 using System.Diagnostics;
 using Esiur.Data;
