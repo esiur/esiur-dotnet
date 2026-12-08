@@ -50,13 +50,13 @@ newer toolchain, such as .NET SDK 8 or newer. Building this repository requires
 For an ASP.NET Core service:
 
 ```shell
-dotnet add package Esiur.AspNetCore --version 3.1.0
+dotnet add package Esiur.AspNetCore --version 4.0.0-preview.1
 ```
 
 For the standalone runtime or a client:
 
 ```shell
-dotnet add package Esiur --version 3.1.0
+dotnet add package Esiur --version 4.0.0-preview.1
 ```
 
 ## Define a resource
@@ -326,7 +326,7 @@ case-sensitive; v3 does not negotiate legacy aliases.
 with EF Core 10.
 
 ```shell
-dotnet add package Esiur.Stores.EntityCore --version 3.1.0
+dotnet add package Esiur.Stores.EntityCore --version 4.0.0-preview.1
 dotnet add package Microsoft.EntityFrameworkCore.Sqlite --version 10.0.10
 ```
 
@@ -387,7 +387,7 @@ EP is self-describing, so clients can work dynamically or generate strongly
 typed models. Install the v3 CLI as a .NET tool:
 
 ```shell
-dotnet tool install --global Esiur.CLI --version 3.1.0
+dotnet tool install --global Esiur.CLI --version 4.0.0-preview.1
 esiur get-template "ep://localhost/sys/counter" --dir Generated
 ```
 

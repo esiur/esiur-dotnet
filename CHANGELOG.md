@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased (the release after 3.2)
+## 4.0.0-preview.1
 
 Tensor values and region updates. The design, the wire vectors and the benchmark are in
 `docs/tensor-type.md`.
