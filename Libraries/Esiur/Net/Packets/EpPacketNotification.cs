@@ -17,5 +17,7 @@ namespace Esiur.Net.Packets
         ResourceReassigned = 0x9,
         ResourceMoved = 0xA,
         SystemFailure = 0xB,
+        /// <summary>Leases that end, and why; see docs/tensor-arguments.md.</summary>
+        LeaseEnded = 0xC,
     }
 }

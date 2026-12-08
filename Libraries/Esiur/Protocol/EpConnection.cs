@@ -320,6 +320,7 @@ public partial class EpConnection : NetworkConnection, IStore
             if (_outboundProtectionState == OutboundProtectionState.Closed)
                 return;
 
+            PacketSent?.Invoke(data);
             Global.Counters["Ep Sent Packets"]++;
             var metrics = _runtimeMetrics;
             if (metrics != null)
@@ -1385,6 +1386,7 @@ public partial class EpConnection : NetworkConnection, IStore
             0,
             "The connection was destroyed before it finished opening."));
         TerminateInvocations();
+        LeaseTables.Close();
         UnsubscribeAll();
         EndAuthenticationAttempt();
         DisposeAuthenticationHandler();
@@ -1496,6 +1498,11 @@ public partial class EpConnection : NetworkConnection, IStore
                         case EpPacketNotification.SystemFailure:
                             EpNotificationSystemFailure(dt);
                             break;
+                        // Handled at the connection level, outside the queue that orders the
+                        // notifications of resources (docs/tensor-arguments.md, "LeaseEnded").
+                        case EpPacketNotification.LeaseEnded:
+                            LeaseTables.ReceiveLeaseEnded(dt);
+                            break;
                     }
                 }
                 else if (_packet.Method == EpPacketMethod.Request)
@@ -1507,6 +1514,12 @@ public partial class EpConnection : NetworkConnection, IStore
 
                     switch (_packet.Request)
                     {
+                        // A lease read concerns the connection and no resource, so a client
+                        // serves the leases of its calls; no manager sees it
+                        // (docs/tensor-arguments.md, "Request: GetLeaseRegion").
+                        case EpPacketRequest.GetLeaseRegion:
+                            LeaseTables.ServeRead(_packet.CallbackId, dt);
+                            break;
                         // Invoke
                         case EpPacketRequest.InvokeFunction:
                             EpRequestInvokeFunction(_packet.CallbackId, dt);
@@ -1611,6 +1624,9 @@ public partial class EpConnection : NetworkConnection, IStore
                     {
                         case EpPacketReply.Completed:
                             EpReplyCompleted(_packet.CallbackId, dt);
+                            break;
+                        case EpPacketReply.Leased:
+                            EpReplyLeased(_packet.CallbackId, dt);
                             break;
                         case EpPacketReply.Stream:
                             EpReplyStream(_packet.CallbackId);
@@ -3384,6 +3400,7 @@ public partial class EpConnection : NetworkConnection, IStore
                 _session.LocalIdentity = epContext.Identity;
                 ReconnectInterval = epContext.ReconnectInterval;
                 AuthenticationTimeout = epContext.AuthenticationTimeout;
+                ApplyLeaseSettings(epContext);
                 ExceptionLevel = epContext.ExceptionLevel;
                 WebSocketUri = epContext.WebSocketUri;
                 AutoReconnect = epContext.AutoReconnect;
@@ -3869,6 +3886,9 @@ public partial class EpConnection : NetworkConnection, IStore
         var wasAuthenticated = _authenticated || (_session?.Authenticated ?? false);
         EndAuthenticationAttempt();
         TerminateInvocations();
+        // Both lease tables end with the session, before the pending requests fail, so a load in
+        // flight fails with TransferFailed and every handle of the session is dead from now on.
+        LeaseTables.Close();
         DisposeSessionEncryption();
         _authenticated = false;
         _authenticationHandshakeSucceeded = false;
@@ -3882,9 +3902,19 @@ public partial class EpConnection : NetworkConnection, IStore
 
         _keepAliveTimer.Stop();
 
-        // @TODO: lock requests
+        // Taken before they fail: a request that fails while still pending is a caller giving
+        // up, and a call given up at the close has nothing left to end.
+        AsyncReply[] pendingRequests;
+        lock (_requests.SyncRoot)
+        {
+            pendingRequests = _requests.Values.ToArray();
+            _requests.Clear();
+        }
 
-        foreach (var x in _requests.Values)
+        lock (_callsLock)
+            _calls.Clear();
+
+        foreach (var x in pendingRequests)
         {
             try
             {

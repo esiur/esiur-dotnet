@@ -60,7 +60,7 @@ Non-goals that each need their own design:
 
 * Tensors larger than one packet. The negotiated limits still apply (see "Limits").
 * Compression, quantisation parameters, sparse tensors, strides or views, complex numbers,
-  `bfloat16`, ragged shapes.
+  ragged shapes. (`bfloat16` was added later, in `tensor-bfloat16.md`.)
 * Region writes from a client (`SetProperty` stays whole-value). A function on the resource is the
   place where an owner validates and merges a partial update.
 * Sending only the changed regions on reattach. Reattach sends the whole property. The region
@@ -91,15 +91,17 @@ Non-goals that each need their own design:
 | `Int64`   | 0x0C | 8 | `long`   | `BigInt64Array`   | `<i8`    |
 | `Float64` | 0x0D | 8 | `double` | `Float64Array`    | `<f8`    |
 | `Float16` | 0x18 | 2 | `Float16` (new) | `Float16Array`, or `Uint16Array` of bit patterns | `<f2` |
+| `BFloat16` | 0x19 | 2 | `BFloat16` | `Uint16Array` of bit patterns | `ml_dtypes.bfloat16` |
 
+`BFloat16` is the upper half of a `Float32` bit pattern; it is specified in `tensor-bfloat16.md`.
 `Char`, `DateTime`, `Decimal`, the 128-bit integers and every reference type are not element types.
 
 ## Type descriptor
 
-Two TRU identifiers are added.
+Two TRU identifiers are added here, and a third, `BFloat16 = 0x19`, in `tensor-bfloat16.md`.
 
 `Float16 = 0x18`. A primitive, valid only as a tensor element type in this version. A parser that
-meets it anywhere else rejects the descriptor. (The library targets `netstandard2.0`, which has no
+meets it anywhere else rejects the descriptor. `BFloat16` follows the same rule. (The library targets `netstandard2.0`, which has no
 `System.Half`, so .NET gets a small `Float16` struct with conversions.)
 
 `Tensor = 0x49`. The identifier sits in the composite range with one sub-type (bit 6 set, bits 3-5
@@ -194,6 +196,11 @@ descriptor is the whole type. For a tensor it is not: the shape lives in the val
 * `TypeContinuation` is used only when the value's descriptor equals the previous element's
   exactly, shape included.
 * Otherwise the element is written as a complete typed value with its own descriptor.
+* A tensor head (`tensor-large.md`) in the head positions 5-8 of `tensor-arguments.md` (an argument
+  of a call, the value of a `Leased` reply, or a field or element of a record or tuple that is one)
+  is always written as a complete typed value, never as `TypeOfTarget` or `TypeContinuation`, even
+  where the declared descriptor has every size fixed or the previous element has the same shape. A
+  reader recognizes a head only in the complete form.
 
 This applies in `TypedArrayComposer`, `TypedMapComposer`, `RecordComposer` and `TupleComposer`, the
 four places that write `TypeOfTarget` today. Their current test compares the declared descriptor
@@ -221,8 +228,10 @@ The composer already knows the peer's limits and raises `RemoteParserLimitExcept
 a value the peer would refuse; a tensor follows the same path. A deployment that moves larger blocks
 raises the two limits on both sides. A tensor that does not fit the peer's limits as the state of
 a property is sent without its elements and read in parts; that is `tensor-large.md`. As an
-argument, a return value or an event argument it is still refused, and the workable pattern there
-is a resource that holds the tensor, or a pull-stream function that yields regions.
+argument or a return value it is leased: it travels as a head and the receiver reads its elements
+in chunks, under acceptance bounds of its own (`tensor-arguments.md`). As an event argument it is
+still refused, on the sender: the connection whose peer would refuse it is skipped and the other
+subscribers receive the event.
 
 ## Mapping
 
@@ -606,6 +615,11 @@ change. Nothing is added to the wire. `EpConnectionMetrics` gains `ConflatedNoti
 Events are outside this rule: a dropped event stays dropped, as today, and a `[Historical]` event
 can be recovered from the journal by cursor.
 
+Lease read replies (`GetLeaseRegion`, `tensor-arguments.md`) are replies and are not counted by the
+marks either. They are paced by the owner's sender guard instead: a lease read reply is queued only
+while the socket's unsent bytes and the reply stay within half of the socket bound (or the socket
+is empty), and otherwise waits in the owner's queue until the socket drains, so it is never dropped.
+
 esiur-ts hands packets to `WebSocket.send`, which buffers without a bound that Esiur controls, so
 its failure today is memory growth and not loss. It applies the same rule with the socket's
 `bufferedAmount` as the count.
@@ -812,7 +826,7 @@ Some consequences, the same in both libraries:
 * A tensor given where a list is declared, and that rule 3 does not cover, is refused: another
   rank (`only a tensor of rank 1 converts to a list`) or another element type. A .NET client
   leaves that to the node; a TypeScript client refuses before sending.
-* There is no list of `Float16`, so rule 3 never applies to it.
+* There is no list of `Float16` or `BFloat16`, so rule 3 never applies to them.
 * Inside a list, map, tuple or record, rules 1 to 3 apply to each item in TypeScript. In .NET they
   apply on receive to the items of a list and the fields of a record, which is where it converts
   at all. The declared shape of a nested tensor is not validated: a tensor of another shape
@@ -834,7 +848,7 @@ property would have been left out of the output without notice. A tensor is writ
 ```
 
 * `dtype` is one of `bool`, `uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `uint64`,
-  `int64`, `float16`, `float32`, `float64`.
+  `int64`, `float16`, `bfloat16`, `float32`, `float64`.
 * `shape` is the list of sizes, empty for rank 0.
 * `data` is the base64 (RFC 4648 section 4, padded) of the elements exactly as they travel:
   little-endian, row-major, a `Bool` as 0 or 1. Base64 is exact, where JSON numbers cannot express
@@ -847,7 +861,7 @@ property would have been left out of the output without notice. A tensor is writ
 A reader takes the members in any order and ignores others. It refuses:
 
 * a missing member, also when the target declares the element type and only `dtype` is missing;
-* a `dtype` that is not one of the twelve names as spelled above, or that differs from the declared
+* a `dtype` that is not one of the thirteen names as spelled above, or that differs from the declared
   element type (rule 1 of casting);
 * more than 8 sizes, a size that is not an integer from 0 to 4294967294, and a shape whose element
   count does not fit (.NET stops at 2^31 - 1 elements per dimension, as for the binary form);
@@ -869,7 +883,7 @@ the element type; without one they are refused, since the numbers alone do not s
   types the range is the integers a JSON number carries exactly, up to 2^53 - 1 in magnitude;
   anything beyond needs the object form.
 * A float element is any finite number. It is read as a double and then rounded to the element
-  type once, to nearest even, so `Float16` does not pass through `Float32` on the way. It becomes
+  type once, to nearest even, so `Float16` and `BFloat16` do not pass through `Float32` on the way. It becomes
   an infinity when it is out of range, and `-0` is negative zero.
 * A `Bool` element is `true`, `false` or a number, where zero is false.
 
@@ -1100,9 +1114,11 @@ compose to the same bytes and read back. The journal has three sections: reply p
 bytes (`journalReplies`), histories that each library appends to a `ResourceJournalBuffer` and then
 reads back, with what is retained and the state of every property at every revision
 (`journalScripts`), and queries a journal refuses, with the message (`journalRejects`). The
-`notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 500
-entries in all. The stored form has no vectors of its own: it is the `hex` of each `tensors` entry,
-which both libraries compose with `Tensor.Compose` and read with `Tensor.Parse`, and both refuse
+`notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 532
+entries in these sections, and 832 in the file with the sections of the later designs
+(`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md` and `tensor-arguments.md`).
+The stored form has no vectors of its own: it is the `hex` of each `tensors` entry, which both
+libraries compose with `Tensor.Compose` and read with `Tensor.Parse`, and both refuse
 the float lists, the lists of tensors and the `rejects` as stored tensors. The full set:
 
 * every element type at ranks 0, 1 and 3, including an empty tensor (a size of 0);

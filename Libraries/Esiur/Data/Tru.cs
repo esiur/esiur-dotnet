@@ -394,10 +394,14 @@ namespace Esiur.Data
                     return new TruTypeDef(nullable, typeDef);
                 }
             }
-            else if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Tensor<>))
+            else if (type.IsGenericType
+                && (type.GetGenericTypeDefinition() == typeof(Tensor<>)
+                    || type.GetGenericTypeDefinition() == typeof(Esiur.Protocol.TensorLease<>)))
             {
                 // The CLR type says nothing about the shape, so this is the free-rank
-                // declaration. TensorShapeAttribute narrows it where a member is declared.
+                // declaration. TensorShapeAttribute narrows it where a member is declared. A
+                // parameter declared as a lease is a tensor on the wire; the node gives it the
+                // handle instead of the loaded tensor (docs/tensor-arguments.md, "Node").
                 var element = Tensor.GetElementIdentifier(type.GetGenericArguments()[0]);
 
                 if (element == null)
@@ -722,8 +726,8 @@ namespace Esiur.Data
                 return new ParseResult<TruTensor>(tensor, offset - oOffset);
             }
 
-            if (identifier == TruIdentifier.Float16)
-                throw new ParserLimitException("Float16 is only valid as a tensor element type.");
+            if (identifier == TruIdentifier.Float16 || identifier == TruIdentifier.BFloat16)
+                throw new ParserLimitException($"{identifier} is valid only as the element type of a tensor.");
 
             if ((header & 0x40) > 0)
             {
@@ -873,8 +877,8 @@ namespace Esiur.Data
                 return new ParseResult<TruTensor>(tensor, offset - oOffset);
             }
 
-            if (identifier == TruIdentifier.Float16)
-                throw new ParserLimitException("Float16 is only valid as a tensor element type.");
+            if (identifier == TruIdentifier.Float16 || identifier == TruIdentifier.BFloat16)
+                throw new ParserLimitException($"{identifier} is valid only as the element type of a tensor.");
 
             if ((header & 0x40) > 0)
             {
@@ -951,7 +955,8 @@ namespace Esiur.Data
                     }
                     else
                     {
-                        var td = connection.Instance.Warehouse.GetLocalTypeDefById(typeDefId);
+                        // A local type is this side's own: the warehouse the connection parses in.
+                        var td = (ParserGuard.GetWarehouse(connection) ?? Warehouse.Default).GetLocalTypeDefById(typeDefId);
 
                         if (td == null)
                             throw new Exception("TypeDef not found.");

@@ -100,8 +100,10 @@ public class EpServer : NetworkServer<EpConnection>, IResource
 
     /// <summary>
     /// A tensor of more bytes than this is sent to every peer as a head, without its elements,
-    /// whatever the peer allows (docs/tensor-large.md). 0, the default, leaves the decision to
-    /// the limits each peer advertises.
+    /// whatever the peer allows (docs/tensor-large.md), and an argument or a return value above it
+    /// is leased (docs/tensor-arguments.md). 0, the default, leaves the decision to the limits each
+    /// peer advertises. It is the default of <see cref="EpConnection.InlineTensorLimit"/> on the
+    /// connections this server accepts.
     /// </summary>
     public long InlineTensorLimit { get; set; }
 

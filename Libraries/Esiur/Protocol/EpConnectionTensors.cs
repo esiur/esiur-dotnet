@@ -37,41 +37,27 @@ partial class EpConnection
     /// </summary>
     public bool ReattachWithAges { get; set; }
 
-    internal long InlineTensorLimit => _server?.InlineTensorLimit ?? 0;
-
     /// <summary>
     /// The size of a chunk on this connection: the configured target, and never more than what
-    /// either side accepts in one value or in half a packet.
+    /// either side accepts in one value, in half a packet or, on an encrypted session, in half an
+    /// encrypted record (<see cref="TensorChunks.ChunkBytes"/>).
     /// </summary>
     internal long ChunkBytes
     {
         get
         {
-            long bytes = Math.Max(TensorChunkSize, 1);
-
-            void Bound(ulong limit, int divisor)
-            {
-                if (limit > 0 && (long)(limit / (ulong)divisor) < bytes)
-                    bytes = (long)(limit / (ulong)divisor);
-            }
-
-            var local = ParsingWarehouse?.Configuration.Parser;
-
-            if (local != null)
-            {
-                Bound(local.MaximumAllocationSize, 1);
-                Bound(local.MaximumPacketSize, 2);
-            }
-
+            var configuration = ParsingWarehouse?.Configuration;
             var session = Session;
 
-            if (session != null)
-            {
-                Bound(session.RemoteMaximumAllocationSize, 1);
-                Bound(session.RemoteMaximumPacketSize, 2);
-            }
-
-            return Math.Max(bytes, 1);
+            return TensorChunks.ChunkBytes(
+                TensorChunkSize,
+                configuration?.Parser.MaximumAllocationSize ?? 0,
+                configuration?.Parser.MaximumPacketSize ?? 0,
+                session?.RemoteMaximumAllocationSize ?? 0,
+                session?.RemoteMaximumPacketSize ?? 0,
+                session?.EncryptionActive ?? false,
+                configuration?.Encryption.MaximumRecordSize ?? 0,
+                session?.RemoteMaximumEncryptedRecordSize ?? 0);
         }
     }
 

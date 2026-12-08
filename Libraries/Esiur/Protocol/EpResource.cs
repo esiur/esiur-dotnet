@@ -451,7 +451,25 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     }
 
     public AsyncReply _Invoke(ushort index, object args)
+        => _Invoke(index, args, new EpCallOptions());
+
+    /// <summary>
+    /// As <see cref="_Invoke(ushort, object)"/>, with the handle API (docs/tensor-arguments.md,
+    /// "Caller", step 5): a leased result completes at once with a <see cref="TensorLease"/> in
+    /// place of each leased tensor, and nothing is read. The caller releases the handles.
+    /// </summary>
+    public AsyncReply _InvokeLeased(ushort index, object args)
+        => _Invoke(index, args, new EpCallOptions { Leased = true });
+
+    /// <summary>
+    /// Invokes function <paramref name="index"/> with the options of the call. The declared
+    /// return type and the function's name are taken from the definition when the options do not
+    /// give them: the heads of a leased result are checked against them before any read.
+    /// </summary>
+    public AsyncReply _Invoke(ushort index, object args, EpCallOptions options)
     {
+        if (options == null)
+            throw new ArgumentNullException(nameof(options));
 
         if (_status == ResourceStatus.Destroyed)
             throw new Exception("Trying to access a destroyed object.");
@@ -475,14 +493,18 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         // declared form.
         args = EpConnection.ConformArguments(ft, args);
 
+        options = options.Clone();
+        options.ReturnType ??= ft.ReturnType;
+        options.FunctionName ??= ft.Name;
+
         if (ft.IsStatic)
             return ft.StreamMode == StreamMode.None
-                ? _connection.StaticCall(Instance.Definition.Id, index, args)
-                : _connection.StaticStreamCall(Instance.Definition.Id, index, args, ft.StreamMode);
+                ? _connection.StaticCall(Instance.Definition.Id, index, args, options)
+                : _connection.StaticStreamCall(Instance.Definition.Id, index, args, ft.StreamMode, options);
 
         return ft.StreamMode == StreamMode.None
-            ? _connection.SendInvoke(_instanceId, index, args)
-            : _connection.SendStreamInvoke(_instanceId, index, args, ft.StreamMode);
+            ? _connection.SendInvoke(_instanceId, index, args, options)
+            : _connection.SendStreamInvoke(_instanceId, index, args, ft.StreamMode, options);
     }
 
     public AsyncStreamReply<T> _InvokeStream<T>(ushort index, object args)

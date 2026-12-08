@@ -233,6 +233,7 @@ partial class EpConnection
                 if (_outboundProtectionState == OutboundProtectionState.Closed)
                     return new AsyncReply<bool>(false);
 
+                PacketSent?.Invoke(packet);
                 Global.Counters["Ep Sent Packets"]++;
 
                 var metrics = _runtimeMetrics;

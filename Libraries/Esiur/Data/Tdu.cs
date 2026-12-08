@@ -23,6 +23,13 @@ public struct Tdu
 
     public uint ContentOffset;
 
+    /// <summary>
+    /// True for a tensor head (docs/tensor-large.md, "Head"). A container writes a head in its
+    /// complete typed form, never as <c>TypeOfTarget</c> or <c>TypeContinuation</c>, and the item
+    /// after it in its own form too (docs/tensor-arguments.md, "Where a head is valid").
+    /// </summary>
+    internal bool Head;
+
     //public ulong Size
     //{
     //    get

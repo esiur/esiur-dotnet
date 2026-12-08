@@ -33,13 +33,17 @@ public class TensorLargeTests
     [Fact]
     public void AHead_IsAParseErrorWhereAValueIsExpected()
     {
+        // A parse error, never a value above a limit (docs/tensor-arguments.md, "Where a head
+        // is valid").
         var head = Codec.Compose(new TensorHead(TruIdentifier.Int16, 4), null, null);
 
-        Assert.Throws<ParserLimitException>(() => Codec.ParseSync(head, 0, null));
+        var error = Assert.ThrowsAny<Exception>(() => Codec.ParseSync(head, 0, null));
+        Assert.IsNotType<ParserLimitException>(error);
+        Assert.Equal("Tensor<Int16>[4] requires 8 content bytes; none follow the descriptor.", error.Message);
 
         // In a list, too: only the state of a property may be a head.
         var list = Codec.Compose(new object[] { 1, new TensorHead(TruIdentifier.Int16, 4) }, null, null);
-        Assert.Throws<ParserLimitException>(() => Codec.ParseSync(list, 0, null));
+        Assert.IsNotType<ParserLimitException>(Assert.ThrowsAny<Exception>(() => Codec.ParseSync(list, 0, null)));
     }
 
     [Fact]
@@ -91,6 +95,21 @@ public class TensorLargeTests
         Assert.Equal("8,2+2,3 10,2+2,3 12,2+1,3", Text(chunks));
 
         Assert.Empty(TensorChunks.Plan(new[] { 0, 0 }, new[] { 0, 3 }, 4, 24));
+    }
+
+    [Fact]
+    public void Chunks_AreMadeOneAtATime_InThePlansOrder()
+    {
+        // The same chunks as the plan, in the same order.
+        foreach (var (shape, bound) in new[] { (new[] { 2, 10 }, 16L), (new[] { 2, 2, 3 }, 4L), (new[] { 64, 256 }, 16L * 1024) })
+            Assert.Equal(Text(TensorChunks.Plan(shape, 4, bound)),
+                Text(TensorChunks.Enumerate(new int[shape.Length], shape, 4, bound).ToList()));
+
+        // A load of a billion one-byte chunks keeps only the next one: the first comes at once.
+        var first = TensorChunks.Enumerate(new[] { 0, 0 }, new[] { 1 << 15, 1 << 15 }, 1, 1).Take(3).ToList();
+        Assert.Equal("0,0+1,1 0,1+1,1 0,2+1,1", Text(first));
+
+        Assert.Throws<ArgumentException>(() => TensorChunks.Enumerate(new[] { 0 }, new[] { 1, 1 }, 4, 16));
     }
 
     // ---- the change log ------------------------------------------------------------------

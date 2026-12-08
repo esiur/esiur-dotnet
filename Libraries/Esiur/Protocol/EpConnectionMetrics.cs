@@ -38,6 +38,11 @@ public sealed class EpConnectionRuntimeMetricsSnapshot
     /// covered by the whole value the property is sent as once the connection has drained.
     /// </summary>
     public long ConflatedNotifications { get; set; }
+    /// <summary>
+    /// Events not sent on this connection because the peer's limits refuse their argument
+    /// (docs/tensor-arguments.md, "Events and stream items"). The other subscribers received them.
+    /// </summary>
+    public long RefusedEvents { get; set; }
     /// <summary>Bytes of property notifications queued and not yet written.</summary>
     public long OutstandingStateBytes { get; set; }
     /// <summary>Properties whose notifications are currently being skipped.</summary>
@@ -73,7 +78,7 @@ sealed class EpConnectionMetricsCollector
     internal long SentNotifications, ReceivedNotifications;
     internal long SentPropertyModifications, ReceivedPropertyModifications;
     internal long SentEvents, ReceivedEvents, SentErrors, ReceivedErrors;
-    internal long ConflatedNotifications;
+    internal long ConflatedNotifications, RefusedEvents;
     readonly object sampleLock = new();
     DateTime previousSampledAt;
     long previousBytes, previousPackets, previousNotifications, previousProperties, previousEvents;
@@ -128,6 +133,7 @@ sealed class EpConnectionMetricsCollector
                 SentErrors = Interlocked.Read(ref SentErrors),
                 ReceivedErrors = Interlocked.Read(ref ReceivedErrors),
                 ConflatedNotifications = Interlocked.Read(ref ConflatedNotifications),
+                RefusedEvents = Interlocked.Read(ref RefusedEvents),
                 OutstandingStateBytes = state.OutstandingStateBytes,
                 StaleProperties = state.StaleProperties,
                 BytesPerSecond = (totalBytes - previousBytes) / seconds,

@@ -1,0 +1,1748 @@
+﻿#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Esiur.Core;
+using Esiur.Data;
+using Esiur.Data.Types;
+using Esiur.Misc;
+using Esiur.Net.Packets;
+using Esiur.Resource;
+
+namespace Esiur.Protocol;
+
+/// <summary>
+/// How a call is sent and how its result is taken (docs/tensor-arguments.md, "Caller").
+/// </summary>
+public sealed class EpCallOptions
+{
+    /// <summary>
+    /// The handle API: a <c>Leased</c> result completes at once with a <see cref="TensorLease"/>
+    /// in place of each leased tensor, and nothing is read. Releasing the handles is the caller's
+    /// job; the node's idle timeout is the safety net. A leased field of a record stays in a
+    /// <see cref="LeasedRecord"/>, since a record's own type cannot hold a handle.
+    /// </summary>
+    public bool Leased { get; set; }
+
+    /// <summary>The declared return type the heads of a <c>Leased</c> result are checked against before any read.</summary>
+    public Tru? ReturnType { get; set; }
+
+    /// <summary>The name of the function, for the message of that check.</summary>
+    public string? FunctionName { get; set; }
+
+    /// <summary>
+    /// A relay: a handle of another connection is composed as a forwarding lease and not loaded,
+    /// and the result's handles are kept unloaded (docs/tensor-arguments.md, "Relay").
+    /// </summary>
+    internal bool Forward { get; set; }
+
+    /// <summary>The connection whose <c>MaximumLeases</c> forwarding leases count against.</summary>
+    internal EpConnection? CountAgainst { get; set; }
+
+    internal EpCallOptions Clone() => (EpCallOptions)MemberwiseClone();
+}
+
+/// <summary>
+/// An event a connection did not send to its peer: its argument cannot be composed for that peer,
+/// above the limits the peer advertised for instance (docs/tensor-arguments.md, "Events and
+/// stream items"). The other subscribers still receive it.
+/// </summary>
+public sealed class EpEventRefusal
+{
+    public EpEventRefusal(uint resourceId, ushort eventIndex, string reason)
+    {
+        ResourceId = resourceId;
+        EventIndex = eventIndex;
+        Reason = reason;
+    }
+
+    /// <summary>The id of the resource that raised the event.</summary>
+    public uint ResourceId { get; }
+
+    /// <summary>The index of the event.</summary>
+    public ushort EventIndex { get; }
+
+    /// <summary>Why it was not sent.</summary>
+    public string Reason { get; }
+}
+
+partial class EpConnection
+{
+    /// <summary>Told of every event this connection did not send to its peer; see <see cref="EpEventRefusal"/>.</summary>
+    public event Action<EpEventRefusal>? OnEventRefused;
+
+    /// <summary>A call this side sent and has no ending reply to (docs/tensor-arguments.md, "Caller").</summary>
+    sealed class CallState
+    {
+        internal CallState(EpPacketRequest action, EpCallOptions options)
+        {
+            Action = action;
+            Options = options;
+        }
+
+        internal readonly EpPacketRequest Action;
+
+        /// <summary>What the argument leases of the call belong to.</summary>
+        internal readonly object Key = new object();
+
+        internal readonly EpCallOptions Options;
+
+        /// <summary>Handles of this session the call returns to their owner; not released until it ends.</summary>
+        internal List<TensorLease> Pinned = new List<TensorLease>();
+
+        /// <summary>
+        /// Whether the call ended or was given up; set under the lock of the state. A call composed
+        /// after its loads checks it under the same lock, so a give-up either ends the leases it
+        /// registered or stops it from registering any and from being sent.
+        /// </summary>
+        internal bool Ended;
+    }
+
+    /// <summary>What the node does at the end of a call it serves (docs/tensor-arguments.md, "Node").</summary>
+    internal sealed class ServedCall
+    {
+        readonly Action? end;
+        int ended;
+
+        internal ServedCall(bool relay, object? session, Action? end)
+        {
+            Relay = relay;
+            Session = session;
+            this.end = end;
+        }
+
+        /// <summary>A relay: handles are forwarded, and errors from upstream are passed on as they are.</summary>
+        internal readonly bool Relay;
+
+        /// <summary>
+        /// The lease session the call arrived on (<see cref="ConnectionLeases.SessionToken"/>): a
+        /// call whose session ended is not answered, and its result is not leased.
+        /// </summary>
+        internal readonly object? Session;
+
+        internal bool IsEnded => Volatile.Read(ref ended) == 1;
+
+        /// <summary>Ends the argument handles and the admission of the call, after its ending reply. Runs once.</summary>
+        internal void End()
+        {
+            if (Interlocked.Exchange(ref ended, 1) == 0)
+                end?.Invoke();
+        }
+    }
+
+    /// <summary>The arguments of a call bound by <see cref="BindCall"/>, and what ends with the call.</summary>
+    sealed class BoundCall
+    {
+        internal BoundCall(object arguments, ServedCall call)
+        {
+            Arguments = arguments;
+            Call = call;
+        }
+
+        internal readonly object Arguments;
+        internal readonly ServedCall Call;
+    }
+
+    /// <summary>Told of every packet this side queues, before it is encrypted. For tests.</summary>
+    internal Action<byte[]>? PacketSent { get; set; }
+
+    readonly object _callsLock = new object();
+    readonly Dictionary<uint, CallState> _calls = new Dictionary<uint, CallState>();
+
+    // ------------------------------------------------------------------------------------
+    // Caller
+    // ------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Invoke function <paramref name="index"/> of the resource <paramref name="instanceId"/>
+    /// with the handle API (docs/tensor-arguments.md, "Caller", step 5): a leased result
+    /// completes at once with a <see cref="TensorLease"/> in place of each leased tensor, and
+    /// nothing is read. The caller releases the handles.
+    /// </summary>
+    public AsyncReply InvokeLeased(uint instanceId, ushort index, params object[] arguments)
+        => InvokeWith(instanceId, index, arguments, new EpCallOptions { Leased = true });
+
+    /// <summary>
+    /// Invoke function <paramref name="index"/> with the arguments in either form (an
+    /// <c>object[]</c>, or a <c>Map&lt;byte, object&gt;</c> of argument index to value) and the
+    /// options of the call.
+    /// </summary>
+    public AsyncReply InvokeWith(uint instanceId, ushort index, object arguments, EpCallOptions options)
+        => SendRequest(EpPacketRequest.InvokeFunction, CallValue(new object[] { instanceId, index }, arguments, options));
+
+    /// <summary>As <see cref="StaticCall"/>, with the handle API of <see cref="InvokeLeased"/>.</summary>
+    public AsyncReply StaticCallLeased(ulong typeId, ushort index, object parameters)
+        => SendRequest(EpPacketRequest.StaticCall,
+            CallValue(new object[] { typeId, index }, parameters, new EpCallOptions { Leased = true }));
+
+    /// <summary>
+    /// Takes the pending request <paramref name="callbackId"/> when it is still
+    /// <paramref name="reply"/>: a request already answered, given up or closed is not taken twice.
+    /// </summary>
+    bool TakeRequest(uint callbackId, AsyncReply reply)
+    {
+        lock (_requests.SyncRoot)
+        {
+            if (!ReferenceEquals(_requests[callbackId], reply))
+                return false;
+
+            _requests.Take(callbackId);
+            return true;
+        }
+    }
+
+    CallState? TakeCallState(uint callbackId)
+    {
+        lock (_callsLock)
+        {
+            if (!_calls.TryGetValue(callbackId, out var state))
+                return null;
+
+            _calls.Remove(callbackId);
+            return state;
+        }
+    }
+
+    /// <summary>
+    /// Sends a call (docs/tensor-arguments.md, "Caller"). Its tensors in positions 5 and 6 are
+    /// leased or inline by the sender's rule; a handle of another connection is loaded first and a
+    /// handle of this session is returned to its owner. The leases are registered before the
+    /// request is queued and end with the call, after its ending reply's returns to owner are
+    /// resolved. A caller that gives up (the reply fails here, by a timeout or a cancel, before
+    /// the node answers) ends them and sends <c>LeaseEnded</c>.
+    /// </summary>
+    TReply SendCall<TReply>(EpPacketRequest action, CallRequestValue call, Func<uint, TReply> makeReply)
+        where TReply : AsyncReply
+    {
+        var callbackId = NextCallbackId();
+        var reply = makeReply(callbackId);
+        var state = new CallState(action, call.Options);
+
+        _requests.Add(callbackId, reply);
+        lock (_callsLock)
+            _calls[callbackId] = state;
+
+        // A reply that fails here while the request is still pending is the caller giving up.
+        reply.Error(_ =>
+        {
+            if (TakeRequest(callbackId, reply))
+                GiveUpCall(callbackId);
+        });
+
+        var keys = call.Arguments is Map<byte, object> indexed ? indexed.Keys.ToArray() : null;
+        var values = call.Arguments is Map<byte, object> map
+            ? keys!.Select(key => (object?)map[key]).ToArray()
+            : ((object[])call.Arguments).Cast<object?>().ToArray();
+
+        // The handles of this session among them are pinned now, not when the call is composed: a
+        // release while other handles load waits for the call's end, as it would without them.
+        var pinned = new List<TensorLease>();
+        try
+        {
+            foreach (var value in values)
+                foreach (var slot in PositionsOf(value).Slots)
+                    if (slot.Value is TensorLease handle && LeaseTables.IsSessionHandle(handle))
+                        pinned.Add(handle);
+        }
+        catch (Exception ex)
+        {
+            FailCall(callbackId, reply, state, AsAsyncException(ex));
+            return reply;
+        }
+
+        state.Pinned = pinned;
+        LeaseTables.PinHandles(pinned);
+
+        object?[]? ready;
+        AsyncReply<object?[]>? loading;
+        try
+        {
+            ready = LoadForeignHandles(values, call.Options.Forward, out loading);
+        }
+        catch (AsyncException ex)
+        {
+            FailCall(callbackId, reply, state, ex);
+            return reply;
+        }
+
+        if (ready != null)
+        {
+            ComposeCall(callbackId, reply, state, call.Target, keys, ready, synchronous: true);
+            return reply;
+        }
+
+        loading!.Then(loaded =>
+        {
+            // Given up, or closed, while loading.
+            if (!ReferenceEquals(_requests[callbackId], reply))
+                return;
+
+            ComposeCall(callbackId, reply, state, call.Target, keys, (object?[])loaded, synchronous: false);
+        }).Error(error =>
+        {
+            if (!ReferenceEquals(_requests[callbackId], reply))
+                return;
+
+            FailCall(callbackId, reply, state, error);
+        });
+
+        return reply;
+    }
+
+    /// <summary>The call's argument leases end, and its pins with them, on every path that fails it.</summary>
+    void FailCall(uint callbackId, AsyncReply reply, CallState state, AsyncException error)
+    {
+        TakeRequest(callbackId, reply);
+        lock (_callsLock)
+            if (_calls.TryGetValue(callbackId, out var current) && ReferenceEquals(current, state))
+                _calls.Remove(callbackId);
+
+        EndCallState(state);
+        reply.TriggerError(error);
+    }
+
+    void ComposeCall(uint callbackId, AsyncReply reply, CallState state, object[] target, byte[]? keys,
+        object?[] values, bool synchronous)
+    {
+        // Registering the argument leases and sending the request happen under the lock a
+        // give-up takes to mark the call ended: a call given up while its loads completed is
+        // neither leased nor sent.
+        lock (state)
+        {
+            if (state.Ended)
+                return;
+
+            ComposeAndSendCall(callbackId, reply, state, target, keys, values, synchronous);
+        }
+    }
+
+    void ComposeAndSendCall(uint callbackId, AsyncReply reply, CallState state, object[] target, byte[]? keys,
+        object?[] values, bool synchronous)
+    {
+        byte[] value;
+
+        try
+        {
+            var prepared = PrepareLeases(values, LeaseOwnership.OfCall(state.Key), state.Options.Forward,
+                state.Options.CountAgainst);
+
+            // What is returned to its owner stays pinned until the call ends; the rest was pinned
+            // only while the call waited for its loads.
+            List<TensorLease> early;
+            lock (state)
+            {
+                early = state.Pinned;
+                state.Pinned = prepared.Returned;
+            }
+
+            LeaseTables.PinHandles(prepared.Returned);
+            LeaseTables.UnpinHandles(early);
+
+            object arguments;
+            if (keys != null)
+            {
+                var indexed = new Map<byte, object>();
+                for (var i = 0; i < keys.Length; i++)
+                    indexed[keys[i]] = prepared.Values[i]!;
+                arguments = indexed;
+            }
+            else
+            {
+                arguments = prepared.Values.Cast<object>().ToArray();
+            }
+
+            value = Leases.ComposeCallRequest(target, arguments, new CallComposeOptions
+            {
+                Warehouse = ParsingWarehouse,
+                Connection = this,
+                SenderParity = OwnLeaseParity,
+            }).Value;
+        }
+        catch (Exception ex)
+        {
+            var error = ex is AsyncException protocol
+                ? protocol
+                : ex is RemoteParserLimitException
+                    ? new AsyncException(ErrorType.Management, (ushort)ExceptionCode.ParserLimitExceeded, ex.Message)
+                    : null;
+
+            if (error == null && synchronous)
+            {
+                // A value this library cannot compose is the calling code's mistake, thrown to it
+                // as it always was; the call is forgotten first.
+                TakeRequest(callbackId, reply);
+                TakeCallState(callbackId);
+                EndCallState(state);
+                throw;
+            }
+
+            FailCall(callbackId, reply, state,
+                error ?? new AsyncException(ErrorType.Exception, (ushort)ExceptionCode.RuntimeException, ex.Message));
+            return;
+        }
+
+        var metrics = _runtimeMetrics;
+        if (metrics != null)
+            Interlocked.Increment(ref metrics.SentRequests);
+
+        var bl = new BinaryList();
+        bl.AddUInt8((byte)(0x60 | (byte)state.Action))
+          .AddUInt32(callbackId)
+          .AddUInt8Array(value);
+        Send(bl.ToArray());
+    }
+
+    /// <summary>
+    /// The caller gives up a call (docs/tensor-arguments.md, "Caller", step 3): it is forgotten,
+    /// so a late reply is one to an unknown id, and its argument leases end with <c>LeaseEnded</c>,
+    /// so a node still loading them stops and never runs the function.
+    /// </summary>
+    void GiveUpCall(uint callbackId)
+    {
+        var state = TakeCallState(callbackId);
+        if (state == null)
+            return;
+
+        lock (state)
+            state.Ended = true;
+
+        LeaseTables.EndCallLeases(state.Key, giveUp: true);
+        UnpinCall(state);
+    }
+
+    /// <summary>The call ended with a reply or a failure: its argument leases end, with no packet.</summary>
+    void EndCall(uint callbackId)
+    {
+        var state = TakeCallState(callbackId);
+        if (state != null)
+            EndCallState(state);
+    }
+
+    void EndCallState(CallState state)
+    {
+        lock (state)
+            state.Ended = true;
+
+        LeaseTables.EndCallLeases(state.Key);
+        UnpinCall(state);
+    }
+
+    void UnpinCall(CallState state)
+    {
+        List<TensorLease> pinned;
+        lock (state)
+        {
+            pinned = state.Pinned;
+            state.Pinned = new List<TensorLease>();
+        }
+
+        LeaseTables.UnpinHandles(pinned);
+    }
+
+    static AsyncException LeaseTransferFailed(string message)
+        => new AsyncException(ErrorType.Management, (ushort)ExceptionCode.TransferFailed, message);
+
+    static AsyncException AsAsyncException(Exception exception)
+    {
+        var error = Leases.Unwrap(exception);
+        return error as AsyncException
+            ?? new AsyncException(ErrorType.Exception, (ushort)ExceptionCode.RuntimeException, error.Message);
+    }
+
+    /// <summary>
+    /// Loads the handles of other connections in positions 5 to 8 of a message, before it is
+    /// composed (docs/tensor-arguments.md, "Sender: head or inline", rule 4): each is then a
+    /// tensor like any other. A relay forwards them instead (<paramref name="forward"/>).
+    /// </summary>
+    /// <returns>The values at once when there is nothing to load; otherwise null, and
+    /// <paramref name="loading"/> completes with them, or fails with <c>TransferFailed</c>.</returns>
+    /// <exception cref="AsyncException"><c>TransferFailed</c> for a handle of a session that has closed.</exception>
+    object?[]? LoadForeignHandles(IReadOnlyList<object?> values, bool forward, out AsyncReply<object?[]>? loading)
+    {
+        loading = null;
+        var positions = values.Select(PositionsOf).ToArray();
+        var loads = new List<LeaseSlot>();
+
+        foreach (var position in positions)
+            foreach (var slot in position.Slots)
+            {
+                if (!(slot.Value is TensorLease handle) || forward || LeaseTables.IsSessionHandle(handle))
+                    continue;
+
+                if (handle.IsDead)
+                    throw LeaseTransferFailed($"Lease {handle.LeaseId} belongs to a session that has closed.");
+
+                loads.Add(slot);
+            }
+
+        if (loads.Count == 0)
+            return values.ToArray();
+
+        var result = new AsyncReply<object?[]>();
+        var remaining = loads.Count;
+        var failed = 0;
+
+        foreach (var slot in loads)
+        {
+            var handle = (TensorLease)slot.Value;
+            handle.Load().Then(tensor =>
+            {
+                if (Volatile.Read(ref failed) == 1)
+                    return;
+
+                slot.Replacement = tensor;
+
+                if (Interlocked.Decrement(ref remaining) == 0)
+                {
+                    object?[] rebuilt;
+                    try
+                    {
+                        rebuilt = positions.Select(position => position.Rebuild()).ToArray();
+                    }
+                    catch (Exception ex)
+                    {
+                        result.TriggerError(AsAsyncException(ex));
+                        return;
+                    }
+
+                    result.Trigger(rebuilt);
+                }
+            }).Error(error =>
+            {
+                if (Interlocked.Exchange(ref failed, 1) == 1)
+                    return;
+
+                result.TriggerError(LeaseTransferFailed($"Lease {handle.LeaseId} could not be loaded: {error.Message}"));
+            });
+        }
+
+        loading = result;
+        return null;
+    }
+
+    sealed class PreparedLeases
+    {
+        internal PreparedLeases(object?[] values, uint[] registered, List<TensorLease> returned)
+        {
+            Values = values;
+            Registered = registered;
+            Returned = returned;
+        }
+
+        internal readonly object?[] Values;
+        internal readonly uint[] Registered;
+        internal readonly List<TensorLease> Returned;
+    }
+
+    /// <summary>
+    /// Decides, for the values of a message in positions 5 to 8, which tensors are leased
+    /// (docs/tensor-arguments.md, "Sender: head or inline"): a handle of this session is returned
+    /// to its owner; a relay's handle of another connection becomes a forwarding lease; a tensor
+    /// is leased by the rule of <see cref="Leases.ChooseLeases"/>. The leases are registered
+    /// here, before the message is queued.
+    /// </summary>
+    /// <exception cref="AsyncException"><c>TransferFailed</c> for a handle that cannot be composed.</exception>
+    /// <exception cref="RemoteParserLimitException">The leases would pass this side's bounds.</exception>
+    PreparedLeases PrepareLeases(IReadOnlyList<object?> values, LeaseOwnership ownership, bool forward,
+        EpConnection? countAgainst)
+    {
+        var positions = values.Select(PositionsOf).ToArray();
+        var tensors = new List<(LeaseSlot Slot, object Tensor)>();
+        var forwarded = new List<LeaseSlot>();
+        var returned = new List<TensorLease>();
+
+        foreach (var position in positions)
+            foreach (var slot in position.Slots)
+            {
+                if (!(slot.Value is TensorLease handle))
+                {
+                    tensors.Add((slot, slot.Value));
+                    continue;
+                }
+
+                if (handle.IsDead)
+                    throw LeaseTransferFailed($"Lease {handle.LeaseId} belongs to a session that has closed.");
+
+                var session = LeaseTables.IsSessionHandle(handle);
+
+                if (session && !handle.IsReleased && !handle.IsEnded)
+                {
+                    // A return to owner: the owner's own id, and no element moves.
+                    slot.Replacement = new LeaseRef(handle.LeaseId, handle.Head);
+                    returned.Add(handle);
+                    continue;
+                }
+
+                if (forward && !session)
+                {
+                    forwarded.Add(slot);
+                    continue;
+                }
+
+                // A handle released or ended here, or one of another connection: its loaded copy.
+                var copy = handle.Record.Loaded;
+                if (copy == null)
+                    throw LeaseTransferFailed(
+                        $"Lease {handle.LeaseId} is {(handle.IsReleased ? "released" : "ended")} and was not loaded; it cannot be sent.");
+
+                tensors.Add((slot, copy));
+            }
+
+        var limits = Session;
+        var leased = Leases.ChooseLeases(
+            tensors.Select(entry => TensorBytes(entry.Tensor)).ToArray(),
+            new LeaseChoiceLimits
+            {
+                MaximumAllocationSize = limits?.RemoteMaximumAllocationSize ?? 0,
+                MaximumPacketSize = limits?.RemoteMaximumPacketSize ?? 0,
+                InlineTensorLimit = InlineTensorLimit,
+            });
+
+        var sources = new List<object>();
+        var targets = new List<LeaseSlot>();
+
+        for (var i = 0; i < tensors.Count; i++)
+        {
+            if (leased[i])
+            {
+                sources.Add(tensors[i].Tensor);
+                targets.Add(tensors[i].Slot);
+            }
+            else
+            {
+                tensors[i].Slot.Replacement = tensors[i].Tensor;
+            }
+        }
+
+        foreach (var slot in forwarded)
+        {
+            sources.Add(slot.Value);
+            targets.Add(slot);
+        }
+
+        var ids = sources.Count > 0
+            ? LeaseTables.RegisterOwnedLeases(sources, ownership, countAgainst)
+            : Array.Empty<uint>();
+
+        for (var i = 0; i < targets.Count; i++)
+            targets[i].Replacement = new LeaseRef(ids[i],
+                sources[i] is TensorLease handle ? handle.Head : HeadOf(sources[i]));
+
+        object?[] rebuilt;
+        try
+        {
+            rebuilt = positions.Select(position => position.Rebuild()).ToArray();
+        }
+        catch
+        {
+            if (ids.Length > 0)
+                LeaseTables.EndOwnedLeases(ids);
+            throw;
+        }
+
+        return new PreparedLeases(rebuilt, ids, returned);
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Positions 5 to 8
+    // ------------------------------------------------------------------------------------
+
+    /// <summary>A tensor or a handle where a head may be, and what is composed in its place.</summary>
+    sealed class LeaseSlot
+    {
+        internal LeaseSlot(object value)
+        {
+            // A handle that holds no lease is the tensor it wraps, wherever it is sent.
+            if (value is TensorLease { IsLocal: true } local)
+                value = local.Record.Loaded!;
+
+            Value = value;
+            Replacement = value;
+        }
+
+        /// <summary>What the code gave: a <see cref="Tensor"/>, a rectangular array or a <see cref="TensorLease"/>.</summary>
+        internal readonly object Value;
+
+        /// <summary>What stands there when the value is rebuilt: the value itself until it is decided.</summary>
+        internal object? Replacement;
+    }
+
+    /// <summary>The slots of one value, and the value with their replacements in place.</summary>
+    sealed class LeasePositions
+    {
+        readonly Func<object?> rebuild;
+
+        internal LeasePositions(LeaseSlot[] slots, Func<object?> rebuild)
+        {
+            Slots = slots;
+            this.rebuild = rebuild;
+        }
+
+        internal readonly LeaseSlot[] Slots;
+
+        /// <summary>The value with every slot's replacement in place; a record or tuple is copied, never changed.</summary>
+        internal object? Rebuild() => rebuild();
+
+        internal static LeasePositions None(object? value) => new LeasePositions(Array.Empty<LeaseSlot>(), () => value);
+    }
+
+    static bool IsLeasable(object? value)
+        => value is Tensor || value is TensorLease
+           || (value != null && !(value is Tensor) && Tensor.IsRectangularArrayType(value.GetType()));
+
+    static bool IsValueTuple(Type type)
+        => type.IsValueType && type.IsGenericType
+           && (type.FullName ?? "").StartsWith("System.ValueTuple`", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The slots of a value in position 5 or 7: the value when it is a tensor or a handle, the
+    /// elements of a tuple and the fields of a record that are. Nothing deeper.
+    /// </summary>
+    LeasePositions PositionsOf(object? value)
+    {
+        if (value == null)
+            return LeasePositions.None(value);
+
+        if (IsLeasable(value))
+        {
+            var slot = new LeaseSlot(value);
+            return new LeasePositions(new[] { slot }, () => slot.Replacement);
+        }
+
+        if (value is LeasedComposite composite)
+        {
+            var members = composite.Values.ToArray();
+            return MemberPositions(value, members, replaced => composite.With(replaced), keepComposite: true);
+        }
+
+        if (value is IRecord record)
+        {
+            TypeDef? typeDef;
+            try
+            {
+                typeDef = record is Record dynamic
+                    ? dynamic.TypeDef
+                    : (Tru.FromType(value.GetType(), ParsingWarehouse) as TruTypeDef)?.TypeDef;
+            }
+            catch
+            {
+                return LeasePositions.None(value);
+            }
+
+            if (typeDef == null)
+                return LeasePositions.None(value);
+
+            object?[] fields;
+            try
+            {
+                fields = typeDef.Properties
+                    .Select(property => record is Record dynamicRecord
+                        ? dynamicRecord[property.Name]
+                        : property.PropertyInfo?.GetValue(record, null))
+                    .ToArray();
+            }
+            catch
+            {
+                return LeasePositions.None(value);
+            }
+
+            return MemberPositions(value, fields, replaced => new LeasedRecord(typeDef, replaced), keepComposite: false);
+        }
+
+        var type = value.GetType();
+
+        if (IsValueTuple(type))
+        {
+            var tupleFields = type.GetFields();
+
+            if (tupleFields.Length < 2 || tupleFields.Length > 7)
+                return LeasePositions.None(value);
+
+            var elements = tupleFields.Select(field => field.GetValue(value)).ToArray();
+
+            if (!elements.Any(IsLeasable))
+                return LeasePositions.None(value);
+
+            Tru[] types;
+            try
+            {
+                types = tupleFields.Select(field => Tru.FromType(field.FieldType, ParsingWarehouse)).ToArray();
+            }
+            catch
+            {
+                return LeasePositions.None(value);
+            }
+
+            return MemberPositions(value, elements, replaced => new LeasedTuple(types, replaced), keepComposite: false);
+        }
+
+        return LeasePositions.None(value);
+    }
+
+    /// <summary>
+    /// The slots among the members of a record or a tuple. Rebuilt with a lease among them, it is
+    /// a <see cref="LeasedComposite"/>; without one, the record or tuple itself, copied when a
+    /// member changed.
+    /// </summary>
+    static LeasePositions MemberPositions(object value, object?[] members, Func<object?[], LeasedComposite> make,
+        bool keepComposite)
+    {
+        var slots = members.Select(member => IsLeasable(member) ? new LeaseSlot(member!) : null).ToArray();
+        var present = slots.Where(slot => slot != null).Cast<LeaseSlot>().ToArray();
+
+        if (present.Length == 0)
+            return LeasePositions.None(value);
+
+        return new LeasePositions(present, () =>
+        {
+            var replaced = new object?[members.Length];
+            var changed = false;
+
+            for (var i = 0; i < members.Length; i++)
+            {
+                replaced[i] = slots[i] != null ? slots[i]!.Replacement : members[i];
+                changed |= !ReferenceEquals(replaced[i], members[i]);
+            }
+
+            if (!changed)
+                return value;
+
+            var leased = make(replaced);
+
+            if (keepComposite || replaced.Any(member => member is LeaseRef))
+                return leased;
+
+            return leased.Materialize(lease => lease);
+        });
+    }
+
+    /// <summary>
+    /// Puts what <paramref name="replace"/> gives in place of each <see cref="LeaseRef"/> a reader
+    /// left in a value of position 5 or 7: the value itself, or a field or element of the
+    /// <see cref="LeasedComposite"/> it read. A composite is materialized into the record or tuple
+    /// it stands for, unless <paramref name="keepRecord"/> keeps a record whose fields are handles.
+    /// </summary>
+    static object? ReplaceLeaseRefs(object? value, Func<LeaseRef, object?> replace, bool keepRecord = false)
+    {
+        if (value is LeaseRef lease)
+            return replace(lease);
+
+        if (value is LeasedComposite composite)
+        {
+            if (keepRecord && composite is LeasedRecord)
+                return composite.With(composite.Values.Select(member => member is LeaseRef reference ? replace(reference) : member).ToArray());
+
+            return composite.Materialize(replace);
+        }
+
+        return value;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Caller: the Leased reply
+    // ------------------------------------------------------------------------------------
+
+    CallReadOptions PeerReadOptions()
+        => new CallReadOptions { SenderParity = PeerLeaseParity, Connection = this };
+
+    /// <summary>
+    /// A <c>Leased</c> reply (docs/tensor-arguments.md, "Reply: Leased", "Caller", steps 3 to 5):
+    /// it ends a call of a function that does not stream. A reply to a call this side no longer
+    /// tracks (it gave up) is still read for its <c>Leases</c>, which are released.
+    /// </summary>
+    void EpReplyLeased(uint callbackId, PlainTdu? tdu)
+    {
+        var req = _requests[callbackId];
+
+        if (req == null)
+        {
+            _ = ReleaseLeasedReply(tdu);
+            return;
+        }
+
+        CallState? state;
+        lock (_callsLock)
+            _calls.TryGetValue(callbackId, out state);
+
+        if (state == null || req is AsyncStreamReply || !Leases.IsLeasedAnswerable(state.Action))
+        {
+            if (TakeRequest(callbackId, req))
+            {
+                EndCall(callbackId);
+                req.TriggerError(new AsyncException(ErrorType.Management, (ushort)ExceptionCode.ParseError,
+                    "A Leased reply answers a call of a function that does not stream."));
+            }
+
+            _ = ReleaseLeasedReply(tdu);
+            return;
+        }
+
+        if (!TakeRequest(callbackId, req))
+        {
+            _ = ReleaseLeasedReply(tdu);
+            return;
+        }
+
+        TakeCallState(callbackId);
+        _ = ReceiveLeased(req, state, tdu);
+    }
+
+    /// <summary>Releases the leases a <c>Leased</c> reply names, when nothing waits for its value.</summary>
+    async Task ReleaseLeasedReply(PlainTdu? tdu)
+    {
+        if (tdu == null)
+            return;
+
+        var session = LeaseTables.SessionToken;
+        LeasedReplyRead read;
+
+        try
+        {
+            var plain = tdu.Value;
+            read = await Leases.ReadLeasedReply(plain.Data, plain.TduOffset, plain.Ends, PeerReadOptions());
+        }
+        catch
+        {
+            return; // nothing this side can name; the node's idle timeout ends them
+        }
+
+        // The leases ended with their session; the ids may be another session's now.
+        if (!LeaseTables.IsSession(session))
+            return;
+
+        try
+        {
+            LeaseTables.ReleaseIds(read.Leases.Select(reference => reference.LeaseId));
+        }
+        catch (Exception ex)
+        {
+            Global.Log(ex);
+        }
+    }
+
+    async Task ReceiveLeased(AsyncReply req, CallState state, PlainTdu? tdu)
+    {
+        try
+        {
+            await ReceiveLeasedCore(req, state, tdu);
+        }
+        catch (Exception ex)
+        {
+            EndCallState(state);
+            req.TriggerError(AsAsyncException(ex));
+        }
+    }
+
+    async Task ReceiveLeasedCore(AsyncReply req, CallState state, PlainTdu? tdu)
+    {
+        var session = LeaseTables.SessionToken;
+        LeasedReplyRead read;
+
+        try
+        {
+            if (tdu == null)
+                throw new CallValueException(LeaseErrors.CallItems(0, 2));
+
+            var plain = tdu.Value;
+            read = await Leases.ReadLeasedReply(plain.Data, plain.TduOffset, plain.Ends, PeerReadOptions());
+        }
+        catch (Exception ex)
+        {
+            EndCallState(state);
+            req.TriggerError(DecodeFailure(ex));
+            return;
+        }
+
+        // The connection closed while the reply was read: its ids name nothing of this session,
+        // and the call fails as the calls still pending at the close did.
+        if (!LeaseTables.IsSession(session))
+        {
+            EndCallState(state);
+            req.TriggerError(new AsyncException(ErrorType.Management, (ushort)ExceptionCode.HostNotReachable,
+                "Connection closed."));
+            return;
+        }
+
+        // Returns to owner first, while the call's argument leases are live: a reply may return
+        // an argument lease of the call it answers (docs/tensor-arguments.md, "Lease ids").
+        var values = new Dictionary<LeaseRef, object?>();
+        var held = new List<(LeaseRef Ref, TensorLease Handle)>();
+        AsyncException? failure = null;
+
+        foreach (var reference in read.Leases)
+        {
+            try
+            {
+                if (reference.Returned)
+                {
+                    var source = LeaseTables.ResolveReturned(reference.LeaseId)
+                        ?? throw LeaseTransferFailed(LeaseErrors.LeaseNotFound(reference.LeaseId));
+                    values[reference] = source;
+                }
+                else
+                {
+                    var handle = LeaseTables.CreateHandle(reference, LeaseKind.Result);
+                    held.Add((reference, handle));
+                    values[reference] = handle;
+                }
+            }
+            catch (Exception ex)
+            {
+                failure = AsAsyncException(ex);
+                break;
+            }
+        }
+
+        EndCallState(state);
+
+        var handles = held.Select(entry => entry.Handle).ToArray();
+
+        if (failure != null || req.Ready || req.Failed)
+        {
+            // The ids of the peer that no handle was made for are released with the handles.
+            var named = new HashSet<uint>(handles.Select(handle => handle.LeaseId));
+            LeaseTables.ReleaseHandles(handles);
+            LeaseTables.ReleaseIds(read.Leases
+                .Where(reference => !reference.Returned && !named.Contains(reference.LeaseId))
+                .Select(reference => reference.LeaseId));
+
+            if (failure != null)
+                req.TriggerError(failure);
+
+            return;
+        }
+
+        if (state.Options.Leased)
+        {
+            req.Trigger(ReplaceLeaseRefs(read.Value, reference => values[reference], keepRecord: true));
+            return;
+        }
+
+        // Before any read: the declared return type, and what a tensor here holds.
+        foreach (var (reference, _) in held)
+        {
+            var refused = RefuseResultHead(state, reference.Member, reference.Head);
+            if (refused != null)
+            {
+                LeaseTables.ReleaseHandles(handles);
+                req.TriggerError(refused);
+                return;
+            }
+        }
+
+        // A forwarding lease of this side returned to it is loaded through the connection it
+        // forwards: checked as a head and counted against MaximumResultLoad like the others.
+        var forwarded = new List<(LeaseRef Ref, TensorLease Source)>();
+        foreach (var reference in read.Leases)
+            if (reference.Returned && values[reference] is TensorLease source)
+                forwarded.Add((reference, source));
+
+        foreach (var (reference, source) in forwarded)
+        {
+            var refused = RefuseResultHead(state, reference.Member, source.Head);
+            if (refused != null)
+            {
+                LeaseTables.ReleaseHandles(handles);
+                req.TriggerError(refused);
+                return;
+            }
+        }
+
+        var forwardedBytes = forwarded.Sum(entry => entry.Source.Head.ByteLength);
+
+        // A caller that gives up while the result loads releases what is left of it.
+        req.Error(_ => LeaseTables.ReleaseHandles(handles));
+
+        try
+        {
+            var tensors = await LeaseTables.LoadResult(handles, forwardedBytes);
+
+            for (var i = 0; i < held.Count; i++)
+                values[held[i].Ref] = tensors[i];
+
+            // Read for this result, and not kept in the handle.
+            foreach (var (reference, source) in forwarded)
+                values[reference] = await source.GetRegion(new int[source.Head.ShapeArray.Length], source.Head.ShapeArray);
+        }
+        catch (Exception ex)
+        {
+            req.TriggerError(AsAsyncException(ex));
+            return;
+        }
+
+        object? result;
+        try
+        {
+            result = ReplaceLeaseRefs(read.Value, reference => values[reference]);
+        }
+        catch (Exception ex)
+        {
+            req.TriggerError(AsAsyncException(ex));
+            return;
+        }
+
+        req.Trigger(result);
+    }
+
+    /// <summary>
+    /// Why a head of a result cannot be loaded here (docs/tensor-arguments.md, "Caller", step 4):
+    /// the declared return type refuses it, or it has more elements than a tensor holds; null
+    /// when it can.
+    /// </summary>
+    static AsyncException? RefuseResultHead(CallState state, int? member, TensorHead head)
+    {
+        var function = state.Options.FunctionName ?? "the function";
+        var place = PlaceOfHead($"Return value of `{function}`", state.Options.ReturnType, member);
+        var mismatch = DescribeHeadMismatch(place, DeclaredAt(state.Options.ReturnType, member), head);
+
+        if (mismatch != null)
+            return new AsyncException(ErrorType.Exception, (ushort)ExceptionCode.RuntimeException, mismatch);
+
+        if (head.Length > int.MaxValue)
+            return new AsyncException(ErrorType.Management, (ushort)ExceptionCode.ParserLimitExceeded,
+                $"{place}: {head} has more elements than a tensor holds here.");
+
+        return null;
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Node
+    // ------------------------------------------------------------------------------------
+
+    /// <summary>Whether a parameter is declared as a lease: it gets the handle, and nothing is read for it.</summary>
+    static bool IsLeaseParameter(ArgumentDef? parameter)
+        => parameter?.ParameterInfo != null
+           && typeof(TensorLease).IsAssignableFrom(parameter.ParameterInfo.ParameterType);
+
+    /// <summary>
+    /// Converts an argument to the type of its parameter. A parameter declared as a lease that
+    /// receives a tensor, sent inline or a return to owner of this side's own, gets a handle that
+    /// holds no lease over it (<see cref="TensorLease.IsLocal"/>), as esiur-ts binds the tensor.
+    /// </summary>
+    object? BindArgument(object? value, Type type)
+    {
+        if (value is Tensor tensor && typeof(TensorLease).IsAssignableFrom(type))
+        {
+            if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(TensorLease<>))
+                tensor = (Tensor)RuntimeCaster.Cast(tensor, typeof(Tensor<>).MakeGenericType(type.GetGenericArguments()[0]))!;
+
+            return TensorLease.Local(tensor, LeaseTables);
+        }
+
+        return RuntimeCaster.Cast(value, type);
+    }
+
+    static long MaximumBytesOf(ArgumentDef? parameter)
+        => parameter?.ParameterInfo?.GetCustomAttribute<MaximumBytesAttribute>(true)?.Bytes ?? 0;
+
+    static ArgumentDef? ParameterAt(FunctionDef ft, int? argument)
+    {
+        var parameters = ft.Arguments;
+        return parameters != null && argument is int index && index >= 0 && index < parameters.Length
+            ? parameters[index]
+            : null;
+    }
+
+    /// <summary>
+    /// Binds the arguments of a call this node serves, once its managers passed, and runs
+    /// <paramref name="then"/> with them (docs/tensor-arguments.md, "Node", steps 2 to 6). A
+    /// failure is answered here, and <paramref name="then"/> does not run.
+    /// </summary>
+    async void ServeCall(uint callback, FunctionDef ft, CallRequestRead read, bool relay, object session,
+        Action<object, ServedCall> then)
+    {
+        BoundCall? bound;
+
+        try
+        {
+            bound = await BindCall(callback, ft, read, relay, session);
+        }
+        catch (Exception ex)
+        {
+            Global.Log(ex);
+            return;
+        }
+
+        if (bound == null)
+            return;
+
+        try
+        {
+            then(bound.Arguments, bound.Call);
+        }
+        catch (Exception ex)
+        {
+            bound.Call.End();
+            Global.Log(ex);
+        }
+    }
+
+    /// <summary>
+    /// Binds the arguments of a call this node serves (docs/tensor-arguments.md, "Node", steps 2
+    /// to 6): returns to owner are resolved; every head is checked against its declaration, the
+    /// parameter's declared maximum and what a tensor here holds, before any read; the heads to
+    /// load are admitted against <c>MaximumArgumentLoad</c> and loaded. A parameter declared as a
+    /// lease, and every argument at a relay, gets the handle; every other one the loaded tensor.
+    /// <para>
+    /// Nothing is resolved, held or answered once <paramref name="session"/>, the one the call
+    /// arrived on, has ended: its ids may name other leases in the next session, and its callback
+    /// id is not one of that session's.
+    /// </para>
+    /// </summary>
+    async Task<BoundCall?> BindCall(uint callback, FunctionDef ft, CallRequestRead read, bool relay, object session)
+    {
+        BoundCall? Answer(ErrorType type, ushort code, string message)
+        {
+            // A call whose connection closed while it loaded is not answered.
+            if (LeaseTables.IsSession(session))
+            {
+                try
+                {
+                    SendError(type, callback, code, message);
+                }
+                catch
+                {
+                    // The connection is gone, and the request with it.
+                }
+            }
+
+            return null;
+        }
+
+        // A call whose session ended while its managers ran is dropped, unanswered.
+        if (!LeaseTables.IsSession(session))
+            return null;
+
+        if (read.Leases.Length == 0)
+            return new BoundCall(read.Arguments, new ServedCall(relay, session, null));
+
+        // Returns to owner: this side's own leases, used as they are; they are not idle while the call runs.
+        var bound = new Dictionary<LeaseRef, object?>();
+        var returned = new List<uint>();
+
+        foreach (var reference in read.Leases)
+        {
+            if (!reference.Returned)
+                continue;
+
+            var source = LeaseTables.ResolveReturned(reference.LeaseId);
+            if (source == null)
+                return Answer(ErrorType.Management, (ushort)ExceptionCode.TransferFailed,
+                    LeaseErrors.LeaseNotFound(reference.LeaseId));
+
+            bound[reference] = source;
+            returned.Add(reference.LeaseId);
+        }
+
+        var releaseNamed = LeaseTables.NameInCall(returned);
+
+        // Every head, before any read.
+        bool AsHandle(LeaseRef reference)
+            => relay || (reference.Member == null && IsLeaseParameter(ParameterAt(ft, reference.Argument)));
+
+        // A forwarding lease of this side returned to it, where a tensor is wanted, is loaded
+        // through the connection it forwards: a load like any other, checked and admitted with them.
+        var forwardedLoads = new List<(LeaseRef Ref, TensorLease Source)>();
+        foreach (var reference in read.Leases)
+            if (reference.Returned && bound[reference] is TensorLease source && !AsHandle(reference))
+                forwardedLoads.Add((reference, source));
+
+        foreach (var reference in read.Leases)
+        {
+            if (reference.Returned)
+                continue;
+
+            var refused = CheckArgumentHead(ft, reference, reference.Head, AsHandle(reference));
+            if (refused != null)
+            {
+                releaseNamed();
+                return Answer(refused.Type, (ushort)refused.Code, refused.Message);
+            }
+        }
+
+        foreach (var (reference, source) in forwardedLoads)
+        {
+            // Its own head, which this side knows, not the one the message carried.
+            var refused = CheckArgumentHead(ft, reference, source.Head, false);
+            if (refused != null)
+            {
+                releaseNamed();
+                return Answer(refused.Type, (ushort)refused.Code, refused.Message);
+            }
+        }
+
+        var held = new List<(LeaseRef Ref, TensorLease Handle)>();
+        LeaseAdmission? admission = null;
+
+        var call = new ServedCall(relay, session, () =>
+        {
+            LeaseTables.EndHandles(held.Select(entry => entry.Handle).ToArray());
+            admission?.Release();
+            releaseNamed();
+        });
+
+        try
+        {
+            foreach (var reference in read.Leases)
+                if (!reference.Returned)
+                    held.Add((reference, LeaseTables.CreateHandle(reference, LeaseKind.Argument)));
+        }
+        catch (Exception ex)
+        {
+            call.End();
+            return Answer(ErrorType.Management, (ushort)ExceptionCode.TransferFailed, Leases.Unwrap(ex).Message);
+        }
+
+        foreach (var (reference, handle) in held)
+            bound[reference] = handle;
+
+        // Admission and loads; a handle parameter allocates only what it reads.
+        var loads = held.Where(entry => !AsHandle(entry.Ref)).ToArray();
+        var forwardedBytes = forwardedLoads.Sum(entry => entry.Source.Head.ByteLength);
+
+        if (loads.Length > 0 || forwardedLoads.Count > 0)
+        {
+            try
+            {
+                var loaded = await LeaseTables.LoadArguments(loads.Select(entry => entry.Handle).ToArray(), forwardedBytes);
+                admission = loaded.Admission;
+
+                // The call may have ended while it loaded: what it admitted is released with it.
+                if (call.IsEnded)
+                    admission.Release();
+
+                for (var i = 0; i < loads.Length; i++)
+                    bound[loads[i].Ref] = loaded.Tensors[i];
+            }
+            catch (Exception ex)
+            {
+                call.End();
+                var failure = AsAsyncException(ex);
+                return Answer(failure.Type, (ushort)failure.Code, failure.Message);
+            }
+        }
+
+        // A forwarding lease of this side returned to it, where a tensor is wanted: its tensor,
+        // read for this call and not kept in the handle.
+        foreach (var (reference, source) in forwardedLoads)
+        {
+            if (call.IsEnded || !LeaseTables.IsSession(session))
+                break;
+
+            try
+            {
+                bound[reference] = await source.GetRegion(new int[source.Head.ShapeArray.Length], source.Head.ShapeArray);
+            }
+            catch (Exception ex)
+            {
+                call.End();
+                return Answer(ErrorType.Management, (ushort)ExceptionCode.TransferFailed, AsAsyncException(ex).Message);
+            }
+        }
+
+        if (call.IsEnded || !LeaseTables.IsSession(session))
+        {
+            call.End();
+            return null;
+        }
+
+        var leasedArguments = new HashSet<int>(read.Leases.Where(reference => reference.Argument.HasValue)
+            .Select(reference => reference.Argument!.Value));
+
+        object? Bind(int argument, object? value)
+            => leasedArguments.Contains(argument)
+                ? ReplaceLeaseRefs(value, reference => bound[reference], keepRecord: relay)
+                : value;
+
+        object arguments;
+        try
+        {
+            if (read.Arguments is Map<byte, object> indexed)
+            {
+                var map = new Map<byte, object>();
+                foreach (var entry in indexed)
+                    map[entry.Key] = Bind(entry.Key, entry.Value)!;
+                arguments = map;
+            }
+            else
+            {
+                var list = (object?[])read.Arguments;
+                arguments = list.Select((value, i) => Bind(i, value)).ToArray()!;
+            }
+        }
+        catch (Exception ex)
+        {
+            call.End();
+            return Answer(ErrorType.Exception, (ushort)ExceptionCode.RuntimeException,
+                $"Cannot bind the arguments of `{ft.Name}`: {Leases.Unwrap(ex).Message}");
+        }
+
+        return new BoundCall(arguments, call);
+    }
+
+    /// <summary>
+    /// The checks of a leased argument before any read (docs/tensor-arguments.md, "Node", step 3):
+    /// the declared type (Execution <c>RuntimeException</c>), and, as sizes, the parameter's
+    /// declared maximum and what a tensor of this library holds (Management
+    /// <c>ParserLimitExceeded</c>).
+    /// </summary>
+    static AsyncException? CheckArgumentHead(FunctionDef ft, LeaseRef reference, TensorHead head, bool asHandle)
+    {
+        var parameter = ParameterAt(ft, reference.Argument);
+        var member = reference.Member;
+        var start = parameter != null
+            ? $"Argument `{parameter.Name}` of `{ft.Name}`"
+            : $"Argument {(reference.Argument?.ToString() ?? "?")} of `{ft.Name}`";
+        var place = PlaceOfHead(start, parameter?.Type, member);
+        var mismatch = DescribeHeadMismatch(place, DeclaredAt(parameter?.Type, member), head);
+
+        if (mismatch != null)
+            return new AsyncException(ErrorType.Exception, (ushort)ExceptionCode.RuntimeException, mismatch);
+
+        var maximum = member == null ? MaximumBytesOf(parameter) : 0;
+
+        if (maximum > 0 && head.ByteLength > maximum)
+            return new AsyncException(ErrorType.Management, (ushort)ExceptionCode.ParserLimitExceeded,
+                $"{place} is declared at most {maximum} bytes and cannot hold {head} ({head.ByteLength} bytes).");
+
+        if (!asHandle && head.Length > int.MaxValue)
+            return new AsyncException(ErrorType.Management, (ushort)ExceptionCode.ParserLimitExceeded,
+                $"{place}: {head} has more elements than a tensor holds here.");
+
+        return null;
+    }
+
+    /// <summary>
+    /// Whether a call can still be answered: its connection is open and in the session the call
+    /// arrived on. A reply to it in another session would carry an old callback id, and its result
+    /// leases would outlive their holder.
+    /// </summary>
+    bool Answers(ServedCall call)
+        => call.Session == null ? IsConnected : LeaseTables.IsSession(call.Session);
+
+    /// <summary>Handles of another connection that a relay would have forwarded: released when they are not.</summary>
+    void ReleaseForwarded(object? value, ServedCall call)
+    {
+        if (!call.Relay)
+            return;
+
+        try
+        {
+            foreach (var slot in PositionsOf(value).Slots)
+                if (slot.Value is TensorLease handle && !LeaseTables.IsSessionHandle(handle))
+                    handle.Release();
+        }
+        catch (Exception ex)
+        {
+            Global.Log(ex);
+        }
+    }
+
+    /// <summary>
+    /// Answers a call with its result (docs/tensor-arguments.md, "Node", step 7): the head rule
+    /// decides which tensors in positions 7 and 8 are leased; with a lease the reply is
+    /// <c>Leased</c>, the leases registered before it is queued, and <c>Completed</c> otherwise. A
+    /// result lease past this side's bounds is not created, and the answer is Execution
+    /// <c>ParserLimitExceeded</c>. The call ends after the reply. A call whose session ended is
+    /// not answered, and nothing of its result is leased.
+    /// </summary>
+    void SendCallResult(FunctionDef ft, uint callback, object? result, ServedCall call)
+    {
+        if (!Answers(call))
+        {
+            ReleaseForwarded(result, call);
+            call.End();
+            return;
+        }
+
+        var mismatch = TruTensor.DescribeMismatch(ft.ReturnType, result);
+
+        if (mismatch != null)
+        {
+            ReleaseForwarded(result, call);
+            SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
+                $"Return value of `{ft.Name}` {mismatch}");
+            call.End();
+            return;
+        }
+
+        object?[]? ready;
+        AsyncReply<object?[]>? loading;
+
+        try
+        {
+            ready = LoadForeignHandles(new[] { result }, call.Relay, out loading);
+        }
+        catch (AsyncException error)
+        {
+            SendError(error.Type, callback, (ushort)error.Code, error.Message);
+            call.End();
+            return;
+        }
+
+        // The call ends whatever the answer does: its admission, its argument handles and the
+        // leases it named are freed even when composing the result throws.
+        if (ready != null)
+        {
+            try
+            {
+                SendResult(callback, ready[0], call);
+            }
+            finally
+            {
+                call.End();
+            }
+
+            return;
+        }
+
+        loading!.Then(loaded =>
+        {
+            try
+            {
+                SendResult(callback, ((object?[])loaded)[0], call);
+            }
+            finally
+            {
+                call.End();
+            }
+        }).Error(error =>
+        {
+            if (Answers(call))
+                SendError(error.Type, callback, (ushort)error.Code, error.Message);
+            call.End();
+        });
+    }
+
+    void SendResult(uint callback, object? value, ServedCall call)
+    {
+        if (!Answers(call))
+        {
+            ReleaseForwarded(value, call);
+            return;
+        }
+
+        void Refuse(Exception exception)
+        {
+            var error = Leases.Unwrap(exception);
+
+            // A getter the composer called through reflection: its own exception is the answer.
+            while (error is TargetInvocationException { InnerException: { } inner })
+                error = Leases.Unwrap(inner);
+
+            if (error is AsyncException protocol)
+                SendError(protocol.Type, callback, (ushort)protocol.Code, protocol.Message);
+            else
+                SendError(ErrorType.Exception, callback,
+                    (ushort)(error is RemoteParserLimitException
+                        ? ExceptionCode.ParserLimitExceeded
+                        : ExceptionCode.RuntimeException),
+                    error.Message);
+        }
+
+        PreparedLeases prepared;
+        try
+        {
+            prepared = PrepareLeases(new[] { value }, LeaseOwnership.Result, call.Relay, null);
+        }
+        catch (Exception ex)
+        {
+            ReleaseForwarded(value, call);
+            Refuse(ex);
+            return;
+        }
+
+        if (prepared.Registered.Length == 0 && prepared.Returned.Count == 0)
+        {
+            // A result that cannot be composed is answered, as one with leases is.
+            try
+            {
+                SendReply(EpPacketReply.Completed, callback, prepared.Values[0]!);
+            }
+            catch (Exception ex)
+            {
+                Refuse(ex);
+            }
+
+            return;
+        }
+
+        byte[] packet;
+        try
+        {
+            var composed = Leases.ComposeLeasedReply(prepared.Values[0]!, new CallComposeOptions
+            {
+                Warehouse = ParsingWarehouse,
+                Connection = this,
+                SenderParity = OwnLeaseParity,
+            });
+
+            var bl = new BinaryList();
+            bl.AddUInt8((byte)(0xA0 | (byte)EpPacketReply.Leased))
+              .AddUInt32(callback)
+              .AddUInt8Array(composed.Value);
+            packet = bl.ToArray();
+        }
+        catch (Exception ex)
+        {
+            // Ending a forwarding lease releases the handle it reads.
+            LeaseTables.EndOwnedLeases(prepared.Registered);
+            Refuse(ex);
+            return;
+        }
+
+        var metrics = _runtimeMetrics;
+        if (metrics != null)
+            Interlocked.Increment(ref metrics.SentReplies);
+
+        try
+        {
+            Send(packet);
+        }
+        catch (Exception ex)
+        {
+            Global.Log(ex);
+            LeaseTables.EndOwnedLeases(prepared.Registered);
+            return;
+        }
+
+        // A socket that closed does not throw: a reply it dropped leaves nobody to release.
+        if (!Answers(call))
+            LeaseTables.EndOwnedLeases(prepared.Registered);
+    }
+
+    /// <summary>
+    /// Answers an upstream failure of a call a relay forwarded: the error is passed on as it is
+    /// (docs/tensor-arguments.md, "Relay", errors), or nothing when the call can no longer be
+    /// answered.
+    /// </summary>
+    void SendCallFailure(uint callback, Exception exception, ServedCall call)
+    {
+        if (!Answers(call))
+        {
+            call.End();
+            return;
+        }
+
+        var error = Leases.Unwrap(exception);
+
+        if (call.Relay && error is AsyncException upstream)
+        {
+            SendError(upstream.Type, callback, (ushort)upstream.Code, upstream.Message);
+        }
+        else
+        {
+            var (code, message) = SummerizeException(exception);
+            SendError(ErrorType.Exception, callback, code, message);
+        }
+
+        call.End();
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Events
+    // ------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Sends an event to the peer. An argument that cannot be composed for it, one above the
+    /// limits it advertised for instance, is not sent on this connection; the other subscribers
+    /// still receive it, and nothing is thrown into the code that raised it
+    /// (docs/tensor-arguments.md, "Events and stream items").
+    /// </summary>
+    void SendEvent(uint resourceId, ushort eventIndex, params object[] values)
+    {
+        try
+        {
+            SendNotification(EpPacketNotification.EventOccurred, values);
+        }
+        catch (Exception ex)
+        {
+            RefuseEvent(resourceId, eventIndex, ex);
+        }
+    }
+
+    /// <summary>An event this connection was not sent: logged, counted, and told to <see cref="OnEventRefused"/>.</summary>
+    void RefuseEvent(uint resourceId, ushort eventIndex, Exception exception)
+    {
+        var error = Leases.Unwrap(exception);
+        Global.Log("EpConnection", LogType.Warning,
+            $"Event {eventIndex} of resource {resourceId} was not sent: {error.Message}");
+
+        var metrics = _runtimeMetrics;
+        if (metrics != null)
+            Interlocked.Increment(ref metrics.RefusedEvents);
+
+        try
+        {
+            OnEventRefused?.Invoke(new EpEventRefusal(resourceId, eventIndex, error.Message));
+        }
+        catch (Exception ex)
+        {
+            // A listener of this connection does not reach the code that raised the event either.
+            Global.Log(ex);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Declarations
+    // ------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// The type declared at the position of a head: the declaration itself, or the field of the
+    /// record or the element of the tuple it declares.
+    /// </summary>
+    static Tru? DeclaredAt(Tru? declared, int? member)
+    {
+        if (member == null || declared == null)
+            return declared;
+
+        var index = member.Value;
+
+        if (declared is TruTypeDef record)
+        {
+            var properties = record.TypeDef?.Properties;
+            return properties != null && index >= 0 && index < properties.Length ? properties[index].ValueType : null;
+        }
+
+        if (declared is TruComposite composite && Leases.IsTuple(composite.Identifier))
+            return composite.SubTypes != null && index >= 0 && index < composite.SubTypes.Length
+                ? composite.SubTypes[index]
+                : null;
+
+        return null;
+    }
+
+    /// <summary>How a member names the place of a head in its errors: the argument, or a field or element of it.</summary>
+    static string PlaceOfHead(string start, Tru? declared, int? member)
+    {
+        if (member == null)
+            return start;
+
+        var lowered = char.ToLowerInvariant(start[0]) + start.Substring(1);
+
+        if (declared is TruTypeDef record)
+        {
+            var properties = record.TypeDef?.Properties;
+            if (properties != null && member.Value >= 0 && member.Value < properties.Length)
+                return $"Field `{properties[member.Value].Name}` of {lowered}";
+        }
+
+        return $"Element {member.Value} of {lowered}";
+    }
+
+    /// <summary>
+    /// Why a head does not fit the type declared at its position: the sentence of a declaration
+    /// error, or null when the declaration accepts it or is no tensor.
+    /// </summary>
+    static string? DescribeHeadMismatch(string place, Tru? declared, TensorHead head)
+    {
+        if (!(declared is TruTensor tensor) || tensor.Accepts(head.ElementType, head.ShapeArray))
+            return null;
+
+        var text = tensor.Nullable ? tensor.ToNonNullable().ToString() : tensor.ToString();
+        return $"{place} is declared {text} and cannot hold {head}.";
+    }
+}

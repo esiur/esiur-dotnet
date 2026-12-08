@@ -34,6 +34,9 @@ namespace Esiur.Data
         /// <summary>IEEE-754 half precision. Valid only as a tensor element type.</summary>
         Float16 = 0x18,
 
+        /// <summary>bfloat16: the upper half of an IEEE-754 single. Valid only as a tensor element type.</summary>
+        BFloat16 = 0x19,
+
         //Enum = 0x44,
         //TypedResource = 0x45, // Followed by UUID
         //TypedRecord = 0x46, // Followed by UUID

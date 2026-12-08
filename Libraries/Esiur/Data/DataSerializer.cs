@@ -591,11 +591,13 @@ public static class DataSerializer
 
                 // Structures are deliberately schema-less and therefore have no TRU of their
                 // own; their composed value is a typed byte/dynamic map.
-                var currentTru = IndexedStructureCodec.ContainsStructure(i?.GetType())
+                var currentTru = tdu.Head || IndexedStructureCodec.ContainsStructure(i?.GetType())
                     ? null
                     : Tru.FromType(i?.GetType(), warehouse);
 
-                if (tdu.Class == TduClass.Typed && DeclaredTypeDescribes(tru, currentTru, tdu))
+                // A head is written in full, even where the declared element fixes every size,
+                // and the item after it is not a continuation of it.
+                if (!tdu.Head && tdu.Class == TduClass.Typed && DeclaredTypeDescribes(tru, currentTru, tdu))
                 {
                     var d = tdu.Composed.Clip(tdu.ContentOffset,
                         (uint)tdu.Composed.Length - tdu.ContentOffset);
@@ -603,7 +605,7 @@ public static class DataSerializer
                     var ntd = new Tdu(TduIdentifier.TypeOfTarget, d, (ulong)d.Length, null, null);
                     rt.AddRange(ntd.Composed);
                 }
-                else if (previous != null && tdu.MatchType(previous.Value))
+                else if (previous != null && !tdu.Head && tdu.MatchType(previous.Value))
                 {
                     var d = tdu.Composed.Clip(tdu.ContentOffset,
                         (uint)tdu.Composed.Length - tdu.ContentOffset);
@@ -616,7 +618,7 @@ public static class DataSerializer
                     rt.AddRange(tdu.Composed);
                 }
 
-                previous = tdu;
+                previous = tdu.Head ? null : tdu;
             }
 
             composed = rt.ToArray();
@@ -793,7 +795,8 @@ public static class DataSerializer
             if (knownCount < 0)
                 ParserGuard.EnsureRemoteCollectionCount(connection, ++count, IntPtr.Size);
             var tdu = Codec.ComposeInternal(i, warehouse, connection);
-            if (previous != null && tdu.MatchType(previous.Value))
+            // A head is written in full, and so is the item after it.
+            if (previous != null && !tdu.Head && tdu.MatchType(previous.Value))
             {
                 var d = tdu.Composed.Clip(tdu.ContentOffset,
                     (uint)tdu.Composed.Length - tdu.ContentOffset);
@@ -806,7 +809,7 @@ public static class DataSerializer
                 rt.AddRange(tdu.Composed);
             }
 
-            previous = tdu;
+            previous = tdu.Head ? null : tdu;
         }
 
         return rt.ToArray();
@@ -918,7 +921,7 @@ public static class DataSerializer
     /// descriptor describes it only when it fixes every size and equals the value's.
     /// </para>
     /// </summary>
-    static bool DeclaredTypeDescribes(Tru declared, Tru valueClrTru, Tdu tdu)
+    internal static bool DeclaredTypeDescribes(Tru declared, Tru valueClrTru, Tdu tdu)
     {
         if (declared == null)
             return false;
@@ -956,7 +959,11 @@ public static class DataSerializer
     /// Composes a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md).
     /// </summary>
     public static Tdu TensorHeadComposer(TensorHead head, EpConnection connection)
-        => Tdu.CreateTyped(head.Descriptor, 0, connection, out _);
+    {
+        var tdu = Tdu.CreateTyped(head.Descriptor, 0, connection, out _);
+        tdu.Head = true;
+        return tdu;
+    }
 
     /// <summary>
     /// Content of a <c>TypedList&lt;Float32&gt;</c> with a non-nullable element: the raw
@@ -1098,11 +1105,11 @@ public static class DataSerializer
         {
             var propValue = pt.PropertyInfo.GetValue(record, null);
 
-            var tru = Tru.FromType(propValue?.GetType(), warehouse);
             var tdu = Codec.ComposeInternal(propValue, warehouse, connection);
+            var tru = tdu.Head ? null : Tru.FromType(propValue?.GetType(), warehouse);
 
-
-            if (tdu.Class == TduClass.Typed && // pt.ValueType.IsTyped() &&
+            // A head is written in full, even where the declared field fixes every size.
+            if (!tdu.Head && tdu.Class == TduClass.Typed && // pt.ValueType.IsTyped() &&
                 DeclaredTypeDescribes(pt.ValueType, tru, tdu))
             {
                 // strip metadata
@@ -1154,9 +1161,10 @@ public static class DataSerializer
 
             var tdu = Codec.ComposeInternal(tupleValue, warehouse, connection);
 
-            var valueTru = Tru.FromType(tupleValue?.GetType(), warehouse);
+            var valueTru = tdu.Head ? null : Tru.FromType(tupleValue?.GetType(), warehouse);
 
-            if (tdu.Class == TduClass.Typed && // targetTru.IsTyped() &&
+            // A head is written in full, even where the declared element fixes every size.
+            if (!tdu.Head && tdu.Class == TduClass.Typed && // targetTru.IsTyped() &&
                 DeclaredTypeDescribes(targetTru, valueTru, tdu))
             {
                 // strip metadata

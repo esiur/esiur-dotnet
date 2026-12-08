@@ -96,7 +96,10 @@ partial class EpConnection
         }
         else if (method == EpPacketMethod.Reply)
         {
-            _requests.Take(callbackId)?.TriggerError(new AsyncException(
+            // The call's argument leases and pins end with it, as at every other end.
+            var req = _requests.Take(callbackId);
+            EndCall(callbackId);
+            req?.TriggerError(new AsyncException(
                 ErrorType.Management, (ushort)ExceptionCode.ParseError,
                 $"Reply 0x{code:X2} could not be read: {ex.Message}"));
         }
@@ -105,7 +108,9 @@ partial class EpConnection
     /// <summary>A reply this library does not know ends the request it answers.</summary>
     void EpReplyUnknown(uint callbackId, byte code)
     {
-        _requests.Take(callbackId)?.TriggerError(new AsyncException(
+        var req = _requests.Take(callbackId);
+        EndCall(callbackId);
+        req?.TriggerError(new AsyncException(
             ErrorType.Management, (ushort)ExceptionCode.NotSupported,
             $"Reply 0x{code:X2} is not supported."));
     }

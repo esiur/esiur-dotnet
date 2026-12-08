@@ -542,6 +542,23 @@ public static class Codec
     internal static Tdu
         ComposeInternal(object valueOrSource, Warehouse warehouse, EpConnection connection)
     {
+        // Where a leased value may be (docs/tensor-arguments.md), the lease scope composes it.
+        var leaseScope = Leases.CurrentScope;
+
+        if (leaseScope != null)
+            return Leases.ComposeInScope(leaseScope, valueOrSource, warehouse, connection);
+
+        if (valueOrSource is LeaseRef)
+            throw new InvalidOperationException(LeaseErrors.LeaseOutsideScope);
+
+        return ComposeValue(valueOrSource, warehouse, connection);
+    }
+
+    /// <summary>
+    /// Composes a value, the values inside it through <see cref="ComposeInternal"/>.
+    /// </summary>
+    internal static Tdu ComposeValue(object valueOrSource, Warehouse warehouse, EpConnection connection)
+    {
         if (valueOrSource == null)
             return new Tdu(TduIdentifier.Null, null, 0, null, null);
 
@@ -587,6 +604,10 @@ public static class Codec
         else if (valueOrSource is TensorHead tensorHead)
         {
             return DataSerializer.TensorHeadComposer(tensorHead, connection);
+        }
+        else if (valueOrSource is LeasedComposite leasedComposite)
+        {
+            return Leases.ComposeComposite(leasedComposite, warehouse, connection);
         }
         else if (Tensor.IsRectangularArrayType(type))
         {

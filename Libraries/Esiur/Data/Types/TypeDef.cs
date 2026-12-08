@@ -136,6 +136,15 @@ public class TypeDef
         internal set { _typeId = value; }
     }
 
+    /// <summary>
+    /// The id this node serves the definition under: in attach replies, in composed definitions
+    /// and to TypeDefById. A definition of this node is served under its own id.
+    /// </summary>
+    internal virtual ulong ServedId => _typeId;
+
+    /// <summary>The parent's <see cref="ServedId"/>, or null when there is none to send.</summary>
+    internal virtual ulong? ServedParentId(Warehouse warehouse) => _parentTypeId;
+
 
     public string Name
     {
@@ -182,6 +191,8 @@ public class TypeDef
     {
         var warehouse = connection?.Instance?.Warehouse ?? Warehouse.Default;
         var info = TypeDefInfo.FromTypeDef(this);
+        info.Id = ServedId;
+        info.Parent = ServedParentId(warehouse);
         var signature = Signature;
         info.Signature = signature == 0 ? null : signature;
         return Codec.Compose(info, warehouse, connection);

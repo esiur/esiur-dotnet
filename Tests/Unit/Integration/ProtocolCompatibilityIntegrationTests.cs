@@ -123,10 +123,10 @@ public class ProtocolCompatibilityIntegrationTests
         await using var __ = cluster;
 
         // One this library does not know, with a value and without.
-        var unknown = await ErrorOf(() => cluster.Connection.SendRequest((EpPacketRequest)0x07, 1));
+        var unknown = await ErrorOf(() => cluster.Connection.SendRequest((EpPacketRequest)0x16, 1));
         Assert.Equal(ExceptionCode.NotSupported, unknown.Code);
 
-        var bare = await ErrorOf(() => cluster.Connection.SendRequest((EpPacketRequest)0x07));
+        var bare = await ErrorOf(() => cluster.Connection.SendRequest((EpPacketRequest)0x16));
         Assert.Equal(ExceptionCode.NotSupported, bare.Code);
 
         // One it knows, without its arguments and with too few.

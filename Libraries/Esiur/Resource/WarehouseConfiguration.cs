@@ -12,6 +12,54 @@ public sealed class WarehouseConfiguration
     public ResourceAttachmentConfiguration ResourceAttachments { get; set; } = new ResourceAttachmentConfiguration();
     public ConnectionConfiguration Connections { get; set; } = new ConnectionConfiguration();
     public EncryptionConfiguration Encryption { get; set; } = new EncryptionConfiguration();
+
+    /// <summary>
+    /// Bytes of the result leases the process holds, on all connections of this warehouse
+    /// (docs/tensor-arguments.md, "Limits and memory bounds"). A result lease past it is not
+    /// created and the call is answered with the Execution error <c>ParserLimitExceeded</c>.
+    /// A value of zero, the default, disables the limit.
+    /// </summary>
+    public long MaximumLeasedBytes { get; set; }
+
+    long leasedBytes;
+
+    /// <summary>Bytes of the result leases held now, on all connections of this warehouse.</summary>
+    internal long LeasedBytes => System.Threading.Interlocked.Read(ref leasedBytes);
+
+    /// <summary>Counts <paramref name="bytes"/> of result leases; false, counting nothing, past <see cref="MaximumLeasedBytes"/>.</summary>
+    internal bool ReserveLeasedBytes(long bytes)
+    {
+        if (bytes <= 0)
+            return true;
+
+        while (true)
+        {
+            var current = System.Threading.Interlocked.Read(ref leasedBytes);
+            var bound = MaximumLeasedBytes;
+
+            if (bound > 0 && current + bytes > bound)
+                return false;
+
+            if (System.Threading.Interlocked.CompareExchange(ref leasedBytes, current + bytes, current) == current)
+                return true;
+        }
+    }
+
+    /// <summary>Takes back what <see cref="ReserveLeasedBytes"/> counted.</summary>
+    internal void ReleaseLeasedBytes(long bytes)
+    {
+        if (bytes <= 0)
+            return;
+
+        while (true)
+        {
+            var current = System.Threading.Interlocked.Read(ref leasedBytes);
+            var next = Math.Max(0, current - bytes);
+
+            if (System.Threading.Interlocked.CompareExchange(ref leasedBytes, next, current) == current)
+                return;
+        }
+    }
 }
 
 /// <summary>

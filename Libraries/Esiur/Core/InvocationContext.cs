@@ -21,6 +21,7 @@ namespace Esiur.Core
         IAsyncEnumeratorAdapter _asyncEnumerator;
         IEnumerator _enumerator;
         bool _halted;
+        List<Action> _whenEnded;
 
         internal StreamMode StreamMode { get; private set; }
         internal bool Pausable { get; private set; }
@@ -51,7 +52,11 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
-            Connection.SendChunk(CallbackId, value);
+            // An item of a stream that the peer's limits refuse ends the stream: it was answered
+            // with ParserLimitExceeded, and the code producing items is stopped here
+            // (docs/tensor-arguments.md, "Events and stream items").
+            if (!Connection.SendChunk(CallbackId, value) && StreamMode != StreamMode.None)
+                throw new StreamItemRefusedException();
         }
 
         public void Progress(uint value, uint max)
@@ -88,6 +93,47 @@ namespace Esiur.Core
         {
             StreamMode = streamMode;
             Pausable = pausable;
+        }
+
+        /// <summary>
+        /// Runs <paramref name="action"/> once the execution ends or is terminated; at once when it
+        /// has. The argument leases of a streamed call end with the stream.
+        /// </summary>
+        internal void WhenEnded(Action action)
+        {
+            lock (_stateLock)
+            {
+                if (!Ended)
+                {
+                    (_whenEnded ??= new List<Action>()).Add(action);
+                    return;
+                }
+            }
+
+            action();
+        }
+
+        void RunWhenEnded()
+        {
+            Action[] actions;
+
+            lock (_stateLock)
+            {
+                actions = _whenEnded?.ToArray() ?? Array.Empty<Action>();
+                _whenEnded = null;
+            }
+
+            foreach (var action in actions)
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    Esiur.Misc.Global.Log(ex);
+                }
+            }
         }
 
         internal bool SetAsyncEnumerable(object enumerable)
@@ -204,6 +250,7 @@ namespace Esiur.Core
             }
 
             resumeSignal.TrySetResult(true);
+            RunWhenEnded();
             _cancellation.Cancel();
 
             if (_asyncEnumerator != null)
@@ -227,6 +274,7 @@ namespace Esiur.Core
             }
 
             resumeSignal.TrySetResult(true);
+            RunWhenEnded();
 
             if (_asyncEnumerator != null)
                 await _asyncEnumerator.DisposeAsync();
@@ -242,6 +290,15 @@ namespace Esiur.Core
             var signal = NewSignal();
             signal.SetResult(true);
             return signal;
+        }
+    }
+
+    /// <summary>An item of a stream the peer's limits refused; the stream ends with it, already answered.</summary>
+    sealed class StreamItemRefusedException : Exception
+    {
+        internal StreamItemRefusedException()
+            : base("The item was refused by the peer's limits; the stream ended.")
+        {
         }
     }
 

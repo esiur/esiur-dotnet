@@ -55,6 +55,39 @@ public class EpConnectionContext : IResourceContext
     /// </summary>
     public TimeSpan AuthenticationTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+    // Tensors above the limits as arguments and return values (docs/tensor-arguments.md). Each
+    // one left null keeps the default of EpConnection.
+
+    /// <summary>See <see cref="EpConnection.InlineTensorLimit"/>.</summary>
+    public long? InlineTensorLimit { get; set; }
+
+    /// <summary>See <see cref="EpConnection.MaximumArgumentLoad"/>.</summary>
+    public long? MaximumArgumentLoad { get; set; }
+
+    /// <summary>See <see cref="EpConnection.MaximumResultLoad"/>.</summary>
+    public long? MaximumResultLoad { get; set; }
+
+    /// <summary>See <see cref="EpConnection.MaximumLeasedBytes"/>.</summary>
+    public long? MaximumLeasedBytes { get; set; }
+
+    /// <summary>See <see cref="EpConnection.MaximumLeases"/>.</summary>
+    public int? MaximumLeases { get; set; }
+
+    /// <summary>See <see cref="EpConnection.LeaseIdleTimeout"/>.</summary>
+    public TimeSpan? LeaseIdleTimeout { get; set; }
+
+    /// <summary>See <see cref="EpConnection.MaximumPendingLeaseReads"/>.</summary>
+    public int? MaximumPendingLeaseReads { get; set; }
+
+    /// <summary>See <see cref="EpConnection.LeaseCopies"/>.</summary>
+    public bool? LeaseCopies { get; set; }
+
+    /// <summary>See <see cref="EpConnection.LeaseReadWindow"/>.</summary>
+    public int? LeaseReadWindow { get; set; }
+
+    /// <summary>See <see cref="EpConnection.LeaseStallTimeout"/>.</summary>
+    public TimeSpan? LeaseStallTimeout { get; set; }
+
     //public string Username { get; set; }
 
     /// <summary>

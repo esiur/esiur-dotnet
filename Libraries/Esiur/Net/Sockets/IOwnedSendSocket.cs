@@ -16,4 +16,7 @@ internal interface IOwnedSendSocket
 internal interface IBoundedSendSocket
 {
     long MaximumPendingSendBytes { get; }
+
+    /// <summary>Bytes queued and not written yet: what the sender guard of lease reads looks at.</summary>
+    long PendingSendBytes { get; }
 }

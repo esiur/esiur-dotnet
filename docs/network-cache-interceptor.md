@@ -285,7 +285,9 @@ Calls are **never cached unless a policy says so**. A matching `kind: "call"` po
 application's assertion that the function is a read; the library cannot know. The library refuses
 regardless of policy when the definition declares an effect other than `None` (`ModifiesState`,
 `CreatesResource`, `DeletesResource`, `External`, `EmitsEvents`) or the server set `cache.deny`.
-Calls that return streams or resource references are not cached.
+Calls that return streams or resource references are not cached, and neither are calls with a
+leased argument (the key would need its elements) or with a `Leased` result
+(`tensor-arguments.md`). A call whose tensors all travel inline is cached as any other.
 
 An entry's key is `scope | link | function | sha256(arguments)`. The arguments are encoded with the
 normal codec and one normalization: map entries sorted by their encoded keys, so equal arguments

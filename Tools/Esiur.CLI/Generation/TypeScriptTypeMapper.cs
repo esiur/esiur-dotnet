@@ -57,7 +57,8 @@ public static class TypeScriptTypeMapper
         TruIdentifier.UInt8 or TruIdentifier.Int8
             or TruIdentifier.UInt16 or TruIdentifier.Int16
             or TruIdentifier.UInt32 or TruIdentifier.Int32
-            or TruIdentifier.Float16 or TruIdentifier.Float32 or TruIdentifier.Float64 => "number",
+            or TruIdentifier.Float16 or TruIdentifier.BFloat16
+            or TruIdentifier.Float32 or TruIdentifier.Float64 => "number",
         // esiur-ts decodes 64-bit integers as `bigint` to avoid precision loss.
         TruIdentifier.Int64 or TruIdentifier.UInt64 => "bigint",
         // esiur-ts decodes Decimal as its own Decimal128 class (exported from "esiur").

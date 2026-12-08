@@ -556,37 +556,7 @@ public static class DataDeserializer
 
         var results = await list;
 
-        Type recordType = recordTypeDef is LocalTypeDef localTypeDef ? localTypeDef.DefinedType
-                  : recordTypeDef is RemoteTypeDef remoteTypeDef ? remoteTypeDef.ProxyType : null;
-
-        if (recordType != null)
-        {
-
-            var record = Activator.CreateInstance(recordType) as IRecord;
-            for (var i = 0; i < recordTypeDef.Properties.Length; i++)
-            {
-                try
-                {
-                    var v = RuntimeCaster.Cast(results[i], recordTypeDef.Properties[i].PropertyInfo.PropertyType);
-                    recordTypeDef.Properties[i].PropertyInfo.SetValue(record, v);
-                }
-                catch (Exception ex)
-                {
-                    Global.Log(ex);
-                }
-            }
-
-            return record;
-        }
-        else
-        {
-            var record = new Record(recordTypeDef);
-
-            for (var i = 0; i < recordTypeDef.Properties.Length; i++)
-                record.Add(recordTypeDef.Properties[i].Name, results[i]);
-
-            return record;
-        }
+        return CreateRecord(recordTypeDef, results);
 
 
         //list.Then(results =>
@@ -631,6 +601,45 @@ public static class DataDeserializer
         //return rt;
     }
 
+
+    /// <summary>
+    /// The record of <paramref name="recordTypeDef"/> with the decoded values of its fields: the
+    /// CLR type the definition was made from or for, or a <see cref="Record"/> when it has none.
+    /// </summary>
+    internal static IRecord CreateRecord(TypeDef recordTypeDef, object[] results)
+    {
+        Type recordType = recordTypeDef is LocalTypeDef localTypeDef ? localTypeDef.DefinedType
+                  : recordTypeDef is RemoteTypeDef remoteTypeDef ? remoteTypeDef.ProxyType : null;
+
+        if (recordType != null)
+        {
+
+            var record = Activator.CreateInstance(recordType) as IRecord;
+            for (var i = 0; i < recordTypeDef.Properties.Length; i++)
+            {
+                try
+                {
+                    var v = RuntimeCaster.Cast(results[i], recordTypeDef.Properties[i].PropertyInfo.PropertyType);
+                    recordTypeDef.Properties[i].PropertyInfo.SetValue(record, v);
+                }
+                catch (Exception ex)
+                {
+                    Global.Log(ex);
+                }
+            }
+
+            return record;
+        }
+        else
+        {
+            var record = new Record(recordTypeDef);
+
+            for (var i = 0; i < recordTypeDef.Properties.Length; i++)
+                record.Add(recordTypeDef.Properties[i].Name, results[i]);
+
+            return record;
+        }
+    }
 
     public static unsafe object RecordParser(ParsedTdu tdu, LocalTypeDef recordTypeDef, Warehouse warehouse)
     {
@@ -1228,6 +1237,12 @@ public static class DataDeserializer
 
         var byteLength = tru.ByteLength;
 
+        // A head (docs/tensor-large.md, "Head") outside the positions that read one is a value
+        // that cannot be decoded: a parse error, whatever its size, and never a reason to refuse
+        // it as too large (docs/tensor-arguments.md, "Where a head is valid").
+        if (tdu.PayloadLength == 0 && byteLength > 0)
+            throw new Exception($"{tru} requires {byteLength} content bytes; none follow the descriptor.");
+
         if (byteLength != tdu.PayloadLength)
             throw new ParserLimitException(
                 $"Tensor content is {tdu.PayloadLength} bytes; {tru} requires {byteLength}.");
@@ -1640,38 +1655,7 @@ public static class DataDeserializer
 
         var ar = await results;
 
-        if (ar.Length == 2)
-        {
-            var type = typeof(ValueTuple<,>).MakeGenericType(subTypes.ToArray());
-            return Activator.CreateInstance(type, ar[0], ar[1]);
-        }
-        else if (ar.Length == 3)
-        {
-            var type = typeof(ValueTuple<,,>).MakeGenericType(subTypes.ToArray());
-            return Activator.CreateInstance(type, ar[0], ar[1], ar[2]);
-        }
-        else if (ar.Length == 4)
-        {
-            var type = typeof(ValueTuple<,,,>).MakeGenericType(subTypes.ToArray());
-            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3]);
-        }
-        else if (ar.Length == 5)
-        {
-            var type = typeof(ValueTuple<,,,,>).MakeGenericType(subTypes.ToArray());
-            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4]);
-        }
-        else if (ar.Length == 6)
-        {
-            var type = typeof(ValueTuple<,,,,,>).MakeGenericType(subTypes.ToArray());
-            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4], ar[5]);
-        }
-        else if (ar.Length == 7)
-        {
-            var type = typeof(ValueTuple<,,,,,,>).MakeGenericType(subTypes.ToArray());
-            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4], ar[5], ar[6]);
-        }
-
-        throw new Exception("Unknown tuple size.");
+        return CreateTuple(subTypes, ar);
 
 
         //results.Then(ar =>
@@ -1709,6 +1693,43 @@ public static class DataDeserializer
         //        });
 
         //return rt;
+    }
+
+    /// <summary>The value tuple of <paramref name="subTypes"/> holding the decoded <paramref name="ar"/>.</summary>
+    internal static object CreateTuple(Type[] subTypes, object[] ar)
+    {
+        if (ar.Length == 2)
+        {
+            var type = typeof(ValueTuple<,>).MakeGenericType(subTypes.ToArray());
+            return Activator.CreateInstance(type, ar[0], ar[1]);
+        }
+        else if (ar.Length == 3)
+        {
+            var type = typeof(ValueTuple<,,>).MakeGenericType(subTypes.ToArray());
+            return Activator.CreateInstance(type, ar[0], ar[1], ar[2]);
+        }
+        else if (ar.Length == 4)
+        {
+            var type = typeof(ValueTuple<,,,>).MakeGenericType(subTypes.ToArray());
+            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3]);
+        }
+        else if (ar.Length == 5)
+        {
+            var type = typeof(ValueTuple<,,,,>).MakeGenericType(subTypes.ToArray());
+            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4]);
+        }
+        else if (ar.Length == 6)
+        {
+            var type = typeof(ValueTuple<,,,,,>).MakeGenericType(subTypes.ToArray());
+            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4], ar[5]);
+        }
+        else if (ar.Length == 7)
+        {
+            var type = typeof(ValueTuple<,,,,,,>).MakeGenericType(subTypes.ToArray());
+            return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4], ar[5], ar[6]);
+        }
+
+        throw new Exception("Unknown tuple size.");
     }
 
     public static object TupleParser(ParsedTdu tdu, Tru[] subTrus, Warehouse warehouse)
@@ -1979,7 +2000,7 @@ public static class DataDeserializer
     public static AsyncReply TypedObjectParserAsync(ParsedTdu tdu, TypeDef typeDef, EpConnection connection, uint[] requestSequence)
     {
         // get the TypeDef
-        var warehouse = connection.Instance.Warehouse;
+        var warehouse = connection?.ParsingWarehouse;
         //TypeDef typeDef = null;
 
         var rt = new AsyncReply();

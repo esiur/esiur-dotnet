@@ -46,6 +46,25 @@ public class RemoteTypeDef:TypeDef
         internal set => _localTypeDefId = value;
     }
 
+    /// <summary>
+    /// A relay serves a definition it received under the id its own warehouse gave it, never the
+    /// upstream id: that one belongs to the upstream node's id space and names another type, or
+    /// none, here. Zero until the definition is registered in a warehouse.
+    /// </summary>
+    internal override ulong ServedId => _localTypeDefId;
+
+    internal override ulong? ServedParentId(Warehouse warehouse)
+    {
+        if (_parentTypeId == null || warehouse == null)
+            return null;
+
+        var domain = string.IsNullOrWhiteSpace(_domain) ? "anonymous" : _domain;
+        // A parent this warehouse never received has no id here; sending none is better than
+        // sending one that names another type.
+        var parent = warehouse.GetRemoteTypeDefById(domain, _parentTypeId.Value);
+        return parent == null || parent.LocalTypeDefId == 0 ? null : parent.LocalTypeDefId;
+    }
+
     public static AsyncReply<RemoteTypeDef> Parse(RemoteTypeDef od, string domain, byte[] data, EpConnection connection, ulong[] requestSequence)
     {
         return Parse(od, domain, data, 0, (uint)data.Length, connection, requestSequence);

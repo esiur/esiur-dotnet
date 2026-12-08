@@ -1,5 +1,48 @@
 # Release notes
 
+## Unreleased
+
+- **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
+  bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
+  converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where
+  they fit). Like `Float16` it is valid only as a tensor element; its JSON `dtype` is `bfloat16`.
+  Part of the protocol version 2 baseline: a peer from an earlier 4.0 preview rejects it.
+- **Tensors above the limits as arguments and return values** (`docs/tensor-arguments.md`). A
+  tensor argument or return value that the peer's limits refuse, or that passes
+  `InlineTensorLimit`, travels as a head and is served by a *lease*: the receiver reads it in
+  chunks with the new request `GetLeaseRegion` (0x7), and either side ends it with the new
+  notification `LeaseEnded` (0xC). A result that holds a head is answered with the new ending
+  reply `Leased` (0x3). New exception codes `LeaseNotFound` (48) and `TransferFailed` (49). A head
+  may be an argument, the result, or a field or element of a record or tuple that is one; anywhere
+  else it is answered `ParseError` and never closes the connection.
+- **Call requests.** `InvokeFunction`, `StaticCall` and `ProcedureCall` end in a new item,
+  `Leases`: the lease ids of the heads in the arguments, or `Null`. The arguments are a positional
+  list or a `TypedMap<UInt8, Dynamic>` by argument index; a bare value or a dynamic `Map` is
+  answered `ParseError`. An inline argument above the allocation limit is answered
+  `ParserLimitExceeded` instead of closing the connection.
+- **Loading and handles.** A node loads leased arguments before the function runs, and a caller
+  loads a leased result, both in chunks within `LeaseReadWindow`. The handle API takes the lease
+  instead: a `TensorLease<T>` parameter, `EpConnection.InvokeLeased`, `StaticCallLeased`, or
+  `InvokeWith` with `EpCallOptions { Leased = true }`. `TensorLease` has `Head`, `GetRegion`,
+  `Load(progress)` and `Release` (or `Dispose`); a handle sent back to its owner moves no
+  elements. `[MaximumBytes]` on a parameter refuses a larger leased argument before any read.
+- **Settings**, on `EpConnection`: `MaximumArgumentLoad`, `MaximumResultLoad` and
+  `MaximumLeasedBytes` (256 MiB each), `MaximumLeases` (1024), `LeaseIdleTimeout` (60 s),
+  `MaximumPendingLeaseReads` (64), `LeaseCopies` (false), `LeaseReadWindow` (4) and
+  `LeaseStallTimeout` (30 s); `WarehouseConfiguration.MaximumLeasedBytes` (0) bounds the process.
+  0 is no bound, or never for a timeout. `InlineTensorLimit` moves from `EpServer` to
+  `EpConnection`; a server's value is the default of its connections, and a client sets its own.
+- **Events above the limits are refused on the sender.** An event argument the peer's limits
+  refuse skips that connection, live or replayed from the journal, and is reported by
+  `EpConnection.OnEventRefused` and `EpConnectionMetrics.RefusedEvents`; the other subscribers
+  receive it and nothing is thrown into the code that raised it.
+- A relay forwards an upstream call's error and its `Leased` result instead of leaving the
+  downstream caller pending.
+- **Breaking for 4.0 previews.** Calls do not cross between this release and an earlier 4.0
+  preview: a node of this release answers a call request without `Leases` with `ParseError`, and an
+  earlier preview answers a leased argument with `ParseError`, fails a `Leased` reply with
+  `NotSupported` and answers `GetLeaseRegion` with `NotSupported`.
+
 ## 4.0.0-preview.1
 
 Tensor values and region updates. The design, the wire vectors and the benchmark are in

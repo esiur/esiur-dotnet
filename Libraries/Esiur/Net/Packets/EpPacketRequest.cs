@@ -16,6 +16,8 @@ namespace Esiur.Net.Packets
         SetPropertyRegion = 0x5,
         /// <summary>Read a part of a tensor property; see docs/tensor-large.md.</summary>
         GetPropertyRegion = 0x6,
+        /// <summary>Read a part of a leased tensor; see docs/tensor-arguments.md.</summary>
+        GetLeaseRegion = 0x7,
 
         // Request Inquire
         TypeDefIdsByNames = 0x8,

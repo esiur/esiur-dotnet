@@ -43,8 +43,8 @@ Non-goals:
 * Fragmenting packets. The packet limit bounds what a peer buffers; a continuation mechanism
   would remove that bound for every value. This design moves a large tensor as many ordinary
   packets.
-* Large tensors as function arguments, return values or event arguments. A function that
-  produces one returns a resource that holds it, or is a pull stream of regions.
+* Large tensors as function arguments, return values or event arguments. Arguments and return
+  values are leased, by `tensor-arguments.md`; event arguments stay refused.
 * Sending a large tensor from a client in one operation. A client changes one by region writes
   (`tensor-region-writes.md`).
 * Large values that are not tensors.
@@ -69,7 +69,7 @@ A head is a tensor TDU with a fixed shape whose content is empty although the sh
 descriptor and no elements. Today that is the parse error "content length disagrees with the
 shape". A tensor with a size of 0 has no elements and is never a head.
 
-A head is valid in four positions, all of them the state of a property:
+This design makes a head valid in four positions, all of them the state of a property:
 
 * a property value in an attach reply;
 * a property value in a reattach reply (and not the value of a box in a `RegionDelta` of
@@ -77,8 +77,12 @@ A head is valid in four positions, all of them the state of a property:
 * the value of `PropertyModified`;
 * the value of `PropertyRegionModified`.
 
-Anywhere else (an argument, a return value, an event, an item of a list or a field of a record,
-a journal entry) it stays a parse error.
+`tensor-arguments.md` adds four more: an argument of a call, the value of a `Leased` reply, and a
+field or element of a record or tuple that is one of those ("Where a head is valid" there lists all
+eight). Anywhere else (an event, an item of a list, a field two records deep, a journal entry, a
+written value or region, the value of a region reply) it is a value that cannot be decoded: a
+request is answered `ParseError`, a reply fails its request with `ParseError`, a notification is
+dropped, and the connection stays open.
 
 ### Request: `GetPropertyRegion` (0x6)
 
@@ -103,6 +107,11 @@ execution errors the two messages of `Instance.ModifiedRegion`:
 The request works on any tensor property, loaded or not, and needs the resource to be attached on
 the connection.
 
+`GetLeaseRegion` (`tensor-arguments.md`) ends in the same `Offset` and `Size` and is answered with
+the same `[Age, Value]`, so a change to the shape of one is made to the other. A head as the
+`Value` of either reply is a value that cannot be decoded; it is reserved for Q2 of
+`ml-roadmap.md`, which may give it the meaning "the elements follow on a bulk stream".
+
 ## Semantics
 
 ### Node: head or inline
@@ -113,8 +122,9 @@ The node decides per value and per connection, from the limits the peer advertis
 2. In an attach or reattach reply, tensors become heads, largest first, until the tensors left
    inline are together at most half of the peer's `MaximumPacketSize`.
 3. A `PropertyModified` or `PropertyRegionModified` that would not fit is sent with a head.
-4. `EpServer.InlineTensorLimit` (unset by default) makes every tensor above it a head, for a node
-   that wants cheap attaches whatever the peers allow.
+4. `EpConnection.InlineTensorLimit` (unset by default) makes every tensor above it a head, for a
+   node that wants cheap attaches whatever the peers allow. A server's value is the default of the
+   connections it accepts, and a client can set its own.
 
 A head has the same bytes on every connection, so a modification has at most two shared packets,
 the inline one and the head one, each composed on first use.
@@ -180,7 +190,10 @@ property is `Loading` and consumers are told when it is `Loaded` again.
 ### Chunks
 
 A chunk is a box of at most `TensorChunkSize` bytes (1 MiB by default), never more than the
-smaller of the two peers' allocation limits and half of their packet limits. The shape is cut
+smaller of the two peers' allocation limits and half of their packet limits, and, on an encrypted
+session, half of either side's `MaximumEncryptedRecordSize`, since a packet above the record limit
+fails after it is composed. With the defaults the record limit is the packet limit plus 1 KiB and
+the plans do not change. The shape is cut
 along the first dimension into slabs of whole rows; a single row that is still too large is cut
 along the second, and so on. Chunks are requested in row-major order.
 
@@ -204,6 +217,8 @@ whoever is allowed to read the property.
   head that arrives later, for a modification, loads in the background, and the property keeps
   its previous tensor until the new one is complete.
 * A head above the bound stays `Unloaded`.
+* The bound is for properties only. A leased argument or result is bounded by the acceptance bounds
+  of `tensor-arguments.md` ("Limits and memory bounds"), checked from the heads before any read.
 
 ### Client
 
@@ -288,9 +303,11 @@ policy and `maxEntryBytes` allow it, and should be stored in chunks
 ## Conformance
 
 `tensor-v1.json` gains `heads` (head TDUs of each element type, and packets of the four
-positions with a head), `headRejects` (a head as an argument, in a list, in a journal entry),
+positions with a head), `headRejects` (a head as a value, in a list, in a journal entry),
 `regionReads` (request and reply packets) and `chunkPlans` (a shape, the limits, and the chunks
-every library must produce for them).
+every library must produce for them, encrypted record limits among them). The `as-an-argument`
+entry of `headRejects` moved to `leaseRejects` with `tensor-arguments.md`, where a head as an
+argument is valid beside `Leases` and refused beside `Leases` `Null`.
 
 Tests, in each library and across them:
 
@@ -317,9 +334,8 @@ the node idle and with the node writing, against the same bytes sent inline with
 3. **Creating a large tensor from a client.** A client can write regions into a tensor the node
    holds. It cannot give a property a new large tensor. A `SetProperty` with a head ("allocate
    this shape, zeroed") followed by region writes would do it, without atomicity.
-4. **Arguments and return values.** A function that takes or returns a large tensor has to be
-   written as a stream of regions or around a resource. A general form would be a head in an
-   argument together with a temporary resource that serves its regions.
+4. **Arguments and return values.** Answered by `tensor-arguments.md`: a head in an argument or a
+   return value, its elements served by a lease rather than by a temporary resource.
 5. **Compression.** Chunks of weights compress poorly and chunks of sparse data very well. A
    per-chunk codec is cheap to add to `GetPropertyRegion` and costs a negotiation the protocol
    has avoided so far.

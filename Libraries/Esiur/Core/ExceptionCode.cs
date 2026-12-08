@@ -53,5 +53,9 @@ public enum ExceptionCode : ushort
     AlreadyAttached,
     ConnectionLimitExceeded,
     CursorExpired,
-    RevisionConflict
+    RevisionConflict,
+    /// <summary>A lease read named an id that is not live on the connection (docs/tensor-arguments.md).</summary>
+    LeaseNotFound,
+    /// <summary>A leased value could not be read: a read failed, the lease ended, a wrong age, an unknown id.</summary>
+    TransferFailed
 }

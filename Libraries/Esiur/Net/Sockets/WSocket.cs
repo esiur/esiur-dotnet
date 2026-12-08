@@ -37,8 +37,21 @@ using System.Globalization;
 using Esiur.Net.Packets.WebSocket;
 
 namespace Esiur.Net.Sockets;
-public class WSocket : ISocket, INetworkReceiver<ISocket>
+public class WSocket : ISocket, INetworkReceiver<ISocket>, IBoundedSendSocket
 {
+    /// <summary>
+    /// The bound of the socket the frames are written to; 16 MiB when it has none. Frames are
+    /// queued there whole, so its count is this socket's count, framing included.
+    /// </summary>
+    long IBoundedSendSocket.MaximumPendingSendBytes
+        => (sock as IBoundedSendSocket)?.MaximumPendingSendBytes ?? 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Bytes queued on the socket the frames are written to and not written yet: what the sender
+    /// guard of lease reads and the slow-subscriber rule look at.
+    /// </summary>
+    long IBoundedSendSocket.PendingSendBytes => (sock as IBoundedSendSocket)?.PendingSendBytes ?? 0;
+
     WebsocketPacket pkt_receive = new WebsocketPacket();
     WebsocketPacket pkt_send = new WebsocketPacket();
 

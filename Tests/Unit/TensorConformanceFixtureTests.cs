@@ -1,5 +1,10 @@
+using System.Reflection;
 using System.Text.Json;
+using Esiur.Core;
 using Esiur.Data;
+using Esiur.Data.Types;
+using Esiur.Net.Packets;
+using Esiur.Protocol;
 using Esiur.Resource;
 
 namespace Esiur.Tests.Unit;
@@ -68,6 +73,7 @@ public class TensorConformanceFixtureTests
                      "journalReplies", "journalScripts", "journalRejects",
                      "heads", "headRejects", "chunkPlans", "regionLogs", "regionReads", "regionWrites",
                      "reattach",
+                     "leasedCalls", "leasedReplies", "leaseReads", "leaseChoices", "leaseRejects", "leaseScripts",
                  })
             Assert.NotEmpty(Fixture.GetProperty(section).EnumerateArray());
     }
@@ -255,6 +261,16 @@ public class TensorConformanceFixtureTests
         var exception = Xunit.Record.Exception(() => Codec.ParseSync(bytes, 0, Warehouse.Default));
 
         Assert.True(exception != null, $"Accepted: {entry.GetProperty("reason").GetString()}");
+
+        // A descriptor with no content after it is a head where none may be, whatever the size it
+        // names: a value that cannot be decoded, never one above a limit (docs/tensor-arguments.md,
+        // "Where a head is valid").
+        if (HeadWithoutContent.IsMatch(exception!.Message))
+        {
+            Assert.IsNotType<ParserLimitException>(exception);
+            return;
+        }
+
         Assert.True(
             exception is ParserLimitException,
             $"{entry.GetProperty("reason").GetString()} Rejected with {exception.GetType().Name}: {exception.Message}");
@@ -794,6 +810,40 @@ public class TensorConformanceFixtureTests
             Numbers(entry, "size"),
             entry.GetProperty("elementSize").GetInt32(),
             entry.GetProperty("maximumBytes").GetInt64()));
+
+        var limits = entry.GetProperty("limits");
+        if (limits.ValueKind == JsonValueKind.Null)
+            return;
+
+        uint Limit(string property) => limits.GetProperty(property).GetUInt32();
+        var maximumBytes = entry.GetProperty("maximumBytes").GetInt64();
+
+        Assert.Equal(maximumBytes, TensorChunks.ChunkBytes(
+            limits.GetProperty("chunkSize").GetInt64(),
+            Limit("localAllocation"),
+            Limit("localPacket"),
+            Limit("remoteAllocation"),
+            Limit("remotePacket"),
+            limits.GetProperty("encrypted").GetBoolean(),
+            Limit("localEncryptedRecord"),
+            Limit("remoteEncryptedRecord")));
+
+        // The bound a connection with these limits takes for its chunks.
+        var warehouse = new Warehouse();
+        warehouse.Configuration.Parser.MaximumAllocationSize = Limit("localAllocation");
+        warehouse.Configuration.Parser.MaximumPacketSize = Limit("localPacket");
+        warehouse.Configuration.Encryption.MaximumRecordSize = Limit("localEncryptedRecord");
+
+        var connection = new EpConnection { TensorChunkSize = limits.GetProperty("chunkSize").GetInt32() };
+        typeof(EpConnection)
+            .GetField("_serverWarehouse", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(connection, warehouse);
+        connection.Session.RemoteHeaders.MaximumAllocationSize = Limit("remoteAllocation");
+        connection.Session.RemoteHeaders.MaximumPacketSize = Limit("remotePacket");
+        connection.Session.RemoteHeaders.MaximumEncryptedRecordSize = Limit("remoteEncryptedRecord");
+        connection.Session.EncryptionActive = limits.GetProperty("encrypted").GetBoolean();
+
+        Assert.Equal(maximumBytes, connection.ChunkBytes);
     }
 
     // The log as an instance keeps it: a whole value drops it, and the first region after
@@ -904,5 +954,698 @@ public class TensorConformanceFixtureTests
 
         Assert.Equal(entry.GetProperty("after").GetString(), Hex(ElementsOf(whole)));
         Assert.Equal(Revision(entry), Convert.ToUInt64(Parse(Bytes(entry, "reply"))));
+    }
+
+    // ---- leases (docs/tensor-arguments.md) ---------------------------------------------------
+
+    // The record types of the lease sections, registered in the order that gives them the
+    // TypeDefs 1 and 2 the vectors name. This library orders the fields of a record by their
+    // names, so each name of LeasedLayer starts with its place in the vectors' order.
+    [Export]
+    public class LeasedLayer : IRecord
+    {
+        [Export("f1Weights")]
+        [TensorShape(2048, 1024)]
+        public Tensor<float> Weights { get; set; } = null!;
+
+        [Export("f2Moments")]
+        public Tensor<float> Moments { get; set; } = null!;
+
+        [Export("f3Bias")]
+        [TensorShape(2)]
+        public Tensor<float> Bias { get; set; } = null!;
+
+        [Export("f4Label")]
+        public string Label { get; set; } = null!;
+    }
+
+    [Export]
+    public class LeasedOuter : IRecord
+    {
+        [Export("inner")]
+        public object Inner { get; set; } = null!;
+
+        [Export("step")]
+        public string Step { get; set; } = null!;
+    }
+
+    static readonly Warehouse LeaseWarehouse = new();
+
+    static readonly Dictionary<int, Type> LeaseRecords = new[] { typeof(LeasedLayer), typeof(LeasedOuter) }
+        .ToDictionary(type => (int)LeaseWarehouse.GetLocalTypeDefByType(type).Id);
+
+    static TypeDef LeaseTypeDef(int typeDefId)
+        => LeaseWarehouse.GetLocalTypeDefByType(LeaseRecords[typeDefId]);
+
+    // A connection that reads with the lease warehouse, as a node of it does.
+    static EpConnection LeaseConnection()
+    {
+        var connection = new EpConnection();
+        typeof(EpConnection)
+            .GetField("_serverWarehouse", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(connection, LeaseWarehouse);
+        return connection;
+    }
+
+    static LeaseParity SenderParity(JsonElement entry, string property = "opened")
+        => Leases.ParityOfSide(entry.GetProperty(property).GetBoolean());
+
+    static CallReadOptions ReadOptions(LeaseParity senderParity)
+        => new() { SenderParity = senderParity, Connection = LeaseConnection() };
+
+    static CallComposeOptions ComposeOptions(LeaseParity senderParity)
+        => new() { Warehouse = LeaseWarehouse, SenderParity = senderParity };
+
+    static byte[] Packet(byte header, uint? callbackId, byte[] value)
+    {
+        var packet = new List<byte> { header };
+        if (callbackId != null)
+            packet.AddRange(BitConverter.GetBytes(callbackId.Value));
+        packet.AddRange(value);
+        return packet.ToArray();
+    }
+
+    // The header of a whole packet.
+    static EpPacket ExpectPacket(byte[] data, EpPacketMethod method)
+    {
+        var packet = new EpPacket(LeaseWarehouse);
+        Assert.Equal(data.Length, packet.Parse(data, 0, (uint)data.Length));
+        Assert.Equal(method, packet.Method);
+        return packet;
+    }
+
+    static async Task<T> Read<T>(AsyncReply<T> reply) => await reply;
+
+    // What a failed read throws, without the wrappers of the reply chain.
+    static async Task<Exception> FailureOf(Func<Task> read)
+    {
+        try
+        {
+            await read();
+        }
+        catch (Exception exception)
+        {
+            return Leases.Unwrap(exception);
+        }
+
+        throw new Xunit.Sdk.XunitException("The value was read.");
+    }
+
+    static TensorHead HeadOf(JsonElement head) => new(Dtype(head), Numbers(head, "shape"));
+
+    // A value of the lease sections as a sender passes it.
+    static object LeaseArgument(JsonElement value)
+    {
+        if (value.TryGetProperty("lease", out var lease))
+            return new LeaseRef(lease.GetUInt32(), HeadOf(value.GetProperty("head")));
+
+        if (value.TryGetProperty("record", out var record))
+            return new LeasedRecord(
+                LeaseTypeDef(record.GetProperty("typeDefId").GetInt32()),
+                record.GetProperty("fields").EnumerateArray().Select(LeaseArgument).ToArray());
+
+        if (value.TryGetProperty("tuple", out var tuple))
+            return new LeasedTuple(
+                tuple.GetProperty("types").EnumerateArray()
+                    .Select(type => Tru.Parse(Convert.FromHexString(type.GetString()!), 0, LeaseWarehouse).Value)
+                    .ToArray(),
+                tuple.GetProperty("elements").EnumerateArray().Select(LeaseArgument).ToArray());
+
+        if (value.TryGetProperty("int32List", out var int32List))
+            return int32List.EnumerateArray().Select(x => x.GetInt32()).ToList();
+
+        return JournalValue(value);
+    }
+
+    // A value a receiver read, against the vector: a lease, a record or tuple holding some, or
+    // one of the plain values.
+    static void AssertLeaseValue(JsonElement expected, object? actual)
+    {
+        if (expected.TryGetProperty("lease", out var lease))
+        {
+            var read = Assert.IsType<LeaseRef>(actual);
+            Assert.Equal(lease.GetUInt32(), read.LeaseId);
+            var head = expected.GetProperty("head");
+            Assert.Equal(Dtype(head), read.Head.ElementType);
+            Assert.Equal(Numbers(head, "shape"), read.Head.Shape);
+        }
+        else if (expected.TryGetProperty("record", out var record))
+        {
+            var typeDef = LeaseTypeDef(record.GetProperty("typeDefId").GetInt32());
+            var fields = record.GetProperty("fields").EnumerateArray().ToArray();
+            IReadOnlyList<object?> values = actual is LeasedRecord leased
+                ? leased.Values
+                : typeDef.Properties.Select(property => property.PropertyInfo.GetValue(actual)).ToArray();
+
+            if (actual is LeasedRecord composite)
+                Assert.Same(typeDef, composite.TypeDef);
+            else
+                Assert.IsType(LeaseRecords[record.GetProperty("typeDefId").GetInt32()], actual);
+
+            Assert.Equal(fields.Length, values.Count);
+            for (var i = 0; i < fields.Length; i++)
+                AssertLeaseValue(fields[i], values[i]);
+        }
+        else if (expected.TryGetProperty("tuple", out var tuple))
+        {
+            var elements = tuple.GetProperty("elements").EnumerateArray().ToArray();
+            var values = actual is LeasedTuple leased
+                ? leased.Values
+                : Enumerable.Range(0, ((System.Runtime.CompilerServices.ITuple)actual!).Length)
+                    .Select(i => ((System.Runtime.CompilerServices.ITuple)actual!)[i]).ToArray();
+
+            Assert.Equal(elements.Length, values.Count);
+            for (var i = 0; i < elements.Length; i++)
+                AssertLeaseValue(elements[i], values[i]);
+        }
+        else if (expected.TryGetProperty("int32List", out var int32List))
+        {
+            var values = Assert.IsAssignableFrom<System.Collections.IEnumerable>(actual);
+            Assert.Equal(int32List.EnumerateArray().Select(x => x.GetInt32()).ToArray(),
+                values.Cast<object>().Select(x => Convert.ToInt32(x, System.Globalization.CultureInfo.InvariantCulture)).ToArray());
+        }
+        else
+        {
+            AssertJournalValue(expected, actual!);
+        }
+    }
+
+    static void AssertHeads(JsonElement expected, IReadOnlyList<LeaseRef> actual)
+    {
+        Assert.Equal(expected.GetArrayLength(), actual.Count);
+
+        var i = 0;
+        foreach (var head in expected.EnumerateArray())
+        {
+            var lease = actual[i++];
+            Assert.Equal(head.GetProperty("leaseId").GetUInt32(), lease.LeaseId);
+            Assert.Equal(OptionalInt(head, "argument"), lease.Argument);
+            Assert.Equal(OptionalInt(head, "member"), lease.Member);
+            Assert.Equal(head.GetProperty("returned").GetBoolean(), lease.Returned);
+            Assert.Equal(Dtype(head), lease.Head.ElementType);
+            Assert.Equal(Numbers(head, "shape"), lease.Head.Shape);
+        }
+    }
+
+    static int? OptionalInt(JsonElement entry, string property)
+        => entry.GetProperty(property).ValueKind == JsonValueKind.Null ? null : entry.GetProperty(property).GetInt32();
+
+    static uint[] Ids(JsonElement entry, string property = "leases")
+        => entry.GetProperty(property).EnumerateArray().Select(x => x.GetUInt32()).ToArray();
+
+    static object?[] CallTarget(JsonElement entry)
+    {
+        var target = entry.GetProperty("target");
+
+        return entry.GetProperty("request").GetString() switch
+        {
+            "InvokeFunction" => new object?[] { target.GetProperty("resourceId").GetUInt32(), (ushort)target.GetProperty("index").GetInt32() },
+            "StaticCall" => new object?[] { ulong.Parse(target.GetProperty("typeId").GetString()!), (ushort)target.GetProperty("index").GetInt32() },
+            _ => new object?[] { target.GetProperty("procedure").GetString() },
+        };
+    }
+
+    [Fact]
+    public void LeaseSections_CoverEveryRequiredCase()
+    {
+        foreach (var section in new[] { "leasedCalls", "leasedReplies", "leaseReads", "leaseChoices", "leaseRejects", "leaseScripts" })
+        {
+            var names = Fixture.GetProperty(section).EnumerateArray().Select(x => x.GetProperty("name").GetString()).ToList();
+            Assert.Equal(names.Count, names.Distinct().Count());
+        }
+
+        JsonElement[] Section(string section) => Fixture.GetProperty(section).EnumerateArray().ToArray();
+        static bool HasMember(JsonElement value, string member) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(member, out _);
+        static JsonElement[] HeadsOf(JsonElement entry) => entry.GetProperty("heads").EnumerateArray().ToArray();
+
+        // docs/tensor-arguments.md, "Conformance": every case it lists.
+        var calls = Section("leasedCalls");
+        Assert.Contains(calls, x => x.GetProperty("form").GetString() == "list" && HeadsOf(x).Length == 1);
+        Assert.Contains(calls, x => x.GetProperty("form").GetString() == "map"
+            && HeadsOf(x).Any(h => h.GetProperty("argument").ValueKind == JsonValueKind.Number && h.GetProperty("argument").GetInt32() == 1));
+        Assert.Contains(calls, x => HeadsOf(x).Length == 2 && x.GetProperty("arguments").GetArrayLength() == 3);
+        Assert.Contains(calls, x => x.GetProperty("records").GetArrayLength() > 0
+            && HeadsOf(x).Any(h => h.GetProperty("member").ValueKind != JsonValueKind.Null));
+        Assert.Contains(calls, x => x.GetProperty("arguments").EnumerateArray().Any(a => HasMember(a.GetProperty("value"), "tuple"))
+            && HeadsOf(x).Any(h => h.GetProperty("member").ValueKind == JsonValueKind.Number && h.GetProperty("member").GetInt32() == 0));
+        Assert.Contains(calls, x => x.GetProperty("request").GetString() == "StaticCall");
+        Assert.Contains(calls, x => x.GetProperty("request").GetString() == "ProcedureCall");
+        Assert.Contains(calls, x => HeadsOf(x).Any(h => h.GetProperty("returned").GetBoolean()));
+        Assert.Contains(calls, x => Ids(x).Length == 2 && Ids(x)[0] == Ids(x)[1]);
+        Assert.Contains(calls, x => Ids(x).Length == 0 && x.GetProperty("arguments").GetArrayLength() > 0);
+        Assert.Contains(calls, x => !x.GetProperty("opened").GetBoolean());
+
+        // Runs of three or more arguments of one type, in both forms, the run broken by a head.
+        foreach (var run in new[] { "continuations-three-int32-lists", "continuations-three-tensors-then-a-head",
+                     "continuations-head-between-two-pairs" })
+        {
+            Assert.Equal("list", Entry("leasedCalls", run).GetProperty("form").GetString());
+            Assert.Equal("map", Entry("leasedCalls", run + "-map").GetProperty("form").GetString());
+        }
+
+        var replies = Section("leasedReplies");
+        Assert.Contains(replies, x => HasMember(x.GetProperty("value"), "record") && HeadsOf(x).Length == 2);
+        Assert.Contains(replies, x => HasMember(x.GetProperty("value"), "tuple"));
+        // A tuple's equal elements are each written in full: no library chains tuple elements.
+        Assert.Equal(4, Entry("leasedReplies", "tuple-three-equal-inline-tensors-and-a-head")
+            .GetProperty("value").GetProperty("tuple").GetProperty("elements").GetArrayLength());
+
+        var reads = Section("leaseReads");
+        var ended = reads.Where(x => x.GetProperty("kind").GetString() == "ended").ToArray();
+        Assert.Contains(ended, x => x.GetProperty("from").GetString() == "owner" && x.GetProperty("code").ValueKind != JsonValueKind.Null);
+        Assert.Contains(ended, x => x.GetProperty("from").GetString() == "holder" && x.GetProperty("code").ValueKind == JsonValueKind.Null);
+        Assert.True(reads.Count(x => x.GetProperty("kind").GetString() == "read") >= 5);
+
+        var choices = Section("leaseChoices");
+        Assert.Contains(choices, x => x.GetProperty("leased").EnumerateArray().Count(l => l.GetBoolean()) > 1);
+        Assert.Contains(choices, x => x.GetProperty("limits").GetProperty("inlineTensorLimit").GetInt64() > 0);
+
+        // headRejects/as-an-argument moved to leaseRejects, its bytes ending in the Null of Leases.
+        Assert.DoesNotContain(Section("headRejects"), x => x.GetProperty("name").GetString() == "as-an-argument");
+        var moved = Entry("leaseRejects", "head-with-leases-null");
+        Assert.Equal("6005000000" + "4a14" + "0807" + "0800" + "4a0d" + "880b490a020200000003000000" + "00",
+            moved.GetProperty("packet").GetString());
+        Assert.Equal(LeaseErrors.LeasesNull(1), moved.GetProperty("error").GetString());
+
+        var rejects = Section("leaseRejects");
+        foreach (var message in new[] { "InvokeFunction", "Completed", "Chunk", "EventOccurred", "Leased" })
+            Assert.Contains(rejects, x => x.GetProperty("message").GetString() == message);
+        Assert.Contains(rejects, x => x.GetProperty("message").GetString() == "Leased"
+            && x.GetProperty("answers").ValueKind == JsonValueKind.String && x.GetProperty("answers").GetString() == "GetPropertyRegion");
+        Assert.Contains(rejects, x => x.GetProperty("answers").ValueKind == JsonValueKind.String
+            && x.GetProperty("answers").GetString() == "GetLeaseRegion");
+
+        var outcomes = Section("leaseScripts").Select(x => x.GetProperty("expect")).ToArray();
+        foreach (var code in new[] { ExceptionCode.LeaseNotFound, ExceptionCode.TransferFailed, ExceptionCode.ParserLimitExceeded })
+            Assert.Contains(outcomes, o => o.GetProperty("kind").GetString() == "error" && o.GetProperty("code").GetInt32() == (int)code);
+        foreach (var kind in new[] { "reply", "ownTensor", "ignored" })
+            Assert.Contains(outcomes, o => o.GetProperty("kind").GetString() == kind);
+        Assert.True(outcomes.Length >= 10);
+
+        // chunkPlans: entries whose encrypted record limit is below the packet limit.
+        Assert.Contains(Section("chunkPlans"), x => x.GetProperty("limits").ValueKind == JsonValueKind.Object
+            && x.GetProperty("limits").GetProperty("encrypted").GetBoolean()
+            && x.GetProperty("limits").GetProperty("localEncryptedRecord").GetUInt32() is var record && record > 0
+            && record < x.GetProperty("limits").GetProperty("localPacket").GetUInt32());
+
+        // The examples of the document.
+        Assert.Matches("00$", Entry("leasedCalls", "inline-argument").GetProperty("packet").GetString()!);
+        Assert.Equal("6709000000" + "4a0f" + "0801" + "880448080000" + "c805850001" + "0004",
+            Entry("leaseReads", "doc-first-chunk").GetProperty("request").GetString());
+        Assert.Equal("6005000000" + "4a18" + "0807" + "0800" + "4a0d" + "880b490a02" + "0008000000040000" + "8803480802",
+            Entry("leasedCalls", "doc-example").GetProperty("packet").GetString());
+        Assert.Equal("a305000000" + "4a12" + "880b490a02" + "0010000000040000" + "8803480801",
+            Entry("leasedReplies", "doc-example").GetProperty("packet").GetString());
+        Assert.Equal("6709000000" + "4a0c" + "0801" + "880448080000" + "c8020203",
+            Entry("leaseReads", "doc-float32-whole").GetProperty("request").GetString());
+        Assert.Equal("2c4a06880348080100", Entry("leaseReads", "doc-released-by-the-holder").GetProperty("packet").GetString());
+        Assert.Equal("2c4a0788034808010825", Entry("leaseReads", "doc-ended-by-the-owner").GetProperty("packet").GetString());
+
+        // The reply of a lease read is that of a property read at age 0.
+        Assert.Equal(Entry("regionReads", "float32-whole").GetProperty("reply").GetString(),
+            Entry("leaseReads", "doc-float32-whole").GetProperty("reply").GetString()![10..]);
+    }
+
+    [Fact]
+    public void LeaseRecords_AreTheTypeDefsTheVectorsName()
+    {
+        var records = Fixture.GetProperty("leasedCalls").EnumerateArray()
+            .Concat(Fixture.GetProperty("leasedReplies").EnumerateArray())
+            .SelectMany(x => x.GetProperty("records").EnumerateArray())
+            .ToList();
+
+        Assert.NotEmpty(records);
+
+        foreach (var record in records)
+        {
+            var typeDefId = record.GetProperty("typeDefId").GetInt32();
+            Assert.Equal(record.GetProperty("name").GetString(), LeaseRecords[typeDefId].Name);
+
+            var typeDef = LeaseTypeDef(typeDefId);
+            Assert.Equal((ulong)typeDefId, typeDef.Id);
+            var fields = record.GetProperty("fields").EnumerateArray().ToArray();
+            Assert.Equal(fields.Length, typeDef.Properties.Length);
+
+            for (var i = 0; i < fields.Length; i++)
+            {
+                Assert.EndsWith(fields[i].GetProperty("name").GetString()!, typeDef.Properties[i].Name, StringComparison.OrdinalIgnoreCase);
+                Assert.Equal(fields[i].GetProperty("type").GetString(), Hex(typeDef.Properties[i].ValueType.Compose(null!)));
+            }
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "leasedCalls")]
+    public async Task LeasedCall(string name)
+    {
+        var entry = Entry("leasedCalls", name);
+        var request = Enum.Parse<EpPacketRequest>(entry.GetProperty("request").GetString()!);
+        var callbackId = entry.GetProperty("callbackId").GetUInt32();
+        var senderParity = SenderParity(entry);
+        var form = entry.GetProperty("form").GetString();
+
+        object arguments;
+        if (form == "list")
+        {
+            arguments = entry.GetProperty("arguments").EnumerateArray()
+                .Select(x => LeaseArgument(x.GetProperty("value"))).ToArray();
+        }
+        else
+        {
+            var map = new Map<byte, object>();
+            foreach (var argument in entry.GetProperty("arguments").EnumerateArray())
+                map.Add((byte)argument.GetProperty("index").GetInt32(), LeaseArgument(argument.GetProperty("value")));
+            arguments = map;
+        }
+
+        // The sender.
+        var composed = Leases.ComposeCallRequest(CallTarget(entry), arguments, ComposeOptions(senderParity));
+        Assert.Equal(entry.GetProperty("packet").GetString(),
+            Hex(Packet((byte)(0x60 | (byte)request), callbackId, composed.Value)));
+        Assert.Equal(Ids(entry), composed.Leases);
+
+        // The receiver.
+        var data = Bytes(entry, "packet");
+        var packet = ExpectPacket(data, EpPacketMethod.Request);
+        Assert.Equal(request, packet.Request);
+        Assert.Equal(callbackId, packet.CallbackId);
+
+        var read = await Read(Leases.ReadCallRequest(data, 5, (uint)data.Length, Leases.CallTargetCount(request),
+            ReadOptions(senderParity)));
+
+        var target = CallTarget(entry);
+        Assert.Equal(target.Length, read.Target.Length);
+        for (var i = 0; i < target.Length; i++)
+            Assert.Equal(target[i] is string ? target[i] : Convert.ToUInt64(target[i]),
+                read.Target[i] is string ? read.Target[i] : Convert.ToUInt64(read.Target[i]));
+
+        Assert.Equal(form == "list" ? CallArgumentsForm.List : CallArgumentsForm.Map, read.Form);
+
+        var expected = entry.GetProperty("arguments").EnumerateArray().ToArray();
+        var actual = read.Arguments is object[] list
+            ? list.Select((value, index) => (Index: index, Value: (object?)value)).ToArray()
+            : ((Map<byte, object>)read.Arguments).Select(x => (Index: (int)x.Key, Value: (object?)x.Value)).ToArray();
+
+        Assert.Equal(expected.Length, actual.Length);
+        for (var i = 0; i < expected.Length; i++)
+        {
+            Assert.Equal(expected[i].GetProperty("index").GetInt32(), actual[i].Index);
+            AssertLeaseValue(expected[i].GetProperty("value"), actual[i].Value);
+        }
+
+        AssertHeads(entry.GetProperty("heads"), read.Leases);
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "leasedReplies")]
+    public async Task LeasedReply(string name)
+    {
+        var entry = Entry("leasedReplies", name);
+        var callbackId = entry.GetProperty("callbackId").GetUInt32();
+        var senderParity = SenderParity(entry);
+
+        var composed = Leases.ComposeLeasedReply(LeaseArgument(entry.GetProperty("value")), ComposeOptions(senderParity));
+        Assert.Equal(entry.GetProperty("packet").GetString(),
+            Hex(Packet((byte)(0x80 | 0x20 | (byte)EpPacketReply.Leased), callbackId, composed.Value)));
+        Assert.Equal(Ids(entry), composed.Leases);
+
+        var data = Bytes(entry, "packet");
+        var packet = ExpectPacket(data, EpPacketMethod.Reply);
+        Assert.Equal(EpPacketReply.Leased, packet.Reply);
+        Assert.Equal(callbackId, packet.CallbackId);
+
+        var read = await Read(Leases.ReadLeasedReply(data, 5, (uint)data.Length, ReadOptions(senderParity)));
+        AssertLeaseValue(entry.GetProperty("value"), read.Value);
+        AssertHeads(entry.GetProperty("heads"), read.Leases);
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "leaseReads")]
+    public void LeaseRead(string name)
+    {
+        var entry = Entry("leaseReads", name);
+
+        if (entry.GetProperty("kind").GetString() == "ended")
+        {
+            var code = entry.GetProperty("code").ValueKind == JsonValueKind.Null
+                ? (ushort?)null
+                : (ushort)entry.GetProperty("code").GetInt32();
+
+            var packet = Packet((byte)(0x20 | (byte)EpPacketNotification.LeaseEnded), null,
+                Leases.ComposeLeaseEnded(Ids(entry), code));
+            Assert.Equal(entry.GetProperty("packet").GetString(), Hex(packet));
+
+            var data = Bytes(entry, "packet");
+            Assert.Equal(EpPacketNotification.LeaseEnded, ExpectPacket(data, EpPacketMethod.Notification).Notification);
+
+            var ended = Leases.ReadLeaseEnded(data, 1, (uint)data.Length, LeaseWarehouse);
+            Assert.Equal(Ids(entry), ended.Leases);
+            Assert.Equal(code, ended.Code);
+            return;
+        }
+
+        var leaseId = entry.GetProperty("leaseId").GetUInt32();
+        var callbackId = entry.GetProperty("callbackId").GetUInt32();
+        var offset = Numbers(entry, "offset");
+        var size = Numbers(entry, "size");
+
+        var request = Packet((byte)(0x60 | (byte)EpPacketRequest.GetLeaseRegion), callbackId,
+            Leases.ComposeLeaseRegionRequest(leaseId, offset, size));
+        Assert.Equal(entry.GetProperty("request").GetString(), Hex(request));
+
+        var asked = Bytes(entry, "request");
+        var packetRead = ExpectPacket(asked, EpPacketMethod.Request);
+        Assert.Equal(EpPacketRequest.GetLeaseRegion, packetRead.Request);
+        Assert.Equal(callbackId, packetRead.CallbackId);
+
+        var read = Leases.ReadLeaseRegionRequest(asked, 5, LeaseWarehouse);
+        Assert.Equal(leaseId, read.LeaseId);
+        Assert.Equal(offset, read.Offset);
+        Assert.Equal(size, read.Size);
+
+        if (entry.GetProperty("reply").ValueKind == JsonValueKind.Null)
+            return;
+
+        var whole = Tensor.FromBytes(Dtype(entry), Numbers(entry, "shape"), Bytes(entry, "whole"));
+        var region = whole.CopyRegion(offset, size);
+        var reply = Packet((byte)(0x80 | 0x20 | (byte)EpPacketReply.Completed), callbackId,
+            Leases.ComposeRegionReply(0, region));
+        Assert.Equal(entry.GetProperty("reply").GetString(), Hex(reply));
+
+        var answer = Bytes(entry, "reply");
+        var (_, value) = Codec.ParseSync(answer, 5, LeaseWarehouse);
+        var (age, tensor) = Leases.ReadRegionReply(value);
+        Assert.Equal(0UL, age);
+        Assert.Equal(Dtype(entry), tensor.ElementType);
+        Assert.Equal(size, tensor.Shape.ToArray());
+        Assert.Equal(entry.GetProperty("region").GetString(), Hex(ElementsOf(tensor)));
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "leaseChoices")]
+    public void LeaseChoice(string name)
+    {
+        var entry = Entry("leaseChoices", name);
+        var limits = entry.GetProperty("limits");
+
+        var leased = Leases.ChooseLeases(
+            entry.GetProperty("byteLengths").EnumerateArray().Select(x => x.GetInt64()).ToArray(),
+            new LeaseChoiceLimits
+            {
+                MaximumAllocationSize = limits.GetProperty("maximumAllocationSize").GetUInt64(),
+                MaximumPacketSize = limits.GetProperty("maximumPacketSize").GetUInt64(),
+                InlineTensorLimit = limits.GetProperty("inlineTensorLimit").GetInt64(),
+                AlreadyInline = limits.GetProperty("alreadyInline").GetInt64(),
+            });
+
+        Assert.Equal(entry.GetProperty("leased").EnumerateArray().Select(x => x.GetBoolean()), leased);
+    }
+
+    // Where the vector leaves the text to each library, this one's own refusal is pinned, so a
+    // parse that breaks for another reason is not taken for the refusal: a head is a descriptor
+    // with no content, which no reader outside positions 5 to 8 accepts.
+    static readonly System.Text.RegularExpressions.Regex HeadWithoutContent =
+        new(@"requires \d+ content bytes; none follow the descriptor\.");
+
+    [Theory]
+    [MemberData(nameof(Names), "leaseRejects")]
+    public async Task LeaseReject(string name)
+    {
+        var entry = Entry("leaseRejects", name);
+        var data = Bytes(entry, "packet");
+        var message = entry.GetProperty("message").GetString()!;
+        var senderParity = SenderParity(entry);
+        var error = entry.GetProperty("error").ValueKind == JsonValueKind.Null ? null : entry.GetProperty("error").GetString();
+        EpPacketRequest? answers = entry.GetProperty("answers").ValueKind == JsonValueKind.Null
+            ? null
+            : Enum.Parse<EpPacketRequest>(entry.GetProperty("answers").GetString()!);
+
+        if (message == "Leased" && error == null && answers != null && !Leases.IsLeasedAnswerable(answers.Value))
+        {
+            // The value reads; what is refused is the reply itself, which answers no call.
+            Assert.NotNull(await Read(Leases.ReadLeasedReply(data, 5, (uint)data.Length, ReadOptions(senderParity))));
+            return;
+        }
+
+        Exception failure;
+        if (Enum.TryParse<EpPacketRequest>(message, out var request))
+            failure = await FailureOf(async () => await Read(Leases.ReadCallRequest(
+                data, 5, (uint)data.Length, Leases.CallTargetCount(request), ReadOptions(senderParity))));
+        else if (message == "Leased")
+            failure = await FailureOf(async () => await Read(Leases.ReadLeasedReply(
+                data, 5, (uint)data.Length, ReadOptions(senderParity))));
+        else
+            failure = await FailureOf(() =>
+            {
+                Codec.ParseSync(data, message == "EventOccurred" ? 1u : 5u, LeaseWarehouse);
+                return Task.CompletedTask;
+            });
+
+        Assert.IsNotType<ParserLimitException>(failure);
+
+        if (error != null)
+            Assert.Equal(error, failure.Message);
+        else
+            Assert.Matches(HeadWithoutContent, failure.Message);
+    }
+
+    // The packets of each script are read as the messages they are; the outcome is the
+    // connection's.
+    [Theory]
+    [MemberData(nameof(Names), "leaseScripts")]
+    public async Task LeaseScript(string name)
+    {
+        var entry = Entry("leaseScripts", name);
+        var opened = entry.GetProperty("opened").GetBoolean();
+        byte[] last = Array.Empty<byte>();
+
+        foreach (var step in entry.GetProperty("steps").EnumerateArray())
+        {
+            var data = Bytes(step, "packet");
+            var packet = new EpPacket(LeaseWarehouse);
+            Assert.Equal(data.Length, packet.Parse(data, 0, (uint)data.Length));
+
+            // The side that sent it: this one or its peer.
+            var senderParity = Leases.ParityOfSide(step.GetProperty("from").GetString() == "self" ? opened : !opened);
+
+            if (packet.Method == EpPacketMethod.Request && packet.Request == EpPacketRequest.GetLeaseRegion)
+                Leases.ReadLeaseRegionRequest(data, 5, LeaseWarehouse);
+            else if (packet.Method == EpPacketMethod.Notification)
+                Leases.ReadLeaseEnded(data, 1, (uint)data.Length, LeaseWarehouse);
+            else if (packet.Method == EpPacketMethod.Request)
+                await Read(Leases.ReadCallRequest(data, 5, (uint)data.Length, Leases.CallTargetCount(packet.Request),
+                    ReadOptions(senderParity)));
+            else if (packet.Method == EpPacketMethod.Reply && packet.Reply == EpPacketReply.Leased)
+                await Read(Leases.ReadLeasedReply(data, 5, (uint)data.Length, ReadOptions(senderParity)));
+
+            last = data;
+        }
+
+        var outcome = entry.GetProperty("expect");
+        var kind = outcome.GetProperty("kind").GetString();
+
+        if (kind == "error" && outcome.GetProperty("code").GetInt32() == (int)ExceptionCode.LeaseNotFound)
+        {
+            var read = Leases.ReadLeaseRegionRequest(last, 5, LeaseWarehouse);
+            Assert.Equal(outcome.GetProperty("message").GetString(), LeaseErrors.LeaseNotFound(read.LeaseId));
+        }
+        else if (kind == "error" && name == "region-outside-the-shape")
+        {
+            var lease = entry.GetProperty("leases")[0];
+            var read = Leases.ReadLeaseRegionRequest(last, 5, LeaseWarehouse);
+            Assert.Equal(outcome.GetProperty("message").GetString(),
+                LeaseErrors.LeaseRegion(read.LeaseId, HeadOf(lease), read.Offset, read.Size));
+        }
+        else if (kind == "reply")
+        {
+            var reply = Bytes(outcome, "packet");
+            var packet = ExpectPacket(reply, EpPacketMethod.Reply);
+            Assert.Equal(EpPacketReply.Completed, packet.Reply);
+        }
+    }
+
+    // ---- runs of one type in a call value -----------------------------------------------------
+
+    // The composers write the second and later values of a run of one type as continuations of
+    // the first; the reader resolves each before the next one takes its type. The fixture's
+    // continuations-* calls pin the bytes of such runs; these cover the other kinds of value.
+    public static IEnumerable<object[]> Runs()
+    {
+        yield return new object[] { "lists" };
+        yield return new object[] { "arrays" };
+        yield return new object[] { "tensors" };
+        yield return new object[] { "records" };
+        yield return new object[] { "tuples" };
+    }
+
+    static object[] RunOf(string kind) => kind switch
+    {
+        "lists" => new object[] { new List<int> { 1, 2 }, new List<int> { 3 }, new List<int> { 4, 5 }, new List<int> { 6 } },
+        "arrays" => new object[] { new[] { 1, 2 }, new[] { 3 }, new[] { 4, 5 } },
+        "tensors" => Enumerable.Range(0, 4)
+            .Select(i => (object)new Tensor<float>(Enumerable.Range(i * 6, 6).Select(x => (float)x).ToArray(), new[] { 2, 3 }))
+            .ToArray(),
+        "records" => new object[]
+        {
+            new LeasedOuter { Inner = "a", Step = "1" },
+            new LeasedOuter { Inner = "b", Step = "2" },
+            new LeasedOuter { Inner = "c", Step = "3" },
+        },
+        "tuples" => new object[] { ("a", 1), ("b", 2), ("c", 3) },
+        _ => throw new ArgumentException(kind),
+    };
+
+    static string Shown(object? value) => value switch
+    {
+        null => "null",
+        string text => text,
+        Tensor tensor => string.Join(",", ((Tensor<float>)tensor).ToArray()),
+        LeasedOuter outer => $"{outer.Inner}/{outer.Step}",
+        Esiur.Data.Record record => $"{record["inner"]}/{record["step"]}",
+        System.Collections.IEnumerable items => "[" + string.Join(",", items.Cast<object>().Select(Shown)) + "]",
+        System.Runtime.CompilerServices.ITuple tuple
+            => "(" + string.Join(",", Enumerable.Range(0, tuple.Length).Select(i => Shown(tuple[i]))) + ")",
+        _ => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)!,
+    };
+
+    [Theory]
+    [MemberData(nameof(Runs))]
+    public async Task ARunOfThreeOrMoreArgumentsOfOneType_IsRead_InTheListAndTheMapForm(string kind)
+    {
+        var run = RunOf(kind);
+        var expected = run.Select(Shown).ToArray();
+
+        var list = Leases.ComposeCallRequest(new object[] { 7u, (ushort)0 }, run, ComposeOptions(LeaseParity.Even)).Value;
+        var read = await Read(Leases.ReadCallRequest(list, 0, (uint)list.Length, 2, ReadOptions(LeaseParity.Even)));
+        Assert.Equal(CallArgumentsForm.List, read.Form);
+        Assert.Equal(expected, ((object[])read.Arguments).Select(Shown).ToArray());
+
+        var indexed = new Map<byte, object>();
+        for (var i = 0; i < run.Length; i++)
+            indexed.Add((byte)i, run[i]);
+
+        var map = Leases.ComposeCallRequest(new object[] { 7u, (ushort)0 }, indexed, ComposeOptions(LeaseParity.Even)).Value;
+        read = await Read(Leases.ReadCallRequest(map, 0, (uint)map.Length, 2, ReadOptions(LeaseParity.Even)));
+        Assert.Equal(CallArgumentsForm.Map, read.Form);
+        Assert.Equal(expected, ((Map<byte, object>)read.Arguments).Values.Select(Shown).ToArray());
+    }
+
+    [Fact]
+    public async Task ARunOfOneTypeAfterAHead_AndAroundOne_IsRead()
+    {
+        var head = new LeaseRef(2, new TensorHead(TruIdentifier.Float32, 2048, 1024));
+        var arguments = new object[] { new List<int> { 1 }, new List<int> { 2 }, new List<int> { 3 }, head,
+            new List<int> { 4 }, new List<int> { 5 }, new List<int> { 6 } };
+
+        var composed = Leases.ComposeCallRequest(new object[] { 7u, (ushort)0 }, arguments, ComposeOptions(LeaseParity.Even));
+        Assert.Equal(new uint[] { 2 }, composed.Leases);
+
+        var read = await Read(Leases.ReadCallRequest(composed.Value, 0, (uint)composed.Value.Length, 2,
+            ReadOptions(LeaseParity.Even)));
+        var values = (object[])read.Arguments;
+
+        Assert.Equal(new[] { "[1]", "[2]", "[3]" }, values.Take(3).Select(Shown).ToArray());
+        Assert.Equal(head.Head.ToString(), Assert.IsType<LeaseRef>(values[3]).Head.ToString());
+        Assert.Equal(new[] { "[4]", "[5]", "[6]" }, values.Skip(4).Select(Shown).ToArray());
     }
 }

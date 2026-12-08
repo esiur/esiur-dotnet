@@ -106,6 +106,7 @@ public class TensorTypeTests
     [InlineData(TruIdentifier.UInt16, 2)]
     [InlineData(TruIdentifier.Int16, 2)]
     [InlineData(TruIdentifier.Float16, 2)]
+    [InlineData(TruIdentifier.BFloat16, 2)]
     [InlineData(TruIdentifier.UInt32, 4)]
     [InlineData(TruIdentifier.Int32, 4)]
     [InlineData(TruIdentifier.Float32, 4)]
@@ -132,6 +133,8 @@ public class TensorTypeTests
     [InlineData("490a", "truncated")]             // no rank
     [InlineData("490a0204000000", "truncated")]   // one size missing
     [InlineData("18", "Float16")]                 // Float16 outside a tensor
+    [InlineData("19", "BFloat16")]                // BFloat16 outside a tensor
+    [InlineData("4819", "BFloat16")]              // a list of BFloat16
     public void Descriptor_RejectsMalformedInput(string hex, string reason)
     {
         var bytes = Convert.FromHexString(hex);
@@ -422,6 +425,128 @@ public class TensorTypeTests
             float actual = Float16.FromBits((ushort)bits);
             Assert.Equal(BitConverter.SingleToUInt32Bits(expected), BitConverter.SingleToUInt32Bits(actual));
         }
+    }
+
+    // ---- BFloat16 -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(0f, 0x0000)]
+    [InlineData(1f, 0x3F80)]
+    [InlineData(-2f, 0xC000)]
+    [InlineData(0.5f, 0x3F00)]
+    [InlineData(3.3895314e38f, 0x7F7F)]           // largest finite, (2 - 2^-7) * 2^127
+    [InlineData(3.4028235e38f, 0x7F80)]           // float.MaxValue is above the midpoint: infinity
+    [InlineData(1.1754944e-38f, 0x0080)]          // smallest normal, 2^-126
+    [InlineData(9.18355e-41f, 0x0001)]            // smallest subnormal, 2^-133
+    [InlineData(1.00390625f, 0x3F80)]             // 1 + 2^-8 is a tie; even is 1
+    [InlineData(1.01171875f, 0x3F82)]             // 1 + 3 * 2^-8 is a tie; even is 1 + 2^-6
+    [InlineData(1.0039064f, 0x3F81)]              // the single just above the first tie
+    [InlineData(float.PositiveInfinity, 0x7F80)]
+    [InlineData(float.NegativeInfinity, 0xFF80)]
+    public void BFloat16_ConvertsWithRoundToNearestEven(float value, int bits)
+    {
+        Assert.Equal((ushort)bits, ((BFloat16)value).Bits);
+    }
+
+    [Theory]
+    [InlineData(1.00390625, 0x3F80)]              // the tie itself
+    [InlineData(1.0039062500000002, 0x3F81)]      // above the tie by less than a single can tell
+    [InlineData(1.0039062499999998, 0x3F80)]
+    [InlineData(3.39617752923046e38, 0x7F80)]     // 2^128 - 2^119, halfway to 2^128: infinity
+    [InlineData(3.3961775292304597e38, 0x7F7F)]   // the double below it
+    [InlineData(-1e300, 0xFF80)]
+    [InlineData(1e-300, 0x0000)]
+    [InlineData(-1e-300, 0x8000)]
+    public void BFloat16_FromDouble_RoundsOnce(double value, int bits)
+    {
+        Assert.Equal((ushort)bits, ((BFloat16)value).Bits);
+    }
+
+    [Fact]
+    public void BFloat16_NegativeZeroAndNaNSurvive()
+    {
+        Assert.Equal((ushort)0x8000, ((BFloat16)(-0f)).Bits);
+        Assert.True(((BFloat16)float.NaN).IsNaN);
+        Assert.True(float.IsNaN(BFloat16.NaN));
+
+        // The sign and the top seven bits of the payload are kept.
+        Assert.Equal((ushort)0xFFC1, ((BFloat16)BitConverter.UInt32BitsToSingle(0xFFC12345)).Bits);
+
+        // A NaN whose payload sits only in the low bits must stay a NaN, not become infinity. (The
+        // runtime may quiet the signalling NaN on the way in, so only NaN-ness is checked.)
+        var lowPayload = BitConverter.UInt32BitsToSingle(0x7F800001);
+        Assert.True(((BFloat16)lowPayload).IsNaN);
+    }
+
+    [Theory]
+    [InlineData(0x7FF8000000000000UL, 0x7FC0)]
+    [InlineData(0xFFFA000000000000UL, 0xFFD0)]     // sign and the top seven fraction bits
+    [InlineData(0x7FF4000000000000UL, 0x7FA0)]     // a signalling NaN is not quieted
+    [InlineData(0x7FF0000000000001UL, 0x7F81)]     // top seven bits zero: the lowest is set
+    public void BFloat16_FromDouble_KeepsTheNaNPayload(ulong bits, int expected)
+    {
+        Assert.Equal((ushort)expected, ((BFloat16)BitConverter.Int64BitsToDouble((long)bits)).Bits);
+    }
+
+    [Fact]
+    public void BFloat16_ListOfTheOtherHalfTypeCastsThroughFloat()
+    {
+        var toBrain = (Tensor<BFloat16>)RuntimeCaster.Cast(new List<object> { (Float16)1.5f, 2.0 }, typeof(Tensor<BFloat16>))!;
+        Assert.Equal(new[] { (BFloat16)1.5f, (BFloat16)2f }, toBrain.Span.ToArray());
+
+        var toHalf = (Tensor<Float16>)RuntimeCaster.Cast(new List<object> { (BFloat16)1.5f }, typeof(Tensor<Float16>))!;
+        Assert.Equal((Float16)1.5f, toHalf.Span[0]);
+    }
+
+    [Fact]
+    public void BFloat16_EveryBitPatternSurvivesTheTripThroughSingle()
+    {
+        for (var bits = 0; bits <= ushort.MaxValue; bits++)
+        {
+            var brain = BFloat16.FromBits((ushort)bits);
+            float single = brain;
+            Assert.Equal((uint)bits << 16, BitConverter.SingleToUInt32Bits(single));
+            Assert.Equal((ushort)bits, ((BFloat16)single).Bits);
+        }
+    }
+
+    [Fact]
+    public void BFloat16_IsTheNearestValueTiesToEven()
+    {
+        var random = new Random(19);
+
+        for (var i = 0; i < 200_000; i++)
+        {
+            var bits = (uint)random.Next(int.MinValue, int.MaxValue);
+            var single = BitConverter.UInt32BitsToSingle(bits);
+            if (float.IsNaN(single) || float.IsInfinity(single))
+                continue;
+
+            // The two neighbours, as doubles, where the distances are exact.
+            var below = (ushort)(bits >> 16);
+            var above = (ushort)(below + 1);
+            double low = BFloat16.FromBits(below), high = BFloat16.FromBits(above);
+            var toLow = Math.Abs(single - low);
+            var toHigh = Math.Abs(high - single);
+            var expected = toLow < toHigh || (toLow == toHigh && (below & 1) == 0) ? below : above;
+
+            Assert.Equal(expected, ((BFloat16)single).Bits);
+        }
+    }
+
+    [Fact]
+    public void BFloat16_TensorRoundTrip()
+    {
+        var tensor = new Tensor<BFloat16>(new[]
+        {
+            (BFloat16)1f, (BFloat16)(-2f), BFloat16.FromBits(0x7FC1), BFloat16.FromBits(0x0001),
+        }, 4);
+
+        Assert.Equal(TruIdentifier.BFloat16, tensor.ElementType);
+        Assert.Equal("80-3F-00-C0-C1-7F-01-00", BitConverter.ToString(tensor.Compose()[^8..]));
+
+        var back = (Tensor<BFloat16>)Tensor.Parse(tensor.Compose());
+        Assert.Equal(tensor.Span.ToArray(), back.Span.ToArray());
     }
 
     // ---- packed float lists ---------------------------------------------------------------

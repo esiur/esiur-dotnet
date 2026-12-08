@@ -45,10 +45,28 @@ and a journal query is answered with an error by a node that has no journal.
 
 ### Baseline
 
-Everything else in version 2 is baseline and needs no feature: tensors, packed float lists,
-`PropertyRegionModified`, tensor heads, `GetPropertyRegion`, `SetPropertyRegion`, and the requests
-every library answers. A request outside the baseline that has no feature number is probed: the
-answer `NotSupported` or `NotImplemented` means the peer does not have it.
+Everything else in version 2 is baseline and needs no feature: tensors (with the `BFloat16`
+element of `tensor-bfloat16.md`), packed float lists, `PropertyRegionModified`, tensor heads,
+`GetPropertyRegion`, `SetPropertyRegion`, the leased arguments and results of
+`tensor-arguments.md`, and the requests every library answers. A request outside the baseline that
+has no feature number is probed: the answer `NotSupported` or `NotImplemented` means the peer does
+not have it.
+
+The leases of `tensor-arguments.md` put these items in the baseline:
+
+- **Call requests.** `InvokeFunction` is `[ResourceId, Index, Arguments, Leases]`, `StaticCall`
+  `[TypeId, Index, Arguments, Leases]` and `ProcedureCall` `[Name, Arguments, Leases]`.
+  `Arguments` is a positional `List` or a `TypedMap<UInt8, Dynamic>` keyed by argument index; a
+  bare value or a dynamic `Map` is answered `ParseError` ("The arguments must be a list or an
+  indexed map."). `Leases` is always present: a `TypedList<UInt32>` with one lease id per head in
+  `Arguments`, in byte order, or `Null` when there is no head. A call request therefore ends in an
+  item of its own and stays appendable.
+- **Reply `Leased` (0x3)**, `[Value, Leases]`: an ending reply to a call whose result holds a head.
+- **Request `GetLeaseRegion` (0x7)**, `[LeaseId, Offset, Size]`, answered as `GetPropertyRegion`
+  is, with `[Age, Value]` and an age of 0.
+- **Notification `LeaseEnded` (0xC)**, `[Leases, Code]`: leases ended by their owner or released
+  by their holder.
+- **Exception codes** 48 `LeaseNotFound` and 49 `TransferFailed`, both Management errors.
 
 ## What a peer does with what it does not know
 
@@ -59,6 +77,7 @@ answer `NotSupported` or `NotImplemented` means the peer does not have it.
 | Unknown request code | Answered with the Management error `NotSupported`, whether or not it carries a value. A request a library knows and does not implement is answered `NotSupported` or `NotImplemented`. |
 | Unknown reply code | The request it answers fails locally with `NotSupported` ("Reply 0xNN is not supported."). It never stays pending. |
 | Request with too few arguments, or arguments that cannot be read | Answered with the Management error `ParseError`. Every request is answered. |
+| Call request with an inline argument tensor above the receiver's allocation limit | Answered with the Management error `ParserLimitExceeded`, not `ParseError`. |
 | More arguments, reply items or notification items than the reader knows | The extra items are ignored. |
 | Property or event notification whose *value* cannot be decoded | The notification is dropped and the connection stays open. For a property the copy is no longer trusted and is resynchronized. A value that passes a parser limit still closes the connection. |
 | Notification for an index the type does not have | Dropped. |
@@ -73,8 +92,15 @@ What the rules do not cover:
 - The first attach is strict: a property value that cannot be decoded fails the attach.
 - Taking a property whole again helps only when the state can be decoded. While the node still
   holds a value the proxy cannot decode, the proxy keeps its last value.
-- A tensor head where a head is not allowed (an event argument, or nested in a value) is a value
-  that cannot be decoded, and is treated as one.
+- A tensor head is allowed in eight positions: the four property positions of `tensor-large.md`
+  (a property value in an attach or reattach reply, the value of `PropertyModified` and of
+  `PropertyRegionModified`), an argument of a call request, the value of a `Leased` reply, and a
+  field or element of a record or tuple that is such an argument or value. Anywhere else (an event
+  argument, a list item or map value, a field two records deep, the value of `Completed` or
+  `Chunk`, and the `Value` of a region reply to `GetPropertyRegion` or `GetLeaseRegion`, which is
+  reserved for a later bulk-stream feature) it is a value that cannot be decoded, and is treated as
+  one: a request is answered `ParseError`, a reply fails its request with `ParseError`, a
+  notification is dropped. It never closes the connection.
 
 ## What a sender may do
 
@@ -111,7 +137,7 @@ Nothing here is implemented. The values are set aside so that later additions do
 
 | Range | For |
 |---|---|
-| TRU `0x19`–`0x1F` | New numeric element types (complex, bfloat16, quantized). |
+| TRU `0x1A`–`0x1F` | New numeric element types (complex, quantized). `0x19` is `BFloat16`, assigned by `tensor-bfloat16.md`. |
 | TRU `0x4A`–`0x4F` | Other tensor forms (compressed content, sparse). |
 | Tensor element bit 7, rank 9–254 | Rejected by every library today; reserved for an extended descriptor. |
 
@@ -126,5 +152,9 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 |---|---|---|---|---|
 | `Reattach`, `ReattachRegions`, `Journal` | yes | yes | no | no |
 | `KeepAlive` (answers) | yes | yes | yes | yes |
+| `BFloat16` tensor elements (baseline) | yes | yes | yes | yes |
+| Leased arguments and results, `GetLeaseRegion`, `LeaseEnded` (baseline) | yes | yes | yes | yes |
+| Forwards leases as a relay | yes | yes | no relay | no relay |
+| Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
 | Sends `KeepAlive` | no (timer not started) | no | no | no |
 | Attaches again when the node does not list `Reattach` | yes | yes | always | always |

@@ -226,6 +226,7 @@ internal static class TensorCaster
         TruIdentifier.Int64 => Build<long>(list, options),
         TruIdentifier.Float64 => Build<double>(list, options),
         TruIdentifier.Float16 => Build<Float16>(list, options),
+        TruIdentifier.BFloat16 => Build<BFloat16>(list, options),
         _ => throw new InvalidCastException($"{element} is not a tensor element type."),
     };
 
@@ -268,12 +269,18 @@ internal static class TensorCaster
 
     static object ConvertElement(object item, Type elementType, RuntimeCastOptions options)
     {
-        // Float16 is not one of the caster's numeric types: it goes through the nearest wider one.
+        // Float16 and BFloat16 are not among the caster's numeric types: an item of either is
+        // widened to float first, and either target goes through the nearest wider type.
+        if (item is Float16 half)
+            item = (float)half;
+        else if (item is BFloat16 brain)
+            item = (float)brain;
+
         if (elementType == typeof(Float16))
             return (Float16)(double)RuntimeCaster.Cast(item, typeof(double), options)!;
 
-        if (item is Float16 half)
-            item = (float)half;
+        if (elementType == typeof(BFloat16))
+            return (BFloat16)(double)RuntimeCaster.Cast(item, typeof(double), options)!;
 
         return RuntimeCaster.Cast(item, elementType, options)!;
     }
