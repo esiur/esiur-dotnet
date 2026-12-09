@@ -619,6 +619,16 @@ A ragged property follows `tensor-large.md` with the values tensor in place of t
   connection, in every library: region notifications of the property are not sent to that
   connection while it is unfit, and the next whole value of the property, or a new attach, which
   sends every value whole, ends it.
+* **A lost attachment.** A proxy whose node has no reattach asks for the whole state by detaching
+  and attaching again (`tensor-type.md`, "Region updates"). When the node answers that attach with
+  an error, of rule 6 or any other, it no longer watches the resource, and no property of the
+  proxy updates again. The proxy must not stay attached in silence: it leaves the connection's
+  attached resources and keeps the values it holds, the loads it waits for fail with the error,
+  and the application is told. A later attach makes a new proxy. An attach that failed because the
+  connection closed loses nothing, since a reconnect restores the resource. TypeScript:
+  `connection.onResourceLost({ resource, error })` and `resource.attached`, which becomes false.
+  Python: `EpConnection.on_resource_lost(resource, error)` and `attached`. .NET takes the same path
+  and does not report it yet.
 * **Three states.** `Unloaded` holds the head with its offsets and the age; `Loading` a buffer of
   the values tensor's shape; `Loaded` the ragged value. A region notification and a chunk are
   written into the values buffer exactly as for a tensor, with the same two checks (the age of a
