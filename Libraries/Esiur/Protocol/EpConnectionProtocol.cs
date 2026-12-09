@@ -79,13 +79,15 @@ partial class EpConnection
         ExceptionCode denialCode,
         out TimeSpan delay,
         IEnumerable<IResourceManager> managers = null,
-        bool supportsDelay = false)
+        bool supportsDelay = false,
+        ServedDeadline deadline = null)
     {
         delay = TimeSpan.Zero;
 
         if (IsRateControlBlocked)
         {
-            SendError(
+            SendCallError(
+                deadline,
                 ErrorType.Management,
                 callback,
                 (ushort)ExceptionCode.RateLimitExceeded,
@@ -124,7 +126,7 @@ partial class EpConnection
                         evaluation.RateControlDenialReason ?? "Rate control denied the operation.",
                         false);
 
-                SendError(denialErrorType, callback, (ushort)denialCode);
+                SendCallError(deadline, denialErrorType, callback, (ushort)denialCode);
                 return false;
             }
 
@@ -132,7 +134,8 @@ partial class EpConnection
             {
                 DenyRateControlledRequest(
                     callback,
-                    evaluation.RateControlDenialReason ?? "Rate control denied the operation.");
+                    evaluation.RateControlDenialReason ?? "Rate control denied the operation.",
+                    deadline == null || deadline.TryEnd());
                 return false;
             }
 
@@ -140,7 +143,8 @@ partial class EpConnection
             {
                 DenyRateControlledRequest(
                     callback,
-                    $"Delayed `{action}` operations are not supported.");
+                    $"Delayed `{action}` operations are not supported.",
+                    deadline == null || deadline.TryEnd());
                 return false;
             }
 
@@ -149,7 +153,7 @@ partial class EpConnection
         catch (Exception exception)
         {
             Global.Log(exception);
-            SendError(denialErrorType, callback, (ushort)denialCode);
+            SendCallError(deadline, denialErrorType, callback, (ushort)denialCode);
             return false;
         }
     }
@@ -219,7 +223,9 @@ partial class EpConnection
 
     /// <param name="abandoned">Runs when <paramref name="action"/> does not run, or throws: what
     /// the request holds, the leases of a call, ends with it.</param>
-    void ExecuteRateControlled(uint callback, TimeSpan delay, Action action, Action abandoned = null)
+    /// <param name="deadline">The deadline of the call, which may answer it meanwhile.</param>
+    void ExecuteRateControlled(uint callback, TimeSpan delay, Action action, Action abandoned = null,
+        ServedDeadline deadline = null)
     {
         if (delay <= TimeSpan.Zero)
         {
@@ -227,10 +233,11 @@ partial class EpConnection
             return;
         }
 
-        _ = ExecuteRateControlledAsync(callback, delay, action, abandoned);
+        _ = ExecuteRateControlledAsync(callback, delay, action, abandoned, deadline);
     }
 
-    async Task ExecuteRateControlledAsync(uint callback, TimeSpan delay, Action action, Action abandoned)
+    async Task ExecuteRateControlledAsync(uint callback, TimeSpan delay, Action action, Action abandoned,
+        ServedDeadline deadline)
     {
         await Task.Delay(delay).ConfigureAwait(false);
 
@@ -247,7 +254,7 @@ partial class EpConnection
         catch (Exception exception)
         {
             abandoned?.Invoke();
-            SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.GeneralFailure, exception.Message);
+            SendCallError(deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.GeneralFailure, exception.Message);
         }
     }
 
@@ -339,7 +346,7 @@ partial class EpConnection
 
     /// <summary>
     /// The value of a call request, composed when its packet is: <c>[target..., Arguments,
-    /// Leases]</c> (docs/tensor-arguments.md, "Call requests").
+    /// Leases]</c>, and <c>Deadline</c> when it has one (docs/tensor-arguments.md, "Call requests").
     /// </summary>
     internal sealed class CallRequestValue
     {
@@ -723,7 +730,8 @@ partial class EpConnection
         return SendRequest(EpPacketRequest.StaticCall, CallValue(new object[] { typeId, index }, parameters));
     }
 
-    internal AsyncReply StaticCall(ulong typeId, ushort index, object parameters, EpCallOptions options)
+    /// <summary>As <see cref="StaticCall(ulong, ushort, object)"/>, with the options of the call.</summary>
+    public AsyncReply StaticCall(ulong typeId, ushort index, object parameters, EpCallOptions options)
     {
         return SendRequest(EpPacketRequest.StaticCall, CallValue(new object[] { typeId, index }, parameters, options));
     }
@@ -742,22 +750,39 @@ partial class EpConnection
 
     /// <summary>Static call by type and function name; the index is resolved on the node's current definition.</summary>
     public AsyncReply StaticCallByName(string typeName, string functionName, ushort generatedIndex, object parameters)
+        => StaticCallByName(typeName, functionName, generatedIndex, parameters, null);
+
+    /// <summary>As <see cref="StaticCallByName(string, string, ushort, object)"/>, with the options of the call.</summary>
+    public AsyncReply StaticCallByName(string typeName, string functionName, ushort generatedIndex, object parameters,
+        EpCallOptions options)
     {
         var definition = CachedTypeDefByName(typeName, functionName);
-        return StaticCall(definition.Id, EpMemberBinding.Function(definition, functionName, generatedIndex), parameters);
+        return StaticCall(definition.Id, EpMemberBinding.Function(definition, functionName, generatedIndex), parameters,
+            options);
     }
 
     public AsyncStreamReply<T> StaticStreamCallByName<T>(string typeName, string functionName, ushort generatedIndex,
         object parameters, StreamMode streamMode)
+        => StaticStreamCallByName<T>(typeName, functionName, generatedIndex, parameters, streamMode, null);
+
+    /// <summary>As <see cref="StaticStreamCallByName{T}(string, string, ushort, object, StreamMode)"/>, with the options of the call.</summary>
+    public AsyncStreamReply<T> StaticStreamCallByName<T>(string typeName, string functionName, ushort generatedIndex,
+        object parameters, StreamMode streamMode, EpCallOptions options)
     {
         var definition = CachedTypeDefByName(typeName, functionName);
         return StaticStreamCall<T>(definition.Id, EpMemberBinding.Function(definition, functionName, generatedIndex),
-            parameters, streamMode);
+            parameters, streamMode, options);
     }
 
     public AsyncStreamReply<T> StaticStreamCall<T>(ulong typeId, ushort index, object parameters, StreamMode streamMode)
+        => StaticStreamCall<T>(typeId, index, parameters, streamMode, null);
+
+    /// <summary>As <see cref="StaticStreamCall{T}(ulong, ushort, object, StreamMode)"/>, with the options of the call.</summary>
+    public AsyncStreamReply<T> StaticStreamCall<T>(ulong typeId, ushort index, object parameters, StreamMode streamMode,
+        EpCallOptions options)
     {
-        return SendStreamRequest<T>(streamMode, EpPacketRequest.StaticCall, CallValue(new object[] { typeId, index }, parameters));
+        return SendStreamRequest<T>(streamMode, EpPacketRequest.StaticCall,
+            CallValue(new object[] { typeId, index }, parameters, options));
     }
 
     public AsyncStreamReply StaticStreamCall(ulong typeId, ushort index, object parameters, StreamMode streamMode)
@@ -765,7 +790,8 @@ partial class EpConnection
         return SendStreamRequest(streamMode, EpPacketRequest.StaticCall, CallValue(new object[] { typeId, index }, parameters));
     }
 
-    internal AsyncStreamReply StaticStreamCall(ulong typeId, ushort index, object parameters, StreamMode streamMode,
+    /// <summary>As <see cref="StaticStreamCall(ulong, ushort, object, StreamMode)"/>, with the options of the call.</summary>
+    public AsyncStreamReply StaticStreamCall(ulong typeId, ushort index, object parameters, StreamMode streamMode,
         EpCallOptions options)
     {
         return SendStreamRequest(streamMode, EpPacketRequest.StaticCall,
@@ -799,9 +825,11 @@ partial class EpConnection
             CallValue(new object[] { instanceId, index }, parameters, options));
     }
 
-    internal AsyncStreamReply<T> SendStreamInvoke<T>(uint instanceId, ushort index, object parameters, StreamMode streamMode)
+    internal AsyncStreamReply<T> SendStreamInvoke<T>(uint instanceId, ushort index, object parameters, StreamMode streamMode,
+        EpCallOptions options = null)
     {
-        return SendStreamRequest<T>(streamMode, EpPacketRequest.InvokeFunction, CallValue(new object[] { instanceId, index }, parameters));
+        return SendStreamRequest<T>(streamMode, EpPacketRequest.InvokeFunction,
+            CallValue(new object[] { instanceId, index }, parameters, options));
     }
 
     internal AsyncReply SendSetProperty(uint instanceId, ushort index, object value)
@@ -908,7 +936,7 @@ partial class EpConnection
         var checkRecord = callState != null && !callState.Options.Forward;
 
         // A call ends at its ending reply, and its argument leases with it; Completed returns none.
-        EndCall(callbackId);
+        EndCall(callbackId, resolved: req is AsyncStreamReply);
 
         if (req is AsyncStreamReply streamReply)
         {
@@ -2229,10 +2257,11 @@ partial class EpConnection
     /// <c>ResourceId</c> and <c>Index</c>, <c>TypeId</c> and <c>Index</c>, or <c>Name</c>.
     /// <c>Arguments</c> and <c>Leases</c> are read by <see cref="ReadCallArguments"/>, once the
     /// target is resolved and the managers have passed, as this node always did ("Node", step 1).
-    /// A value that cannot be read is answered <c>ParseError</c>. <paramref name="then"/> runs
+    /// A value that cannot be read is answered <c>ParseError</c>. The <c>Deadline</c> of the
+    /// request starts here (docs/call-deadline.md, "Node"). <paramref name="then"/> runs
     /// with what was read, and does not run when the request was answered here.
     /// </summary>
-    void ReadCall(uint callback, PlainTdu tdu, EpPacketRequest action, Action<CallTargetRead> then)
+    void ReadCall(uint callback, PlainTdu tdu, EpPacketRequest action, ServedDeadline deadline, Action<CallTargetRead> then)
     {
         AsyncReply<CallTargetRead> reading;
 
@@ -2243,12 +2272,20 @@ partial class EpConnection
         }
         catch (Exception ex)
         {
-            CallReadFailed(callback, ex);
+            CallReadFailed(callback, ex, deadline);
             return;
         }
 
         reading.Then(call =>
         {
+            if (call.Deadline is int milliseconds && !IgnoreDeadlines)
+            {
+                deadline.Start(milliseconds);
+
+                if (deadline.Passed)
+                    return;
+            }
+
             try
             {
                 then(call);
@@ -2256,10 +2293,32 @@ partial class EpConnection
             catch (Exception ex)
             {
                 // A target of the wrong type.
-                CallReadFailed(callback, ex);
+                CallReadFailed(callback, ex, deadline);
             }
-        }).Error(ex => CallReadFailed(callback, ex));
+        }).Error(ex => CallReadFailed(callback, ex, deadline));
     }
+
+    /// <summary>
+    /// The deadline of a call being read off the connection, whose clock runs from now on. A call
+    /// whose connection closed first is not answered at it.
+    /// </summary>
+    ServedDeadline ArrivedCall(uint callback, object session)
+        => new ServedDeadline(_receivedAt, milliseconds =>
+        {
+            if (!LeaseTables.IsSession(session))
+                return;
+
+            var error = CallDeadline.Exceeded(milliseconds);
+
+            try
+            {
+                SendError(error.Type, callback, (ushort)error.Code, error.Message);
+            }
+            catch
+            {
+                // The connection is gone, and the request with it.
+            }
+        });
 
     /// <summary>
     /// Reads the <c>Arguments</c> of a call, in either form, with a <see cref="LeaseRef"/> where a
@@ -2270,7 +2329,7 @@ partial class EpConnection
     /// here.
     /// </summary>
     void ReadCallArguments(uint callback, CallTargetRead call, FunctionDef ft, bool relay, object session,
-        Action<object, ServedCall> then)
+        ServedDeadline deadline, Action<object, ServedCall> then)
     {
         AsyncReply<CallRequestRead> reading;
 
@@ -2280,7 +2339,7 @@ partial class EpConnection
         }
         catch (Exception ex)
         {
-            CallReadFailed(callback, ex);
+            CallReadFailed(callback, ex, deadline);
             return;
         }
 
@@ -2289,15 +2348,15 @@ partial class EpConnection
             // un hold the socket to send data immediately
             this.Socket?.Unhold();
 
-            ServeCall(callback, ft, read, relay, session, then);
-        }).Error(ex => CallReadFailed(callback, ex));
+            ServeCall(callback, ft, read, relay, session, deadline, then);
+        }).Error(ex => CallReadFailed(callback, ex, deadline));
     }
 
-    void CallReadFailed(uint callback, Exception exception)
+    void CallReadFailed(uint callback, Exception exception, ServedDeadline deadline)
     {
         var error = Leases.Unwrap(exception);
 
-        SendError(ErrorType.Management, callback,
+        SendCallError(deadline, ErrorType.Management, callback,
             (ushort)(error is ParserLimitException ? ExceptionCode.ParserLimitExceeded : ExceptionCode.ParseError),
             error.Message);
     }
@@ -2306,14 +2365,15 @@ partial class EpConnection
     {
         // The session the call arrived on: its ids mean nothing in the next one.
         var session = LeaseTables.SessionToken;
+        var deadline = ArrivedCall(callback, session);
 
-        ReadCall(callback, tdu, EpPacketRequest.ProcedureCall, read =>
+        ReadCall(callback, tdu, EpPacketRequest.ProcedureCall, deadline, read =>
         {
             var procedureCall = (string)read.Target[0];
 
             if (Server == null)
             {
-                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.NotSupported);
+                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.NotSupported);
                 return;
             }
 
@@ -2321,7 +2381,7 @@ partial class EpConnection
 
             if (call == null)
             {
-                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
                 return;
             }
 
@@ -2333,10 +2393,11 @@ partial class EpConnection
                     ErrorType.Management,
                     ExceptionCode.InvokeDenied,
                     out var managerDelay,
-                    supportsDelay: true))
+                    supportsDelay: true,
+                    deadline: deadline))
                 return;
 
-            ReadCallArguments(callback, read, call.Value.Definition, false, session, (arguments, served) =>
+            ReadCallArguments(callback, read, call.Value.Definition, false, session, deadline, (arguments, served) =>
                 InvokeFunction(call.Value.Definition, callback, arguments, EpPacketRequest.ProcedureCall, managerDelay,
                     served, call.Value.Delegate.Target));
         });
@@ -2346,8 +2407,9 @@ partial class EpConnection
     {
         // The session the call arrived on: its ids mean nothing in the next one.
         var session = LeaseTables.SessionToken;
+        var deadline = ArrivedCall(callback, session);
 
-        ReadCall(callback, tdu, EpPacketRequest.StaticCall, read =>
+        ReadCall(callback, tdu, EpPacketRequest.StaticCall, deadline, read =>
         {
             var typeId = Convert.ToUInt64(read.Target[0]);
             var index = Convert.ToUInt16(read.Target[1]);
@@ -2356,7 +2418,7 @@ partial class EpConnection
 
             if (typeDef == null)
             {
-                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.TypeDefNotFound);
+                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.TypeDefNotFound);
                 return;
             }
 
@@ -2365,7 +2427,7 @@ partial class EpConnection
             if (fd == null)
             {
                 // no function at this index
-                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
                 return;
             }
 
@@ -2374,7 +2436,7 @@ partial class EpConnection
             if (fi == null)
             {
                 // ft found, fi not found, this should never happen
-                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
                 return;
             }
 
@@ -2386,10 +2448,11 @@ partial class EpConnection
                     ErrorType.Management,
                     ExceptionCode.InvokeDenied,
                     out var managerDelay,
-                    supportsDelay: true))
+                    supportsDelay: true,
+                    deadline: deadline))
                 return;
 
-            ReadCallArguments(callback, read, fd, false, session, (arguments, served) =>
+            ReadCallArguments(callback, read, fd, false, session, deadline, (arguments, served) =>
                 InvokeFunction(fd, callback, arguments, EpPacketRequest.StaticCall, managerDelay, served, null));
         });
     }
@@ -2398,8 +2461,9 @@ partial class EpConnection
     {
         // The session the call arrived on: its ids mean nothing in the next one.
         var session = LeaseTables.SessionToken;
+        var deadline = ArrivedCall(callback, session);
 
-        ReadCall(callback, tdu, EpPacketRequest.InvokeFunction, read =>
+        ReadCall(callback, tdu, EpPacketRequest.InvokeFunction, deadline, read =>
         {
             var resourceId = Convert.ToUInt32(read.Target[0]);
             var index = Convert.ToUInt16(read.Target[1]);
@@ -2409,7 +2473,7 @@ partial class EpConnection
                 if (r == null)
                 {
                     // no resource with this id
-                    SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ResourceNotFound);
+                    SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.ResourceNotFound);
                     return;
                 }
 
@@ -2418,7 +2482,7 @@ partial class EpConnection
                 if (ft == null)
                 {
                     // no function at this index
-                    SendError(ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+                    SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
                     return;
                 }
 
@@ -2430,19 +2494,31 @@ partial class EpConnection
                         ErrorType.Management,
                         ExceptionCode.InvokeDenied,
                         out var managerDelay,
-                        supportsDelay: true))
+                        supportsDelay: true,
+                        deadline: deadline))
                     return;
 
                 // A relay keeps leased arguments as handles and forwards them
                 // (docs/tensor-arguments.md, "Relay").
                 var relay = r is EpResource;
 
-                ReadCallArguments(callback, read, ft, relay, session, (arguments, served) =>
+                ReadCallArguments(callback, read, ft, relay, session, deadline, (arguments, served) =>
                 {
                     if (r is EpResource remote)
                     {
                         ExecuteRateControlled(callback, managerDelay, () =>
                         {
+                            // With less than a millisecond left there is nothing to send on.
+                            var timeLeft = deadline.TimeLeft;
+                            if (timeLeft < TimeSpan.FromMilliseconds(1))
+                                deadline.Pass();
+
+                            if (deadline.Passed)
+                            {
+                                served.End();
+                                return;
+                            }
+
                             AsyncReply rt;
                             try
                             {
@@ -2451,6 +2527,7 @@ partial class EpConnection
                                     Leased = true,
                                     Forward = true,
                                     CountAgainst = this,
+                                    Deadline = timeLeft,
                                 });
                             }
                             catch (Exception ex)
@@ -2469,9 +2546,9 @@ partial class EpConnection
                             {
                                 // function not found on a distributed object
                                 served.End();
-                                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+                                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
                             }
-                        }, served.End);
+                        }, served.End, deadline);
                     }
                     else if (r is IDynamicResourceFunctionHandler dynamicHandler)
                     {
@@ -2485,7 +2562,7 @@ partial class EpConnection
             }).Error(x =>
             {
                 var summary = SummerizeException(x);
-                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ParseError, summary.Item2);
+                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.ParseError, summary.Item2);
             });
         });
     }
@@ -2501,15 +2578,23 @@ partial class EpConnection
     {
         ExecuteRateControlled(callback, managerDelay, () =>
         {
+            // Immediately before the function runs.
+            if (served.Deadline.Check())
+            {
+                served.End();
+                return;
+            }
+
             var context = new InvocationContext(this, callback);
             context.BindOperation(resource, function);
+            context.BindDeadline(served.Deadline);
             try
             {
                 var reply = handler.InvokeResourceFunctionAsync(function.Index, arguments, context);
                 if (reply == null)
                 {
                     served.End();
-                    SendError(ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+                    SendCallError(served.Deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
                     return;
                 }
 
@@ -2520,7 +2605,7 @@ partial class EpConnection
             {
                 SendCallFailure(callback, exception, served);
             }
-        }, served.End);
+        }, served.End, served.Deadline);
     }
 
 
@@ -2538,7 +2623,8 @@ partial class EpConnection
             callback,
             managerDelay,
             () => InvokeFunctionCore(ft, callback, arguments, actionType, served, target),
-            served.End);
+            served.End,
+            served.Deadline);
     }
 
     /// <summary>
@@ -2700,14 +2786,15 @@ partial class EpConnection
 
         try
         {
-            args = BindArguments(ft, callback, arguments, out context);
+            args = BindArguments(ft, callback, arguments, served.Deadline, out context);
         }
         catch (Exception ex)
         {
             // A value that does not convert to the declared type is the caller's mistake. It is
             // answered like any other failure of the call, not left for the caller to time out.
             served.End();
-            SendError(
+            SendCallError(
+                served.Deadline,
                 ErrorType.Exception,
                 callback,
                 (ushort)ExceptionCode.RuntimeException,
@@ -2721,7 +2808,15 @@ partial class EpConnection
         if (argumentMismatch != null)
         {
             served.End();
-            SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException, argumentMismatch);
+            SendCallError(served.Deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
+                argumentMismatch);
+            return;
+        }
+
+        // Immediately before the function runs.
+        if (served.Deadline.Check())
+        {
+            served.End();
             return;
         }
 
@@ -2739,7 +2834,7 @@ partial class EpConnection
             msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
 
             served.End();
-            SendError(ErrorType.Exception, callback, code, msg);
+            SendCallError(served.Deadline, ErrorType.Exception, callback, code, msg);
             return;
         }
 
@@ -2750,7 +2845,8 @@ partial class EpConnection
     /// Converts the arguments of a call, in any of the forms a call takes, to the parameter
     /// types of the method, by position. Throws when a value does not convert.
     /// </summary>
-    object[] BindArguments(FunctionDef ft, uint callback, object arguments, out InvocationContext context)
+    object[] BindArguments(FunctionDef ft, uint callback, object arguments, ServedDeadline deadline,
+        out InvocationContext context)
     {
 
         // cast arguments
@@ -2801,6 +2897,7 @@ partial class EpConnection
             else if (pis.Last().ParameterType == typeof(InvocationContext))
             {
                 context = new InvocationContext(this, callback);
+                context.BindDeadline(deadline);
                 if (arguments is Map<byte, object> indexedArguments)
                 {
                     for (byte i = 0; i < pis.Length - 1; i++)
@@ -2884,7 +2981,19 @@ partial class EpConnection
     {
         if (ft.StreamMode != StreamMode.None)
         {
-            context ??= new InvocationContext(this, callback);
+            // A stream made after its deadline is never begun.
+            if (served.Deadline.Check())
+            {
+                served.End();
+                return;
+            }
+
+            if (context == null)
+            {
+                context = new InvocationContext(this, callback);
+                context.BindDeadline(served.Deadline);
+            }
+
             context.BindOperation(target as IResource, ft);
             context.InitializeStream(ft.StreamMode, ft.Pausable);
             // The argument leases of a streamed call end with the stream.
@@ -2892,24 +3001,28 @@ partial class EpConnection
 
             if (ft.StreamMode == StreamMode.Pull && context.SetAsyncEnumerable(rt))
             {
-                RegisterInvocation(callback, context);
-                SendReply(EpPacketReply.Stream, callback);
+                RegisterInvocation(callback, context, served.Deadline);
+                served.Deadline.SendPart(() => SendReply(EpPacketReply.Stream, callback));
             }
             else if (ft.StreamMode == StreamMode.Push && rt is System.Collections.IEnumerable enumerable)
             {
                 context.SetEnumerable(enumerable);
-                RegisterInvocation(callback, context);
-                SendReply(EpPacketReply.Stream, callback);
+                RegisterInvocation(callback, context, served.Deadline);
+                served.Deadline.SendPart(() => SendReply(EpPacketReply.Stream, callback));
                 PumpEnumerable(callback, context);
             }
             else if (ft.StreamMode == StreamMode.Push && rt is AsyncReply streamSource)
             {
-                RegisterInvocation(callback, context);
-                SendReply(EpPacketReply.Stream, callback);
+                RegisterInvocation(callback, context, served.Deadline);
+                served.Deadline.SendPart(() => SendReply(EpPacketReply.Stream, callback));
 
                 streamSource.Then(_ => CompleteInvocation(callback, context))
                     .Error(ex => FailInvocation(callback, context, ex))
-                    .Progress((pt, pv, pm) => SendProgress(callback, pv, pm))
+                    .Progress((pt, pv, pm) =>
+                    {
+                        if (!context.Ended)
+                            served.Deadline.SendPart(() => SendProgress(callback, pv, pm));
+                    })
                     .Chunk(value =>
                     {
                         if (context.Ended)
@@ -2925,13 +3038,17 @@ partial class EpConnection
                             FailInvocation(callback, context, ex);
                         }
                     })
-                    .Warning((level, message) => SendWarning(callback, level, message));
+                    .Warning((level, message) =>
+                    {
+                        if (!context.Ended)
+                            served.Deadline.SendPart(() => SendWarning(callback, level, message));
+                    });
             }
             else
             {
                 _ = context.TerminateAsync();
                 served.End();
-                SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.NotSupported,
+                SendCallError(served.Deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.NotSupported,
                     $"Stream mode `{ft.StreamMode}` is not compatible with `{rt?.GetType()}`.");
             }
         }
@@ -2973,13 +3090,17 @@ partial class EpConnection
                 SendCallFailure(callback, ex, served);
             }).Progress((pt, pv, pm) =>
             {
-                SendProgress(callback, pv, pm);
+                served.Deadline.SendPart(() => SendProgress(callback, pv, pm));
             }).Chunk(v =>
             {
-                SendChunk(callback, v);
+                served.Deadline.SendPart(() =>
+                {
+                    if (!SendChunk(callback, v))
+                        served.Deadline.Answered();
+                });
             }).Warning((level, message) =>
             {
-                SendError(ErrorType.Warning, callback, level, message);
+                served.Deadline.SendPart(() => SendError(ErrorType.Warning, callback, level, message));
             });
         }
         else
@@ -2991,10 +3112,30 @@ partial class EpConnection
         }
     }
 
-    void RegisterInvocation(uint callback, InvocationContext context)
+    void RegisterInvocation(uint callback, InvocationContext context, ServedDeadline deadline)
     {
         lock (_invocationsLock)
             _invocations[callback] = context;
+
+        // The deadline ends the stream as TerminateExecution does; its own answer is the ending
+        // reply (docs/call-deadline.md, "Streams").
+        deadline.WhenPassed(() =>
+        {
+            if (TakeInvocation(callback, context, out _))
+                _ = TerminateQuietly(context);
+        });
+    }
+
+    static async Task TerminateQuietly(InvocationContext context)
+    {
+        try
+        {
+            await context.TerminateAsync(afterMove: true);
+        }
+        catch (Exception ex)
+        {
+            Global.Log(ex);
+        }
     }
 
     InvocationContext GetInvocation(uint callback)
@@ -3045,13 +3186,19 @@ partial class EpConnection
         if (!TakeInvocation(callback, expected, out var context))
             return;
 
+        var answers = context.TryEndCall();
+
         try
         {
             await context.EndAsync();
-            SendReply(EpPacketReply.Completed, callback);
+
+            if (answers)
+                SendReply(EpPacketReply.Completed, callback);
         }
         catch (Exception ex)
         {
+            if (!answers)
+                return;
             var (code, message) = SummerizeException(ex);
             SendError(ErrorType.Exception, callback, code, message);
         }
@@ -3061,6 +3208,8 @@ partial class EpConnection
     {
         if (!TakeInvocation(callback, expected, out var context))
             return;
+
+        var answers = context.TryEndCall();
 
         try
         {
@@ -3072,7 +3221,7 @@ partial class EpConnection
         }
 
         // An item the peer's limits refused was answered with ParserLimitExceeded already.
-        if (exception is StreamItemRefusedException)
+        if (!answers || exception is StreamItemRefusedException)
             return;
 
         var (code, message) = SummerizeException(exception);
@@ -3142,9 +3291,17 @@ partial class EpConnection
                     await Task.Delay(managerDelay).ConfigureAwait(false);
 
                 var next = await context.PullAsync();
+
+                // The item, or the end, a stopped source still gave.
+                if (context.Ended)
+                {
+                    SendReply(EpPacketReply.Completed, callback);
+                    return;
+                }
+
                 if (!next.HasValue)
                     CompleteInvocation(executionCallback, context);
-                else if (!SendChunk(executionCallback, next.Value))
+                else if (context.SendItem(next.Value, out var refused) && refused)
                     // An item the peer's limits refuse ends the stream with that error.
                     FailInvocation(executionCallback, context, new StreamItemRefusedException());
 
@@ -3152,6 +3309,11 @@ partial class EpConnection
             }
             catch (OperationCanceledException)
             {
+                SendReply(EpPacketReply.Completed, callback);
+            }
+            catch (Exception) when (context.Ended)
+            {
+                // What a source throws because it was stopped answers nothing.
                 SendReply(EpPacketReply.Completed, callback);
             }
             catch (Exception ex)
@@ -3192,18 +3354,22 @@ partial class EpConnection
             return;
         }
 
+        var answers = context.TryEndCall();
+
         Task.Run(async () =>
         {
             try
             {
                 await context.TerminateAsync();
-                SendReply(EpPacketReply.Completed, executionCallback);
+                if (answers)
+                    SendReply(EpPacketReply.Completed, executionCallback);
                 SendReply(EpPacketReply.Completed, callback);
             }
             catch (Exception ex)
             {
                 var (code, message) = SummerizeException(ex);
-                SendError(ErrorType.Exception, executionCallback, code, message);
+                if (answers)
+                    SendError(ErrorType.Exception, executionCallback, code, message);
                 SendError(ErrorType.Exception, callback, code, message);
             }
         });

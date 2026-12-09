@@ -363,6 +363,9 @@ internal sealed class HeldLease
     internal LeaseTransfer? Loading;
     internal int Pins;
     internal bool ReleasePending;
+
+    /// <summary>The deadline of its call passed: only what is loaded can be read.</summary>
+    internal bool ReadsStopped;
     internal readonly HashSet<LeaseTransfer> Transfers = new();
 
     /// <summary>Told when the lease ends, released or ended, with its code; locked on itself.</summary>
@@ -1830,7 +1833,9 @@ internal sealed class ConnectionLeases
     }
 
     /// <summary><see cref="TensorLease.GetRegion"/>.</summary>
-    internal AsyncReply<Tensor> ReadRegion(HeldLease record, TensorLease handle, int[] offset, int[] size)
+    /// <param name="deadline">The deadline of the call the read is for, which stops it.</param>
+    internal AsyncReply<Tensor> ReadRegion(HeldLease record, TensorLease handle, int[] offset, int[] size,
+        ServedDeadline? deadline = null)
     {
         using (Lock())
         {
@@ -1854,8 +1859,43 @@ internal sealed class ConnectionLeases
             if (started.Error != null)
                 return Failed<Tensor>(started.Error);
 
-            Start(started.Transfer!);
-            return started.Transfer!.Reply;
+            var transfer = started.Transfer!;
+            Start(transfer);
+
+            if (deadline != null)
+                Later(() => deadline.WhenPassed(() =>
+                {
+                    using (Lock())
+                        Fail(transfer, ReadStopped(record));
+                }));
+
+            return transfer.Reply;
+        }
+    }
+
+    static AsyncException ReadStopped(HeldLease record)
+        => TransferFailed($"A read of lease {record.Id} was stopped: the call has ended.");
+
+    /// <summary>
+    /// Stops the reads of handles of a call at its deadline, those in flight and any after, without
+    /// ending the leases: what they have loaded stays readable (docs/call-deadline.md, "Node", steps 3 and 5).
+    /// </summary>
+    internal void StopReads(IEnumerable<TensorLease> handles)
+    {
+        using (Lock())
+        {
+            var records = handles.Select(handle => handle.Record).ToArray();
+            foreach (var record in records)
+                record.ReadsStopped = true;
+
+            var stopped = records.SelectMany(record => record.Transfers).ToArray();
+
+            // None of them takes the window slot another one frees.
+            foreach (var transfer in stopped)
+                Dequeue(transfer);
+
+            foreach (var transfer in stopped)
+                Fail(transfer, ReadStopped(transfer.Record));
         }
     }
 
@@ -1870,6 +1910,9 @@ internal sealed class ConnectionLeases
 
         if (record.State == HeldLeaseState.Ended)
             return TransferFailed($"Lease {record.Id} ended ({CodeName(record.EndCode)}).");
+
+        if (record.ReadsStopped)
+            return ReadStopped(record);
 
         return null;
     }
@@ -2193,7 +2236,8 @@ internal sealed class ConnectionLeases
     /// that fit alone but not beside the calls in progress wait, first come first served, and a
     /// wait longer than <c>LeaseStallTimeout</c> is Management <c>Timeout</c>.
     /// </summary>
-    internal AsyncReply<LeaseAdmission> AdmitArguments(long bytes)
+    /// <param name="deadline">The deadline of the call, which ends the wait.</param>
+    internal AsyncReply<LeaseAdmission> AdmitArguments(long bytes, ServedDeadline? deadline = null)
     {
         using (Lock())
         {
@@ -2229,6 +2273,22 @@ internal sealed class ConnectionLeases
                 }, stall);
 
             admissions.AddLast(entry);
+
+            if (deadline != null)
+                Later(() => deadline.WhenPassed(() =>
+                {
+                    using (Lock())
+                    {
+                        if (!admissions.Remove(entry))
+                            return;
+
+                        entry.Timer?.Dispose();
+                        Later(() => entry.Reply.TriggerError(
+                            TransferFailed("The call ended while it waited for its argument load.")));
+                        AdmitWaiting();
+                    }
+                }));
+
             return entry.Reply;
         }
     }
@@ -2280,7 +2340,9 @@ internal sealed class ConnectionLeases
     /// Bytes the call loads besides <paramref name="handles"/>, admitted with them: a forwarding
     /// lease of this side returned to it, which is read from the connection it forwards.
     /// </param>
-    internal AsyncReply<LoadedArguments> LoadArguments(IReadOnlyList<TensorLease> handles, long extraBytes = 0)
+    /// <param name="deadline">The deadline of the call, which ends the wait for admission.</param>
+    internal AsyncReply<LoadedArguments> LoadArguments(IReadOnlyList<TensorLease> handles, long extraBytes = 0,
+        ServedDeadline? deadline = null)
     {
         var bytes = extraBytes;
         foreach (var handle in handles)
@@ -2288,7 +2350,7 @@ internal sealed class ConnectionLeases
 
         var reply = new AsyncReply<LoadedArguments>();
 
-        AdmitArguments(bytes)
+        AdmitArguments(bytes, deadline)
             .Then(admission =>
             {
                 LoadEach(handles, release: false)

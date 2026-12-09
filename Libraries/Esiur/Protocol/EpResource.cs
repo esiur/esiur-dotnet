@@ -553,7 +553,13 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     }
 
     public AsyncStreamReply<T> _InvokeStream<T>(ushort index, object args)
+        => _InvokeStream<T>(index, args, new EpCallOptions());
+
+    /// <summary>As <see cref="_InvokeStream{T}(ushort, object)"/>, with the options of the call.</summary>
+    public AsyncStreamReply<T> _InvokeStream<T>(ushort index, object args, EpCallOptions options)
     {
+        if (options == null)
+            throw new ArgumentNullException(nameof(options));
         if (_status == ResourceStatus.Destroyed)
             throw new Exception("Trying to access a destroyed object.");
 
@@ -567,9 +573,9 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
             throw new Exception("Function is not a stream.");
 
         if (function.IsStatic)
-            return _connection.StaticStreamCall<T>(Instance.Definition.Id, index, args, function.StreamMode);
+            return _connection.StaticStreamCall<T>(Instance.Definition.Id, index, args, function.StreamMode, options);
 
-        return _connection.SendStreamInvoke<T>(_instanceId, index, args, function.StreamMode);
+        return _connection.SendStreamInvoke<T>(_instanceId, index, args, function.StreamMode, options);
     }
 
     public AsyncReply Subscribe(EventDef et)

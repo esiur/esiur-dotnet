@@ -123,6 +123,23 @@
   descriptor.``, the texts of the other three libraries. The fixture has 1146 entries.
 - **Breaking for 4.0 previews.** An earlier 4.0 preview misreads TRU `0x4A` as a composite and
   fails to parse a type definition or a value that holds a ragged tensor.
+- **Call deadlines** (`docs/call-deadline.md`). A call can carry the time it may take:
+  `EpCallOptions.Deadline`, a `TimeSpan`. The request ends in a new optional item, `Deadline`,
+  which an earlier peer ignores, and a call that passes it fails with the new exception code
+  `DeadlineExceeded` (50): at the caller, loading a leased result and every item of a stream
+  included, and at the node, which does not run a call whose deadline has passed, ends a stream at
+  it and drops a late result with no lease. One that is not above 0 fails the call at once, and
+  there is no default. `EpConnection.InvokeWith`, the new `InvokeStreamWith` and `CallWith`,
+  `StaticCall`, `StaticCallByName`, `StaticStreamCall` and `StaticStreamCallByName` with options,
+  and `EpResource._Invoke` and `_InvokeStream` with options take it; the methods of a generated
+  proxy do not. A relay sends on what is left. The fixture gains `callDeadlines` (20 entries, 1166
+  in all).
+- **`InvocationContext`** tells a function of it: `CancellationToken` is cancelled at the deadline
+  of a call that is not a stream too, and `TimeLeft` is what is left. After it, `Chunk`, `Progress`
+  and `Warning` throw as they do after the end of a stream.
+- **Streams.** A pull waiting on a stream that ends is answered `Completed`, and an error its source
+  throws because it was stopped is not sent. A stream that fails before it starts leaves no
+  unobserved task exception.
 
 ## 4.0.0-preview.1
 

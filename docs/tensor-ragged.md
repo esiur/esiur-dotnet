@@ -1320,6 +1320,7 @@ allocation beyond the elements and offsets is a few hundred bytes whatever the r
 four libraries in one change, with the entry count corrected in `tensor-type.md` ("Conformance"),
 `tensor-arguments.md`, `tensor-quantized.md` and `dotnet-parity-matrix.md`. The regenerated file
 has 1146 entries: the 1019 of today, 26 added to existing sections and 101 in six new sections.
+`call-deadline.md` later added 20, which made 1166.
 Shapes in the new entries write a ragged dimension as `"~"` and a free one as `null`; offsets are
 lists of integers, one per ragged dimension; data is the little-endian element bytes in hex.
 

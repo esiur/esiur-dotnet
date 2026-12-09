@@ -1220,7 +1220,7 @@ in the six sections of this design (`float8Narrowing` 51, `wellKnown` 5, `quanti
 `quantizedAccepts` 3, `quantizedRejects` 24, `quantizedFields` 9). The element count the tests read is the number of
 distinct elements in `tensors`, 15, and each test also checks it against its own library's element
 types. `tensor-ragged.md` later added `values-ragged` to `quantizedRejects` (25) and brought the
-file to 1146 entries.
+file to 1146 entries, and `call-deadline.md` to 1166.
 
 `tensor-type.md` also changes where this design changes what it says:
 

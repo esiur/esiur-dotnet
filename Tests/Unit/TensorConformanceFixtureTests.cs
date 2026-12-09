@@ -74,6 +74,7 @@ public partial class TensorConformanceFixtureTests
                      "heads", "headRejects", "chunkPlans", "regionLogs", "regionReads", "regionWrites",
                      "reattach",
                      "leasedCalls", "leasedReplies", "leaseReads", "leaseChoices", "leaseRejects", "leaseScripts",
+                     "callDeadlines",
                      "float8Narrowing", "wellKnown", "quantized", "quantizedAccepts", "quantizedRejects",
                      "quantizedFields",
                      "raggedDescriptors", "ragged", "raggedRejects", "raggedAccepts", "raggedJson", "raggedCasting",
@@ -1534,6 +1535,130 @@ public partial class TensorConformanceFixtureTests
         }
 
         AssertHeads(entry.GetProperty("heads"), read.Leases);
+    }
+
+    [Fact]
+    public void CallDeadlines_AreTheCasesOfTheDocument()
+    {
+        // docs/call-deadline.md, "Conformance".
+        var entries = Fixture.GetProperty("callDeadlines").EnumerateArray().ToArray();
+        Assert.Equal(20, entries.Length);
+
+        foreach (var request in new[] { "InvokeFunction", "StaticCall", "ProcedureCall" })
+            foreach (var deadline in new[] { 0, 250, 70_000, int.MaxValue })
+                Assert.Contains(entries, x => x.GetProperty("request").GetString() == request
+                    && x.GetProperty("composed").GetBoolean() && x.GetProperty("deadline").GetInt32() == deadline);
+
+        Assert.Equal(5, entries.Count(x => x.GetProperty("error").ValueKind != JsonValueKind.Null));
+        Assert.Equal(50, (int)ExceptionCode.DeadlineExceeded);
+        Assert.Equal("The deadline of 250 ms passed.", LeaseErrors.DeadlineExceeded(250));
+    }
+
+    [Theory]
+    [MemberData(nameof(Names), "callDeadlines")]
+    public async Task CallDeadline(string name)
+    {
+        var entry = Entry("callDeadlines", name);
+        var request = Enum.Parse<EpPacketRequest>(entry.GetProperty("request").GetString()!);
+        var callbackId = entry.GetProperty("callbackId").GetUInt32();
+        var deadline = entry.GetProperty("deadline").ValueKind == JsonValueKind.Null
+            ? (int?)null
+            : entry.GetProperty("deadline").GetInt32();
+        var arguments = entry.GetProperty("arguments").EnumerateArray()
+            .Select(x => LeaseArgument(x.GetProperty("value"))).ToArray();
+        var data = Bytes(entry, "packet");
+        var packet = ExpectPacket(data, EpPacketMethod.Request);
+        Assert.Equal(request, packet.Request);
+        Assert.Equal(callbackId, packet.CallbackId);
+
+        if (entry.GetProperty("composed").GetBoolean())
+        {
+            var options = ComposeOptions(LeaseParity.Even);
+            options.Deadline = deadline;
+            var composed = Leases.ComposeCallRequest(CallTarget(entry), arguments, options);
+            Assert.Equal(entry.GetProperty("packet").GetString(),
+                Hex(Packet((byte)(0x60 | (byte)request), callbackId, composed.Value)));
+            Assert.Equal(Ids(entry), composed.Leases);
+
+            // Without one, the request has the bytes it always had, less the item.
+            var without = Leases.ComposeCallRequest(CallTarget(entry), arguments, ComposeOptions(LeaseParity.Even)).Value;
+            Assert.Null((await Read(Leases.ReadCallRequest(without, 0, (uint)without.Length,
+                Leases.CallTargetCount(request), ReadOptions(LeaseParity.Even)))).Deadline);
+        }
+
+        var reading = () => Read(Leases.ReadCallRequest(data, 5, (uint)data.Length, Leases.CallTargetCount(request),
+            ReadOptions(LeaseParity.Even)));
+
+        if (entry.GetProperty("error").ValueKind != JsonValueKind.Null)
+        {
+            var failure = await FailureOf(async () => await reading());
+            Assert.IsType<CallValueException>(failure);
+            Assert.Equal(entry.GetProperty("error").GetString(), failure.Message);
+
+            // The target is read all the same, and the deadline does not start.
+            var target = await Leases.ReadCallTarget(data, 5, (uint)data.Length, Leases.CallTargetCount(request),
+                ReadOptions(LeaseParity.Even));
+            Assert.Null(target.Deadline);
+            return;
+        }
+
+        var read = await reading();
+        Assert.Equal(deadline, read.Deadline);
+        var list = (object[])read.Arguments;
+        Assert.Equal(arguments.Length, list.Length);
+        for (var i = 0; i < list.Length; i++)
+            AssertLeaseValue(entry.GetProperty("arguments")[i].GetProperty("value"), list[i]);
+        Assert.Equal(Ids(entry), read.Leases.Select(lease => lease.LeaseId).ToArray());
+
+        // The first half of the reading knows it: the clock starts before the target is looked up.
+        Assert.Equal(deadline, (await Leases.ReadCallTarget(data, 5, (uint)data.Length,
+            Leases.CallTargetCount(request), ReadOptions(LeaseParity.Even))).Deadline);
+    }
+
+    [Theory]
+    [InlineData("08fa", 250)]
+    [InlineData("09fa", null)] // Int8, -6
+    [InlineData("0905", 5)]
+    [InlineData("11fa00", 250)]
+    [InlineData("19ffffff7f", int.MaxValue)]
+    [InlineData("19ffffffff", null)]
+    [InlineData("20ffffff7f00000000", int.MaxValue)]
+    [InlineData("200000000001000000", null)]
+    [InlineData("21ffffffffffffffff", null)]
+    [InlineData("28fa000000000000000000000000000000", 250)]
+    [InlineData("28fa000000000000000000000000000001", null)]
+    [InlineData("29fa0000000000000000000000000000ff", null)]
+    [InlineData("22000000000000f03f", null)] // Float64, 1
+    public async Task ADeadlineIsReadAtAnyWidth(string item, int? expected)
+    {
+        var content = Convert.FromHexString("0807" + "0800" + "4a03490178" + "00" + item);
+        var value = new byte[] { 0x4a, (byte)content.Length }.Concat(content).ToArray();
+        var reading = () => Read(Leases.ReadCallRequest(value, 0, (uint)value.Length, 2, ReadOptions(LeaseParity.Even)));
+
+        if (expected == null)
+            Assert.Equal(LeaseErrors.Deadline, (await FailureOf(async () => await reading())).Message);
+        else
+            Assert.Equal(expected, (await reading()).Deadline);
+    }
+
+    [Theory]
+    [InlineData("88024808", "boolean", LeaseErrors.LeasesEmpty)]   // an empty Leases, then a bad deadline
+    [InlineData("02", "boolean", LeaseErrors.LeasesType)]
+    [InlineData("8803480802", "zero", "Leases names 1 id for 0 heads.")]
+    public async Task WhatIsWrongWithACallRequest_IsToldInTheOrderOfLeasesDeadlineArguments(string leases, string last, string error)
+    {
+        var content = Convert.FromHexString("0807" + "0800" + "4a03490178" + leases + (last == "zero" ? "0800" : "02"));
+        var value = new byte[] { 0x4a, (byte)content.Length }.Concat(content).ToArray();
+        var failure = await FailureOf(async () => await Read(
+            Leases.ReadCallRequest(value, 0, (uint)value.Length, 2, ReadOptions(LeaseParity.Even))));
+        Assert.Equal(error, failure.Message);
+
+        // Arguments that are no list, and a deadline that is none: the deadline is told.
+        content = Convert.FromHexString("0807" + "0800" + "0801" + "00" + "02");
+        value = new byte[] { 0x4a, (byte)content.Length }.Concat(content).ToArray();
+        failure = await FailureOf(async () => await Read(
+            Leases.ReadCallRequest(value, 0, (uint)value.Length, 2, ReadOptions(LeaseParity.Even))));
+        Assert.Equal(LeaseErrors.Deadline, failure.Message);
     }
 
     [Theory]

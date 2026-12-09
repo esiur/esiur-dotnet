@@ -201,6 +201,8 @@ public class AsyncStreamReply : AsyncReply
             _streamException = exception;
             _streamCompleted = true;
             _started.TrySetException(exception);
+            // Nobody may wait for the start of a stream; its error is taken from the reply.
+            _ = _started.Task.Exception;
         }
 
         OnStreamError(exception);

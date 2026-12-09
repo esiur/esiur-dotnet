@@ -1,6 +1,6 @@
 # Machine-learning roadmap: work plan
 
-Status: plan. Workstreams A, K, B, C and D are implemented; nothing else here is. Written for an agent that takes one
+Status: plan. Workstreams A, K, B, C and D and steps 1 and 3 of I are implemented; nothing else here is. Written for an agent that takes one
 workstream at a time.
 Each workstream that changes the wire starts with a design document of its own; this file says what
 that document has to settle, what to build, and how to know it is done.
@@ -185,7 +185,7 @@ esiur-python.
 ## C. Ragged tensors (wire if the design chooses a TRU, medium)
 
 **Status: implemented** in all four libraries; the design is `tensor-ragged.md` (TRU `0x4A`, the
-ragged tensor form decision 1 chose; the fixture has 1146 entries).
+ragged tensor form decision 1 chose; the fixture has 1166 entries with the sections added since).
 
 **Why.** A batch of token sequences has rows of different length. Today a caller pads or sends rows
 one by one.
@@ -337,6 +337,10 @@ and read back; a process stopped between two chunk writes leaves a tensor of one
 in the old one-value form are still read; the status line of the design says implemented.
 
 ## I. Inference serving library (mostly no wire, medium)
+
+**Status: steps 1 and 3 are done**, step 2 remains. The inventory of step 1 is in
+`esiur-ts/docs/dotnet-parity-matrix.md`. Step 3 is implemented in all four libraries; its design is
+`call-deadline.md`.
 
 **Step 1: inventory.** Record, per library, what exists: `TerminateExecution` and `PullStream`
 (request codes exist in all four enums; find which libraries cancel a running function and
