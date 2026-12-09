@@ -71,27 +71,16 @@ public abstract class LeasedComposite
     /// </summary>
     internal Tdu Compose(Warehouse warehouse, EpConnection? connection)
     {
-        var rt = new List<byte>(values.Length * 4);
+        var rt = new TduBuffer();
 
         for (var i = 0; i < values.Length; i++)
         {
             var value = values[i];
             var tdu = Codec.ComposeInternal(value!, warehouse, connection!);
-            var valueTru = tdu.Head ? null : Tru.FromType(value?.GetType()!, warehouse);
-
-            // A head is written in full, even where the declared member fixes every size.
-            if (!tdu.Head && tdu.Class == TduClass.Typed
-                && DataSerializer.DeclaredTypeDescribes(DeclaredType(i)!, valueTru!, tdu))
-            {
-                var length = (uint)tdu.Composed.Length - tdu.ContentOffset;
-                tdu = new Tdu(TduIdentifier.TypeOfTarget,
-                    tdu.Composed.Clip(tdu.ContentOffset, length), length, null, null);
-            }
-
-            rt.AddRange(tdu.Composed);
+            DataSerializer.AddMember(rt, tdu, value!, DeclaredType(i)!, warehouse);
         }
 
-        return new Tdu(TduIdentifier.Typed, rt.ToArray(), (uint)rt.Count, Descriptor(warehouse), connection);
+        return Tdu.Of(TduIdentifier.Typed, Descriptor(warehouse), rt, connection);
     }
 }
 

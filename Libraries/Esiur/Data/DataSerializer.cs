@@ -477,55 +477,39 @@ public static class DataSerializer
     //    return (TDUIdentifier.List, rt.ToArray());
     //}
 
+    // The composers of values that may hold tensors come in two forms. ComposeX is for the composers
+    // around it: its Tdu may be deferred, the elements of its tensors not yet copied. XComposer is
+    // for anyone else: its Tdu holds its bytes.
+
     public static Tdu ListComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposeList(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposeList(object value, Warehouse warehouse, EpConnection connection)
     {
+        var items = DynamicItems((IEnumerable)value, warehouse, connection);
 
-        var composed = DynamicArrayComposer((IEnumerable)value, warehouse, connection);
-
-        if (composed == null)
+        if (items == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
-        else
-        {
-            return new Tdu(TduIdentifier.List, composed, (uint)composed.Length, null, null);
-        }
 
-        //if (value == null)
-        //    return new TDU(TDUIdentifier.Null, new byte[0], 0);
-
-        //var list = value;
-
-        //var rt = new List<byte>();
-
-        //TDU? previous = null;
-
-        //foreach (var i in list)
-        //{
-        //    var tdu = Codec.ComposeInternal(i, warehouse, connection);
-        //    if (previous != null && tdu.MatchType(previous.Value))
-        //    {
-        //        var d = tdu.Composed.Clip(tdu.ContentOffset,
-        //            (uint)tdu.Composed.Length - tdu.ContentOffset);
-
-        //        var ntd = new TDU(TDUIdentifier.TypeContinuation, d, (ulong)d.Length);
-        //        rt.AddRange(ntd.Composed);
-        //    }
-        //    else
-        //    {
-        //        rt.AddRange(tdu.Composed);
-        //    }
-
-        //    previous = tdu;
-        //}
-
-        //return new TDU(TDUIdentifier.List, rt.ToArray(), (uint)rt.Count);
+        return Tdu.Of(TduIdentifier.List, null, items, null);
     }
 
     public static byte[] TypedArrayComposer(IEnumerable value, Tru tru, Warehouse warehouse, EpConnection connection)
     {
-        byte[] composed;
-
         if (value == null)
             return null;
+
+        return PackedItems(value, tru, connection)
+            ?? TypedItems(value, tru, warehouse, connection).ToArray();
+    }
+
+    /// <summary>
+    /// The content of a typed list whose elements are packed numbers, or null for any other, whose
+    /// content is <see cref="TypedItems"/>. The peer's limits are checked here for both.
+    /// </summary>
+    static byte[] PackedItems(IEnumerable value, Tru tru, EpConnection connection)
+    {
+        byte[] composed;
 
         if (value is ICollection collection)
             ParserGuard.EnsureRemoteCollectionCount(connection, collection.Count, GetTypedArrayElementSize(tru));
@@ -562,74 +546,39 @@ public static class DataSerializer
         {
             composed = ComposePackedFloat64(value);
         }
-        //else if (tru.Identifier == TruIdentifier.Enum)
-        //{
-        //    var rt = new List<byte>();
-        //    var typeDef = warehouse.GetTypeDefByType(tru.GetRuntimeType(warehouse));
-
-        //    foreach (var v in value)
-        //    {
-        //        var intVal = Convert.ChangeType(v, (v as Enum).GetTypeCode());
-        //        var ct = typeDef.Constants.FirstOrDefault(x => x.Value.Equals(intVal));
-        //        if (ct == null)
-        //            throw new Exception("Unknown Enum.");
-        //        rt.Add(ct.Index);
-        //    }
-
-        //    composed = rt.ToArray();
-        //}
         else
         {
-            var rt = new List<byte>();
-
-            Tdu? previous = null;
-            //var isTyped = tru.TypeDefId != null;// tru.IsTyped();
-
-            foreach (var i in value)
-            {
-                var tdu = Codec.ComposeInternal(i, warehouse, connection);
-
-                // Structures are deliberately schema-less and therefore have no TRU of their
-                // own; their composed value is a typed byte/dynamic map.
-                var currentTru = tdu.Head || IndexedStructureCodec.ContainsStructure(i?.GetType())
-                    ? null
-                    : Tru.FromType(i?.GetType(), warehouse);
-
-                // A head is written in full, even where the declared element fixes every size,
-                // and the item after it is not a continuation of it.
-                if (!tdu.Head && tdu.Class == TduClass.Typed && DeclaredTypeDescribes(tru, currentTru, tdu))
-                {
-                    var d = tdu.Composed.Clip(tdu.ContentOffset,
-                        (uint)tdu.Composed.Length - tdu.ContentOffset);
-
-                    var ntd = new Tdu(TduIdentifier.TypeOfTarget, d, (ulong)d.Length, null, null);
-                    rt.AddRange(ntd.Composed);
-                }
-                else if (previous != null && !tdu.Head && tdu.MatchType(previous.Value))
-                {
-                    var d = tdu.Composed.Clip(tdu.ContentOffset,
-                        (uint)tdu.Composed.Length - tdu.ContentOffset);
-
-                    var ntd = new Tdu(TduIdentifier.TypeContinuation, d, (ulong)d.Length, null, null);
-                    rt.AddRange(ntd.Composed);
-                }
-                else
-                {
-                    rt.AddRange(tdu.Composed);
-                }
-
-                previous = tdu.Head ? null : tdu;
-            }
-
-            composed = rt.ToArray();
-
+            return null;
         }
 
         return composed;
+    }
 
+    /// <summary>The content of a typed list, item by item.</summary>
+    static TduBuffer TypedItems(IEnumerable value, Tru tru, Warehouse warehouse, EpConnection connection)
+    {
+        var rt = new TduBuffer(source: value);
+
+        foreach (var i in value)
+        {
+            var tdu = Codec.ComposeInternal(i, warehouse, connection);
+
+            // Structures are deliberately schema-less and therefore have no TRU of their
+            // own; their composed value is a typed byte/dynamic map.
+            var currentTru = tdu.Head || IndexedStructureCodec.ContainsStructure(i?.GetType())
+                ? null
+                : Tru.FromType(i?.GetType(), warehouse);
+
+            rt.AddItem(tdu, tdu.Class == TduClass.Typed && DeclaredTypeDescribes(tru, currentTru, tdu));
+        }
+
+        return rt;
     }
 
     public static Tdu TypedListComposer(IEnumerable value, Type type, Warehouse warehouse, EpConnection connection)
+        => ComposeTypedList(value, type, warehouse, connection).Settled();
+
+    internal static Tdu ComposeTypedList(IEnumerable value, Type type, Warehouse warehouse, EpConnection connection)
     {
         var elementTru = Tru.FromType(type, warehouse);
 
@@ -637,7 +586,7 @@ public static class DataSerializer
         // Preserve them as a dynamic list; the indexed binder reconstructs the requested
         // collection type after parsing.
         if (elementTru == null)
-            return ListComposer(value, warehouse, connection);
+            return ComposeList(value, warehouse, connection);
 
         // A float array is written straight into the TDU: one allocation and one copy.
         if (!elementTru.Nullable)
@@ -649,35 +598,47 @@ public static class DataSerializer
                 return ComposePackedList(MemoryMarshal.AsBytes(doubles.AsSpan()), doubles.Length, sizeof(double), elementTru, value.GetType(), connection);
         }
 
-        byte[] composed = TypedArrayComposer(value, elementTru, warehouse, connection);
-
-        if (composed == null)
+        if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
+
+        var composed = PackedItems(value, elementTru, connection);
+        var items = composed == null ? TypedItems(value, elementTru, warehouse, connection) : null;
 
         var metadata = new TruComposite(TruIdentifier.TypedList, false,
                                     new Tru[] { elementTru }, value.GetType());
 
-        return new Tdu(TduIdentifier.Typed, composed, (uint)composed.Length, metadata, connection);
+        return items != null
+            ? Tdu.Of(TduIdentifier.Typed, metadata, items, connection)
+            : new Tdu(TduIdentifier.Typed, composed, (uint)composed.Length, metadata, connection);
     }
 
+    // One of the values of PropertyValue[] or of its map, bounded as a packet of its own.
+    static void AddPropertyItem(TduBuffer rt, object value, Warehouse warehouse, EpConnection connection)
+    {
+        var tdu = Codec.ComposeInternal(value, warehouse, connection);
+        ParserGuard.EnsureRemotePacketSize(connection, (ulong)tdu.Length);
+        rt.Add(tdu);
+    }
 
     public static Tdu PropertyValueArrayComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposePropertyValueArray(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposePropertyValueArray(object value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
-        var rt = new List<byte>();
+        var rt = new TduBuffer();
         var ar = value as PropertyValue[];
 
         foreach (var pv in ar)
         {
-            rt.AddRange(Codec.Compose(pv.Age, warehouse, connection));
-            rt.AddRange(Codec.Compose(pv.Date, warehouse, connection));
-            rt.AddRange(Codec.Compose(pv.Value, warehouse, connection));
+            AddPropertyItem(rt, pv.Age, warehouse, connection);
+            AddPropertyItem(rt, pv.Date, warehouse, connection);
+            AddPropertyItem(rt, pv.Value, warehouse, connection);
         }
 
-        return new Tdu(TduIdentifier.RawData, rt.ToArray(),
-            (uint)rt.Count, null, null);
+        return Tdu.Of(TduIdentifier.RawData, null, rt, null);
     }
 
     /// <summary>
@@ -687,154 +648,127 @@ public static class DataSerializer
     /// path. Mirrors <see cref="PropertyValueArrayComposer"/> with a leading property index.
     /// </summary>
     public static Tdu PropertyValueMapComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposePropertyValueMap(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposePropertyValueMap(object value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
-        var rt = new List<byte>();
+        var rt = new TduBuffer();
         var map = (Map<ushort, PropertyValue>)value;
 
         foreach (var kv in map)
         {
-            rt.AddRange(Codec.Compose(kv.Key, warehouse, connection));          // property index (u8)
-            rt.AddRange(Codec.Compose(kv.Value.Age, warehouse, connection));    // age
-            rt.AddRange(Codec.Compose(kv.Value.Date, warehouse, connection));   // modification date
-            rt.AddRange(Codec.Compose(kv.Value.Value, warehouse, connection));  // value
+            AddPropertyItem(rt, kv.Key, warehouse, connection);          // property index (u8)
+            AddPropertyItem(rt, kv.Value.Age, warehouse, connection);    // age
+            AddPropertyItem(rt, kv.Value.Date, warehouse, connection);   // modification date
+            AddPropertyItem(rt, kv.Value.Value, warehouse, connection);  // value
         }
 
-        return new Tdu(TduIdentifier.RawData, rt.ToArray(), (uint)rt.Count, null, null);
+        return Tdu.Of(TduIdentifier.RawData, null, rt, null);
     }
 
     public static Tdu TypedMapComposer(object value, Type keyType, Type valueType, Warehouse warehouse, EpConnection connection)
+        => ComposeTypedMap(value, keyType, valueType, warehouse, connection).Settled();
+
+    internal static Tdu ComposeTypedMap(object value, Type keyType, Type valueType, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
-
-        var kt = Tru.FromType(keyType, warehouse);
-        var vt = Tru.FromType(valueType, warehouse);
-
-        //var rt = new List<byte>();
 
         var map = (IMap)value;
 
-        var keys = map.GetKeys();
-        var values = map.GetValues();
-
-        var compsedKeys = TypedArrayComposer(keys, kt, warehouse, connection);
-        var compsedValues = TypedArrayComposer(values, vt, warehouse, connection);
-
-        //var ktb = kt.Compose();
-        //var vtb = vt.Compose();
-
-        //var metadata = DC.Combine(ktb, 0, (uint)ktb.Length, vtb, 0, (uint)vtb.Length);
-
-
-        var keysTdu = new Tdu(TduIdentifier.TypeOfTarget, compsedKeys, (uint)compsedKeys.Length, null, null).Composed;
-        var valuesTdu = new Tdu(TduIdentifier.TypeOfTarget, compsedValues, (uint)compsedValues.Length, null, null).Composed;
-
-        var all = DC.Combine(keysTdu, 0, (uint)keysTdu.Length, valuesTdu, 0, (uint)valuesTdu.Length);
-
-        return new Tdu(TduIdentifier.Typed, all, (uint)all.Length,
-            new TruComposite(TruIdentifier.TypedMap, false, new Tru[] { kt, vt }, value.GetType()), connection);
-
-        //return new Tdu(TduIdentifier.TypedMap, all, (uint)all.Length, metadata);
-
-
-
+        return ComposeEntries(value, map.GetKeys(), map.GetValues(), keyType, valueType, warehouse, connection);
     }
-    public static Tdu TypedDictionaryComposer(object value, Type keyType, Type valueType, Warehouse warehouse, EpConnection connection)
-    {
 
+    public static Tdu TypedDictionaryComposer(object value, Type keyType, Type valueType, Warehouse warehouse, EpConnection connection)
+        => ComposeTypedDictionary(value, keyType, valueType, warehouse, connection).Settled();
+
+    internal static Tdu ComposeTypedDictionary(object value, Type keyType, Type valueType, Warehouse warehouse, EpConnection connection)
+    {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
-        var kt = Tru.FromType(keyType, warehouse);
-        var vt = Tru.FromType(valueType, warehouse);
-
-        //var rt = new List<byte>();
-
         var map = (IDictionary)value;
 
-        var keys = map.Keys;
-        var values = map.Values;
+        return ComposeEntries(value, map.Keys, map.Values, keyType, valueType, warehouse, connection);
+    }
 
-        var compsedKeys = TypedArrayComposer(keys, kt, warehouse, connection);
-        var compsedValues = TypedArrayComposer(values, vt, warehouse, connection);
+    // The keys, then the values, each as the content of a typed list.
+    static Tdu ComposeEntries(object value, IEnumerable keys, IEnumerable values, Type keyType, Type valueType,
+        Warehouse warehouse, EpConnection connection)
+    {
+        var kt = Tru.FromType(keyType, warehouse);
+        var vt = Tru.FromType(valueType, warehouse);
+        var rt = new TduBuffer();
 
+        AddEntries(rt, keys, kt, warehouse, connection);
+        AddEntries(rt, values, vt, warehouse, connection);
 
-        var keysTdu = new Tdu(TduIdentifier.TypeOfTarget, compsedKeys, (uint)compsedKeys.Length, null, null).Composed;
-        var valuesTdu = new Tdu(TduIdentifier.TypeOfTarget, compsedValues, (uint)compsedValues.Length, null, null).Composed;
+        return Tdu.Of(TduIdentifier.Typed,
+            new TruComposite(TruIdentifier.TypedMap, false, new Tru[] { kt, vt }, value.GetType()), rt, connection);
+    }
 
-        var all = DC.Combine(keysTdu, 0, (uint)keysTdu.Length, valuesTdu, 0, (uint)valuesTdu.Length);
+    static void AddEntries(TduBuffer rt, IEnumerable value, Tru tru, Warehouse warehouse, EpConnection connection)
+    {
+        var packed = PackedItems(value, tru, connection);
 
-        return new Tdu(TduIdentifier.Typed, all, (uint)all.Length,
-                             new TruComposite(TruIdentifier.TypedMap, false, new Tru[] { kt, vt },
-                                              value.GetType()),
-                      connection);
-
-
+        if (packed != null)
+            rt.AddContent(packed, TduIdentifier.TypeOfTarget);
+        else
+            rt.AddContent(TypedItems(value, tru, warehouse, connection), TduIdentifier.TypeOfTarget);
     }
 
     public static byte[] DynamicArrayComposer(IEnumerable value, Warehouse warehouse, EpConnection connection)
+        => DynamicItems(value, warehouse, connection)?.ToArray();
+
+    /// <summary>The content of a dynamic list, item by item.</summary>
+    static TduBuffer DynamicItems(IEnumerable value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return null;
 
         // Pre-size the buffer from the element count (when known) to avoid repeated
-        // List<byte> reallocations as items are appended. 4 bytes/element is a rough hint.
+        // reallocations as items are appended. 4 bytes/element is a rough hint.
         var knownCount = value is ICollection collection ? collection.Count : -1;
         if (knownCount >= 0)
             ParserGuard.EnsureRemoteCollectionCount(connection, knownCount, IntPtr.Size);
-        var rt = new List<byte>(knownCount >= 0 ? knownCount * 4 : 16);
+        var rt = new TduBuffer(knownCount >= 0 ? Math.Min(knownCount, int.MaxValue / 8) * 4 : 16, value);
 
-        Tdu? previous = null;
         var count = 0;
 
         foreach (var i in value)
         {
             if (knownCount < 0)
                 ParserGuard.EnsureRemoteCollectionCount(connection, ++count, IntPtr.Size);
-            var tdu = Codec.ComposeInternal(i, warehouse, connection);
-            // A head is written in full, and so is the item after it.
-            if (previous != null && !tdu.Head && tdu.MatchType(previous.Value))
-            {
-                var d = tdu.Composed.Clip(tdu.ContentOffset,
-                    (uint)tdu.Composed.Length - tdu.ContentOffset);
 
-                var ntd = new Tdu(TduIdentifier.TypeContinuation, d, (ulong)d.Length, null, null);
-                rt.AddRange(ntd.Composed);
-            }
-            else
-            {
-                rt.AddRange(tdu.Composed);
-            }
-
-            previous = tdu.Head ? null : tdu;
+            rt.AddItem(Codec.ComposeInternal(i, warehouse, connection));
         }
 
-        return rt.ToArray();
+        return rt;
     }
 
     public static Tdu ResourceListComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposeResourceList(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposeResourceList(object value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
-        var composed = DynamicArrayComposer((IEnumerable)value, warehouse, connection);
-
-        return new Tdu(TduIdentifier.ResourceList, composed,
-            (uint)composed.Length, null, null);
+        return Tdu.Of(TduIdentifier.ResourceList, null, DynamicItems((IEnumerable)value, warehouse, connection), null);
     }
 
     public static Tdu RecordListComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposeRecordList(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposeRecordList(object value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
-        var composed = DynamicArrayComposer((IEnumerable)value, warehouse, connection);
-
-        return new Tdu(TduIdentifier.RecordList,
-            composed, (uint)composed.Length, null, null);
+        return Tdu.Of(TduIdentifier.RecordList, null, DynamicItems((IEnumerable)value, warehouse, connection), null);
     }
 
 
@@ -896,20 +830,27 @@ public static class DataSerializer
         }
     }
 
-    public static unsafe Tdu MapComposer(object value, Warehouse warehouse, EpConnection connection)
+    public static Tdu MapComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposeMap(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposeMap(object value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 1, null, null);
 
-        var rt = new List<byte>();
+        var rt = new TduBuffer();
         var map = (IMap)value;
         var serialized = map.Serialize();
         ParserGuard.EnsureRemoteCollectionCount(connection, serialized.Length, IntPtr.Size);
 
         foreach (var el in serialized)
-            rt.AddRange(Codec.Compose(el, warehouse, connection));
+        {
+            var tdu = Codec.ComposeInternal(el, warehouse, connection);
+            ParserGuard.EnsureRemotePacketSize(connection, (ulong)tdu.Length);
+            rt.Add(tdu);
+        }
 
-        return new Tdu(TduIdentifier.Map, rt.ToArray(), (uint)rt.Count, null, null);
+        return Tdu.Of(TduIdentifier.Map, null, rt, null);
     }
 
     /// <summary>
@@ -950,12 +891,19 @@ public static class DataSerializer
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
-        var tensor = (Tensor)value;
+        return ComposeTensor((Tensor)value, connection).Settled();
+    }
+
+    internal static Tdu ComposeTensor(Tensor tensor, EpConnection connection)
+    {
         var byteLength = (ulong)tensor.ByteLength;
 
         // A tensor is one object whatever its element count, so it is bounded by the peer's
         // allocation limit and not by its collection-item limit.
         ParserGuard.EnsureRemoteAllocation(connection, byteLength, "tensor");
+
+        if (byteLength >= TduContent.Threshold)
+            return Tdu.Defer(TduIdentifier.Typed, TruTensor.ForValue(tensor), tensor, connection);
 
         var tdu = Tdu.CreateTyped(TruTensor.ForValue(tensor), byteLength, connection, out var contentOffset);
         tensor.CopyBytesTo(tdu.Composed.AsSpan(contentOffset, (int)byteLength));
@@ -974,10 +922,17 @@ public static class DataSerializer
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
 
-        var ragged = (RaggedTensor)value;
+        return ComposeRagged((RaggedTensor)value, connection).Settled();
+    }
+
+    internal static Tdu ComposeRagged(RaggedTensor ragged, EpConnection connection)
+    {
         var contentLength = (ulong)ragged.ContentLength;
 
         ParserGuard.EnsureRemoteAllocation(connection, contentLength, "ragged tensor");
+
+        if (contentLength >= TduContent.Threshold)
+            return Tdu.Defer(TduIdentifier.Typed, ragged.Descriptor, ragged, connection);
 
         var tdu = Tdu.CreateTyped(ragged.Descriptor, contentLength, connection, out var contentOffset);
         ragged.WriteContent(tdu.Composed.AsSpan(contentOffset, (int)contentLength));
@@ -1085,12 +1040,15 @@ public static class DataSerializer
     /// Composes an indexed CLR structure using the compatible Map&lt;byte, object&gt; wire shape.
     /// </summary>
     public static Tdu StructureComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposeStructure(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposeStructure(object value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, Array.Empty<byte>(), 0, null, null);
 
         var map = IndexedStructureCodec.ToMap((IndexedStructure)value);
-        return TypedMapComposer(map, typeof(byte), typeof(object), warehouse, connection);
+        return ComposeTypedMap(map, typeof(byte), typeof(object), warehouse, connection);
     }
 
     /// <summary>
@@ -1119,9 +1077,27 @@ public static class DataSerializer
 
     }
 
-    public static unsafe Tdu RecordComposer(object value, Warehouse warehouse, EpConnection connection)
+    /// <summary>
+    /// Adds a field of a record or an element of a tuple: without its descriptor when the
+    /// <paramref name="declared"/> type says everything.
+    /// </summary>
+    internal static void AddMember(TduBuffer rt, in Tdu tdu, object value, Tru declared, Warehouse warehouse)
     {
-        var rt = new List<byte>();
+        var tru = tdu.Head ? null : Tru.FromType(value?.GetType(), warehouse);
+
+        // A head is written in full, even where the declared member fixes every size.
+        if (!tdu.Head && tdu.Class == TduClass.Typed && DeclaredTypeDescribes(declared, tru, tdu))
+            rt.AddContent(tdu, TduIdentifier.TypeOfTarget);
+        else
+            rt.Add(tdu);
+    }
+
+    public static Tdu RecordComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposeRecord(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposeRecord(object value, Warehouse warehouse, EpConnection connection)
+    {
+        var rt = new TduBuffer();
         var record = (IRecord)value;
 
         var recordTru = Tru.FromType(value.GetType(), warehouse);
@@ -1147,29 +1123,27 @@ public static class DataSerializer
         // property) is written with those fields, so a relay passes on what it was given.
         var wire = (record as QuantizedTensor)?.WireFields;
 
+        // A getter that computes its value may change the tensor another field gave, before or after.
+        var stored = true;
+
+        foreach (var property in typeDef.Properties)
+            stored &= property.StoresValue;
+
         for (var i = 0; i < typeDef.Properties.Length; i++)
         {
             var pt = typeDef.Properties[i];
             var propValue = wire != null ? wire[i] : pt.PropertyInfo.GetValue(record, null);
 
             var tdu = Codec.ComposeInternal(propValue, warehouse, connection);
-            var tru = tdu.Head ? null : Tru.FromType(propValue?.GetType(), warehouse);
 
-            // A head is written in full, even where the declared field fixes every size.
-            if (!tdu.Head && tdu.Class == TduClass.Typed && // pt.ValueType.IsTyped() &&
-                DeclaredTypeDescribes(pt.ValueType, tru, tdu))
-            {
-                // strip metadata
-                var len = (uint)tdu.Composed.Length - tdu.ContentOffset;
-                tdu = new Tdu(TduIdentifier.TypeOfTarget,
-                    tdu.Composed.Clip(tdu.ContentOffset, len), len, null, null);
-            }
+            if (!stored)
+                tdu = tdu.Settled();
 
-            rt.AddRange(tdu.Composed);
+            AddMember(rt, tdu, propValue, pt.ValueType, warehouse);
         }
 
         // @TODO: serialize metadata type Id to byte, ushort or uint depending on size.
-        return new Tdu(TduIdentifier.Typed, rt.ToArray(), (uint)rt.Count, recordTru, connection);
+        return Tdu.Of(TduIdentifier.Typed, recordTru, rt, connection);
 
     }
 
@@ -1190,6 +1164,9 @@ public static class DataSerializer
     }
 
     public static Tdu TupleComposer(object value, Warehouse warehouse, EpConnection connection)
+        => ComposeTuple(value, warehouse, connection).Settled();
+
+    internal static Tdu ComposeTuple(object value, Warehouse warehouse, EpConnection connection)
     {
         if (value == null)
             return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
@@ -1199,32 +1176,10 @@ public static class DataSerializer
         var trus = fields.Select(x => Tru.FromType(x.FieldType, warehouse)).ToArray();
 
 
-        var rt = new List<byte>(fields.Length * 4);
+        var rt = new TduBuffer();
 
         for (var i = 0; i < fields.Length; i++)
-        {
-            var tupleValue = list[i];
-            var targetTru = trus[i];
-
-            var tdu = Codec.ComposeInternal(tupleValue, warehouse, connection);
-
-            var valueTru = tdu.Head ? null : Tru.FromType(tupleValue?.GetType(), warehouse);
-
-            // A head is written in full, even where the declared element fixes every size.
-            if (!tdu.Head && tdu.Class == TduClass.Typed && // targetTru.IsTyped() &&
-                DeclaredTypeDescribes(targetTru, valueTru, tdu))
-            {
-                // strip metadata
-                var len = (uint)tdu.Composed.Length - tdu.ContentOffset;
-                tdu = new Tdu(TduIdentifier.TypeOfTarget,
-                    tdu.Composed.Clip(tdu.ContentOffset, len), len, null, null);
-            }
-
-            rt.AddRange(tdu.Composed);
-        }
-
-        //return new Tdu(TduIdentifier.TypedTuple, rt.ToArray(),
-        //    (uint)rt.Count, metadata.ToArray());
+            AddMember(rt, Codec.ComposeInternal(list[i], warehouse, connection), list[i], trus[i], warehouse);
 
         var truIdentifier = trus.Length switch
         {
@@ -1237,8 +1192,7 @@ public static class DataSerializer
             _ => throw new NotSupportedException("Tuples with more than 7 or less than 2 elements are not supported.")
         };
 
-        return new Tdu(TduIdentifier.Typed, rt.ToArray(),
-            (uint)rt.Count, new TruComposite(truIdentifier, false, trus, value.GetType()), connection);
+        return Tdu.Of(TduIdentifier.Typed, new TruComposite(truIdentifier, false, trus, value.GetType()), rt, connection);
 
     }
 

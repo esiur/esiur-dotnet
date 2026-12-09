@@ -162,15 +162,7 @@ partial class EpConnection
     }
 
     byte[] ComposeNotification(EpPacketNotification action, params object[] args)
-    {
-        var composed = Codec.Compose(args, Instance?.Warehouse ?? _serverWarehouse, this);
-        var packet = new byte[1 + composed.Length];
-
-        packet[0] = (byte)(0x20 | (byte)action);
-        Buffer.BlockCopy(composed, 0, packet, 1, composed.Length);
-
-        return packet;
-    }
+        => Codec.ComposePacket((byte)(0x20 | (byte)action), null, args, Instance?.Warehouse ?? _serverWarehouse, this);
 
     /// <summary>
     /// Counts a property notification as outstanding and hands it to the socket. Returns false

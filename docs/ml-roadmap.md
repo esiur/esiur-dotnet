@@ -1,6 +1,6 @@
 # Machine-learning roadmap: work plan
 
-Status: plan. Workstreams A, K, B, C and D are implemented; nothing else here is. Written for an agent that takes one
+Status: plan. Workstreams A, K, B, C, D and E are implemented; nothing else here is. Written for an agent that takes one
 workstream at a time.
 Each workstream that changes the wire starts with a design document of its own; this file says what
 that document has to settle, what to build, and how to know it is done.
@@ -250,6 +250,10 @@ C-contiguous little-endian array.
 measurement recorded in the changelog; no regression in `tests/test_interop_tensors.py`.
 
 ## E. Several tensors in one call (no wire, small)
+
+**Status: implemented.** The forms are in `tensor-type.md`, "Several tensors in one call", and the
+numbers under "Benchmark" there; the examples are `Examples/Infer` in esiur-dotnet and
+`examples/infer` in the others.
 
 **What exists.** Tensors stay packed as record fields, tuple elements, map values and list elements
 ("Inside other values" in `tensor-type.md`), and the fixtures cover each.

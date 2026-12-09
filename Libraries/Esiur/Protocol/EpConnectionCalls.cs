@@ -331,7 +331,7 @@ partial class EpConnection
     void ComposeAndSendCall(uint callbackId, AsyncReply reply, CallState state, object[] target, byte[]? keys,
         object?[] values, bool synchronous)
     {
-        byte[] value;
+        byte[] packet;
 
         try
         {
@@ -363,12 +363,12 @@ partial class EpConnection
                 arguments = prepared.Values.Cast<object>().ToArray();
             }
 
-            value = Leases.ComposeCallRequest(target, arguments, new CallComposeOptions
+            packet = Leases.ComposeCallPacket((byte)(0x60 | (byte)state.Action), callbackId, target, arguments, new CallComposeOptions
             {
                 Warehouse = ParsingWarehouse,
                 Connection = this,
                 SenderParity = OwnLeaseParity,
-            }).Value;
+            });
         }
         catch (Exception ex)
         {
@@ -397,11 +397,7 @@ partial class EpConnection
         if (metrics != null)
             Interlocked.Increment(ref metrics.SentRequests);
 
-        var bl = new BinaryList();
-        bl.AddUInt8((byte)(0x60 | (byte)state.Action))
-          .AddUInt32(callbackId)
-          .AddUInt8Array(value);
-        Send(bl.ToArray());
+        Send(packet);
     }
 
     /// <summary>
@@ -1663,18 +1659,12 @@ partial class EpConnection
         byte[] packet;
         try
         {
-            var composed = Leases.ComposeLeasedReply(prepared.Values[0]!, new CallComposeOptions
+            packet = Leases.ComposeLeasedPacket((byte)(0xA0 | (byte)EpPacketReply.Leased), callback, prepared.Values[0]!, new CallComposeOptions
             {
                 Warehouse = ParsingWarehouse,
                 Connection = this,
                 SenderParity = OwnLeaseParity,
             });
-
-            var bl = new BinaryList();
-            bl.AddUInt8((byte)(0xA0 | (byte)EpPacketReply.Leased))
-              .AddUInt32(callback)
-              .AddUInt8Array(composed.Value);
-            packet = bl.ToArray();
         }
         catch (Exception ex)
         {
