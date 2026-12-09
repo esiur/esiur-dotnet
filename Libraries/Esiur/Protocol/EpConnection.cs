@@ -3189,6 +3189,12 @@ public partial class EpConnection : NetworkConnection, IStore
     //    }
     //}
 
+    /// <summary>
+    /// When the bytes being handled were read off the connection: the deadline of a call counts
+    /// from then, behind a function that holds the thread too (docs/call-deadline.md, "Node").
+    /// </summary>
+    double _receivedAt;
+
     protected override void DataReceived(NetworkBuffer data)
     {
         var msg = data.Read();
@@ -3199,6 +3205,7 @@ public partial class EpConnection : NetworkConnection, IStore
         if (metrics != null)
             Interlocked.Add(ref metrics.ReceivedBytes, msg.LongLength);
 
+        _receivedAt = CallDeadline.Now;
         this.Socket.Hold();
 
         try

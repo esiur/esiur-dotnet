@@ -34,6 +34,16 @@ public sealed class EpCallOptions
     public string? FunctionName { get; set; }
 
     /// <summary>
+    /// The time this call may take, loading a leased result and, for a stream, every item
+    /// included (docs/call-deadline.md). Then it fails here with <c>DeadlineExceeded</c>, whether
+    /// or not its function ran, and the node, which is told, does not run it any more or drops
+    /// its result. Null for none; one that has passed fails the call at once. At most
+    /// 2,147,483,647 milliseconds; a fraction of a millisecond is dropped. An infinite one
+    /// (<see cref="System.Threading.Timeout.InfiniteTimeSpan"/>) is none.
+    /// </summary>
+    public TimeSpan? Deadline { get; set; }
+
+    /// <summary>
     /// A relay: a handle of another connection is composed as a forwarding lease and not loaded,
     /// and the result's handles are kept unloaded (docs/tensor-arguments.md, "Relay").
     /// </summary>
@@ -99,6 +109,16 @@ partial class EpConnection
         /// registered or stops it from registering any and from being sent.
         /// </summary>
         internal bool Ended;
+
+        /// <summary>What the request carries as its <c>Deadline</c>; null for a call without one.</summary>
+        internal int? Deadline;
+
+        /// <summary>When the deadline passes, by <see cref="CallDeadline.Now"/>.</summary>
+        internal double DeadlineEndsAt;
+
+        internal DeadlineTimer? DeadlineTimer;
+
+        internal void StopDeadline() => DeadlineTimer?.Stop();
     }
 
     /// <summary>What the node does at the end of a call it serves (docs/tensor-arguments.md, "Node").</summary>
@@ -107,10 +127,11 @@ partial class EpConnection
         readonly Action? end;
         int ended;
 
-        internal ServedCall(bool relay, object? session, Action? end)
+        internal ServedCall(bool relay, object? session, ServedDeadline deadline, Action? end)
         {
             Relay = relay;
             Session = session;
+            Deadline = deadline;
             this.end = end;
         }
 
@@ -123,13 +144,19 @@ partial class EpConnection
         /// </summary>
         internal readonly object? Session;
 
+        /// <summary>The deadline of the call, which answers it when it passes.</summary>
+        internal readonly ServedDeadline Deadline;
+
         internal bool IsEnded => Volatile.Read(ref ended) == 1;
 
         /// <summary>Ends the argument handles and the admission of the call, after its ending reply. Runs once.</summary>
         internal void End()
         {
-            if (Interlocked.Exchange(ref ended, 1) == 0)
-                end?.Invoke();
+            if (Interlocked.Exchange(ref ended, 1) != 0)
+                return;
+
+            Deadline.TryEnd();
+            end?.Invoke();
         }
     }
 
@@ -148,6 +175,12 @@ partial class EpConnection
 
     /// <summary>Told of every packet this side queues, before it is encrypted. For tests.</summary>
     internal Action<byte[]>? PacketSent { get; set; }
+
+    /// <summary>
+    /// Whether this side leaves deadlines to the other: it reads past that of a request, as a
+    /// node that does not know it, and sets no timer for those of its own calls. For tests.
+    /// </summary>
+    internal bool IgnoreDeadlines { get; set; }
 
     readonly object _callsLock = new object();
     readonly Dictionary<uint, CallState> _calls = new Dictionary<uint, CallState>();
@@ -173,7 +206,19 @@ partial class EpConnection
     public AsyncReply InvokeWith(uint instanceId, ushort index, object arguments, EpCallOptions options)
         => SendRequest(EpPacketRequest.InvokeFunction, CallValue(new object[] { instanceId, index }, arguments, options));
 
-    /// <summary>As <see cref="StaticCall"/>, with the handle API of <see cref="InvokeLeased"/>.</summary>
+    /// <summary>As <see cref="InvokeWith"/>, for a function that streams.</summary>
+    public AsyncStreamReply<T> InvokeStreamWith<T>(uint instanceId, ushort index, object arguments,
+        StreamMode streamMode, EpCallOptions options)
+        => SendStreamInvoke<T>(instanceId, index, arguments, streamMode, options);
+
+    /// <summary>
+    /// Calls the procedure <paramref name="procedureCall"/> with the arguments in either form, as
+    /// <see cref="InvokeWith"/> takes them, and the options of the call.
+    /// </summary>
+    public AsyncReply CallWith(string procedureCall, object arguments, EpCallOptions options)
+        => SendRequest(EpPacketRequest.ProcedureCall, CallValue(new object[] { procedureCall }, arguments, options));
+
+    /// <summary>As <see cref="StaticCall(ulong, ushort, object)"/>, with the handle API of <see cref="InvokeLeased"/>.</summary>
     public AsyncReply StaticCallLeased(ulong typeId, ushort index, object parameters)
         => SendRequest(EpPacketRequest.StaticCall,
             CallValue(new object[] { typeId, index }, parameters, new EpCallOptions { Leased = true }));
@@ -212,11 +257,27 @@ partial class EpConnection
     /// handle of this session is returned to its owner. The leases are registered before the
     /// request is queued and end with the call, after its ending reply's returns to owner are
     /// resolved. A caller that gives up (the reply fails here, by a timeout or a cancel, before
-    /// the node answers) ends them and sends <c>LeaseEnded</c>.
+    /// the node answers) ends them and sends <c>LeaseEnded</c>. Its deadline is one such
+    /// (docs/call-deadline.md, "Caller").
     /// </summary>
     TReply SendCall<TReply>(EpPacketRequest action, CallRequestValue call, Func<uint, TReply> makeReply)
         where TReply : AsyncReply
     {
+        var calledAt = CallDeadline.Now;
+        int? deadline;
+
+        try
+        {
+            deadline = CallDeadline.MillisecondsOf(call.Options.Deadline);
+        }
+        catch (AsyncException ex)
+        {
+            // Nothing is sent.
+            var refusedReply = makeReply(0);
+            refusedReply.TriggerError(ex);
+            return refusedReply;
+        }
+
         var callbackId = NextCallbackId();
         var reply = makeReply(callbackId);
         var state = new CallState(action, call.Options);
@@ -225,12 +286,20 @@ partial class EpConnection
         lock (_callsLock)
             _calls[callbackId] = state;
 
+        if (deadline != null)
+        {
+            state.Deadline = deadline;
+            state.DeadlineEndsAt = calledAt + deadline.Value;
+        }
+
         // A reply that fails here while the request is still pending is the caller giving up.
         reply.Error(_ =>
         {
             if (TakeRequest(callbackId, reply))
                 GiveUpCall(callbackId);
         });
+
+
 
         // A QuantizedTensor argument that breaks a rule of its own fails the call here, before
         // anything is leased or sent; a relay forwards what it was given unchecked
@@ -264,6 +333,10 @@ partial class EpConnection
 
         state.Pinned = pinned;
         LeaseTables.PinHandles(pinned);
+
+        // Not before: a call that its deadline ends from here on finds all that it pinned.
+        if (deadline != null && !IgnoreDeadlines)
+            StartCallDeadline(callbackId, reply, state);
 
         object?[]? ready;
         AsyncReply<object?[]>? loading;
@@ -301,6 +374,27 @@ partial class EpConnection
         return reply;
     }
 
+    /// <summary>Starts the timer of a call's deadline, which stops when the call resolves (docs/call-deadline.md, "Caller").</summary>
+    void StartCallDeadline(uint callbackId, AsyncReply reply, CallState state)
+    {
+        state.DeadlineTimer = DeadlineTimer.Start(state.DeadlineEndsAt, () =>
+        {
+            try
+            {
+                reply.TriggerError(CallDeadline.Exceeded(state.Deadline!.Value));
+            }
+            finally
+            {
+                // A stream that was terminated here has no error to take, and is given up all the same.
+                if (TakeRequest(callbackId, reply))
+                    GiveUpCall(callbackId);
+            }
+        });
+
+        reply.Then(_ => state.StopDeadline());
+        reply.Error(_ => state.StopDeadline());
+    }
+
     /// <summary>The call's argument leases end, and its pins with them, on every path that fails it.</summary>
     void FailCall(uint callbackId, AsyncReply reply, CallState state, AsyncException error)
     {
@@ -309,6 +403,7 @@ partial class EpConnection
             if (_calls.TryGetValue(callbackId, out var current) && ReferenceEquals(current, state))
                 _calls.Remove(callbackId);
 
+        state.StopDeadline();
         EndCallState(state);
         reply.TriggerError(error);
     }
@@ -335,6 +430,17 @@ partial class EpConnection
 
         try
         {
+            if (!synchronous && state.Deadline is int milliseconds)
+            {
+                // What is left after the loads, never less than there is: the node's clock may
+                // run longer than this side's.
+                var left = Math.Ceiling(state.DeadlineEndsAt - CallDeadline.Now);
+                if (left <= 0)
+                    throw CallDeadline.Exceeded(milliseconds);
+
+                state.Deadline = (int)Math.Min(left, milliseconds);
+            }
+
             var prepared = PrepareLeases(values, LeaseOwnership.OfCall(state.Key), state.Options.Forward,
                 state.Options.CountAgainst);
 
@@ -368,6 +474,7 @@ partial class EpConnection
                 Warehouse = ParsingWarehouse,
                 Connection = this,
                 SenderParity = OwnLeaseParity,
+                Deadline = state.Deadline,
             });
         }
         catch (Exception ex)
@@ -384,6 +491,7 @@ partial class EpConnection
                 // as it always was; the call is forgotten first.
                 TakeRequest(callbackId, reply);
                 TakeCallState(callbackId);
+                state.StopDeadline();
                 EndCallState(state);
                 throw;
             }
@@ -414,16 +522,24 @@ partial class EpConnection
         lock (state)
             state.Ended = true;
 
+        state.StopDeadline();
         LeaseTables.EndCallLeases(state.Key, giveUp: true);
         UnpinCall(state);
     }
 
     /// <summary>The call ended with a reply or a failure: its argument leases end, with no packet.</summary>
-    void EndCall(uint callbackId)
+    /// <param name="resolved">Whether nothing is left to wait for; a result that is still decoded
+    /// counts against the deadline.</param>
+    void EndCall(uint callbackId, bool resolved = true)
     {
         var state = TakeCallState(callbackId);
-        if (state != null)
-            EndCallState(state);
+        if (state == null)
+            return;
+
+        if (resolved)
+            state.StopDeadline();
+
+        EndCallState(state);
     }
 
     void EndCallState(CallState state)
@@ -1050,6 +1166,8 @@ partial class EpConnection
                 return;
             }
 
+            // A caller that gave up meanwhile takes no handle.
+            req.Error(_ => LeaseTables.ReleaseHandles(handles));
             req.Trigger(ReplaceLeaseRefs(read.Value, reference => values[reference], keepRecord: true));
             return;
         }
@@ -1207,13 +1325,13 @@ partial class EpConnection
     /// failure is answered here, and <paramref name="then"/> does not run.
     /// </summary>
     async void ServeCall(uint callback, FunctionDef ft, CallRequestRead read, bool relay, object session,
-        Action<object, ServedCall> then)
+        ServedDeadline deadline, Action<object, ServedCall> then)
     {
         BoundCall? bound;
 
         try
         {
-            bound = await BindCall(callback, ft, read, relay, session);
+            bound = await BindCall(callback, ft, read, relay, session, deadline);
         }
         catch (Exception ex)
         {
@@ -1222,7 +1340,10 @@ partial class EpConnection
         }
 
         if (bound == null)
+        {
+            deadline.TryEnd();
             return;
+        }
 
         try
         {
@@ -1244,15 +1365,18 @@ partial class EpConnection
     /// <para>
     /// Nothing is resolved, held or answered once <paramref name="session"/>, the one the call
     /// arrived on, has ended: its ids may name other leases in the next session, and its callback
-    /// id is not one of that session's.
+    /// id is not one of that session's; nor once <paramref name="deadline"/> has passed, which
+    /// answers the call and stops its loads.
     /// </para>
     /// </summary>
-    async Task<BoundCall?> BindCall(uint callback, FunctionDef ft, CallRequestRead read, bool relay, object session)
+    async Task<BoundCall?> BindCall(uint callback, FunctionDef ft, CallRequestRead read, bool relay, object session,
+        ServedDeadline deadline)
     {
         BoundCall? Answer(ErrorType type, ushort code, string message)
         {
-            // A call whose connection closed while it loaded is not answered.
-            if (LeaseTables.IsSession(session))
+            // A call whose connection closed while it loaded is not answered, nor is one again
+            // whose deadline passed.
+            if (LeaseTables.IsSession(session) && deadline.TryEnd())
             {
                 try
                 {
@@ -1267,8 +1391,9 @@ partial class EpConnection
             return null;
         }
 
-        // A call whose session ended while its managers ran is dropped, unanswered.
-        if (!LeaseTables.IsSession(session))
+        // A call whose session ended while its managers ran is dropped, unanswered, and one whose
+        // deadline passed is answered by that.
+        if (!LeaseTables.IsSession(session) || deadline.Check())
             return null;
 
         // A QuantizedTensor argument is checked by its own rules (docs/tensor-quantized.md,
@@ -1281,7 +1406,7 @@ partial class EpConnection
             if (refused != null)
                 return Answer(refused.Type, (ushort)refused.Code, refused.Message);
 
-            return new BoundCall(read.Arguments, new ServedCall(relay, session, null));
+            return new BoundCall(read.Arguments, new ServedCall(relay, session, deadline, null));
         }
 
         // Returns to owner: this side's own leases, used as they are; they are not idle while the call runs.
@@ -1351,7 +1476,7 @@ partial class EpConnection
         var held = new List<(LeaseRef Ref, TensorLease Handle)>();
         LeaseAdmission? admission = null;
 
-        var call = new ServedCall(relay, session, () =>
+        var call = new ServedCall(relay, session, deadline, () =>
         {
             LeaseTables.EndHandles(held.Select(entry => entry.Handle).ToArray());
             admission?.Release();
@@ -1373,6 +1498,11 @@ partial class EpConnection
         foreach (var (reference, handle) in held)
             bound[reference] = handle;
 
+        // At the deadline the loads fail, and what a running function reads from its handles, then
+        // and after.
+        if (held.Count > 0)
+            deadline.WhenPassed(() => LeaseTables.StopReads(held.Select(entry => entry.Handle).ToArray()));
+
         // Admission and loads; a handle parameter allocates only what it reads.
         var loads = held.Where(entry => !AsHandle(entry.Ref)).ToArray();
         var forwardedBytes = forwardedLoads.Sum(entry => entry.Source.Head.ByteLength);
@@ -1381,7 +1511,7 @@ partial class EpConnection
         {
             try
             {
-                var loaded = await LeaseTables.LoadArguments(loads.Select(entry => entry.Handle).ToArray(), forwardedBytes);
+                var loaded = await LeaseTables.LoadArguments(loads.Select(entry => entry.Handle).ToArray(), forwardedBytes, deadline);
                 admission = loaded.Admission;
 
                 // The call may have ended while it loaded: what it admitted is released with it.
@@ -1403,13 +1533,14 @@ partial class EpConnection
         // read for this call and not kept in the handle.
         foreach (var (reference, source) in forwardedLoads)
         {
-            if (call.IsEnded || !LeaseTables.IsSession(session))
+            if (call.IsEnded || !LeaseTables.IsSession(session) || deadline.Check())
                 break;
 
             try
             {
                 bound[reference] = ConnectionLeases.WholeOf(source.Head,
-                    await source.GetRegion(new int[source.Head.ShapeArray.Length], source.Head.ShapeArray));
+                    await source.Record.Owner.ReadRegion(source.Record, source,
+                        new int[source.Head.ShapeArray.Length], source.Head.ShapeArray, deadline));
             }
             catch (Exception ex)
             {
@@ -1418,7 +1549,7 @@ partial class EpConnection
             }
         }
 
-        if (call.IsEnded || !LeaseTables.IsSession(session))
+        if (call.IsEnded || !LeaseTables.IsSession(session) || deadline.Check())
         {
             call.End();
             return null;
@@ -1493,10 +1624,24 @@ partial class EpConnection
     /// <summary>
     /// Whether a call can still be answered: its connection is open and in the session the call
     /// arrived on. A reply to it in another session would carry an old callback id, and its result
-    /// leases would outlive their holder.
+    /// leases would outlive their holder. A call whose deadline has passed is answered by that,
+    /// here if its timer is late (docs/call-deadline.md, "Node", step 4).
     /// </summary>
     bool Answers(ServedCall call)
-        => call.Session == null ? IsConnected : LeaseTables.IsSession(call.Session);
+        => !call.Deadline.Check() && (call.Session == null ? IsConnected : LeaseTables.IsSession(call.Session));
+
+    /// <summary>
+    /// Whether a call can still be answered, and is by whoever asks: its deadline does not any
+    /// more.
+    /// </summary>
+    bool Claims(ServedCall call) => Answers(call) && call.Deadline.TryEnd();
+
+    /// <summary>Answers a call with an error, unless its deadline answered it.</summary>
+    void SendCallError(ServedDeadline? deadline, ErrorType type, uint callback, ushort code, string message = "")
+    {
+        if (deadline == null || deadline.TryEnd())
+            SendError(type, callback, code, message);
+    }
 
     /// <summary>Handles of another connection that a relay would have forwarded: released when they are not.</summary>
     void ReleaseForwarded(object? value, ServedCall call)
@@ -1521,8 +1666,8 @@ partial class EpConnection
     /// decides which tensors in positions 7 and 8 are leased; with a lease the reply is
     /// <c>Leased</c>, the leases registered before it is queued, and <c>Completed</c> otherwise. A
     /// result lease past this side's bounds is not created, and the answer is Execution
-    /// <c>ParserLimitExceeded</c>. The call ends after the reply. A call whose session ended is
-    /// not answered, and nothing of its result is leased.
+    /// <c>ParserLimitExceeded</c>. The call ends after the reply. A call whose session ended, or
+    /// whose deadline passed, is not answered here, and nothing of its result is leased.
     /// </summary>
     void SendCallResult(FunctionDef ft, uint callback, object? result, ServedCall call)
     {
@@ -1538,7 +1683,7 @@ partial class EpConnection
         if (mismatch != null)
         {
             ReleaseForwarded(result, call);
-            SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
+            SendCallError(call.Deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
                 $"Return value of `{ft.Name}` {mismatch}");
             call.End();
             return;
@@ -1550,7 +1695,7 @@ partial class EpConnection
         var refused = call.Relay ? null : QuantizedTensor.RefusalOf(result);
         if (refused != null)
         {
-            SendError(refused.Type, callback, (ushort)refused.Code, refused.Message);
+            SendCallError(call.Deadline, refused.Type, callback, (ushort)refused.Code, refused.Message);
             call.End();
             return;
         }
@@ -1564,7 +1709,7 @@ partial class EpConnection
         }
         catch (AsyncException error)
         {
-            SendError(error.Type, callback, (ushort)error.Code, error.Message);
+            SendCallError(call.Deadline, error.Type, callback, (ushort)error.Code, error.Message);
             call.End();
             return;
         }
@@ -1597,7 +1742,7 @@ partial class EpConnection
             }
         }).Error(error =>
         {
-            if (Answers(call))
+            if (Claims(call))
                 SendError(error.Type, callback, (ushort)error.Code, error.Message);
             call.End();
         });
@@ -1605,7 +1750,8 @@ partial class EpConnection
 
     void SendResult(uint callback, object? value, ServedCall call)
     {
-        if (!Answers(call))
+        // Everything below answers the call.
+        if (!Claims(call))
         {
             ReleaseForwarded(value, call);
             return;
@@ -1701,7 +1847,7 @@ partial class EpConnection
     /// </summary>
     void SendCallFailure(uint callback, Exception exception, ServedCall call)
     {
-        if (!Answers(call))
+        if (!Claims(call))
         {
             call.End();
             return;

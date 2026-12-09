@@ -73,6 +73,12 @@ public static class LeaseErrors
     public static string LeasesCount(int ids, int heads)
         => $"Leases names {ids} {(ids == 1 ? "id" : "ids")} for {heads} {(heads == 1 ? "head" : "heads")}.";
 
+    /// <summary>The <c>Deadline</c> of a call request is no integer in its range (docs/call-deadline.md).</summary>
+    public const string Deadline = "The deadline must be an integer from 0 to 2147483647.";
+
+    /// <summary>A call whose deadline passed, by the <c>Deadline</c> its request carried.</summary>
+    public static string DeadlineExceeded(int milliseconds) => $"The deadline of {milliseconds} ms passed.";
+
     /// <summary>A request with fewer items than a call has.</summary>
     public static string CallItems(int items, int needed) => $"A call request has {needed} items; this one has {items}.";
 
@@ -130,12 +136,16 @@ public sealed class CallRequestRead
     /// <summary>The leased values in the order of their heads in the bytes; <c>Leases[i].LeaseId</c> is <c>Leases</c> item <i>i</i>.</summary>
     public LeaseRef[] Leases { get; }
 
-    internal CallRequestRead(object?[] target, CallArgumentsForm form, object arguments, LeaseRef[] leases)
+    /// <summary><c>Deadline</c>: the milliseconds from the arrival of the request; null for none (docs/call-deadline.md).</summary>
+    public int? Deadline { get; }
+
+    internal CallRequestRead(object?[] target, CallArgumentsForm form, object arguments, LeaseRef[] leases, int? deadline)
     {
         Target = target;
         Form = form;
         Arguments = arguments;
         Leases = leases;
+        Deadline = deadline;
     }
 }
 
@@ -148,15 +158,28 @@ public sealed class CallTargetRead
     /// <summary>The items before <c>Arguments</c>: <c>ResourceId</c> and <c>Index</c>, <c>TypeId</c> and <c>Index</c>, or <c>Name</c>.</summary>
     public object?[] Target { get; }
 
+    /// <summary>
+    /// <c>Deadline</c>: the milliseconds from the arrival of the request; null for none, and for
+    /// a request whose <c>Leases</c> or <c>Deadline</c> breaks a rule, which
+    /// <see cref="Leases.ReadCallArguments"/> refuses.
+    /// </summary>
+    public int? Deadline { get; }
+
     internal ParsedTdu ArgumentsItem { get; }
     internal ParsedTdu LeasesItem { get; }
     internal CallReadOptions Options { get; }
 
-    internal CallTargetRead(object?[] target, ParsedTdu argumentsItem, ParsedTdu leasesItem, CallReadOptions options)
+    /// <summary>Why <c>Leases</c> or <c>Deadline</c> is refused, when it was read with the target.</summary>
+    internal Exception? Refusal { get; }
+
+    internal CallTargetRead(object?[] target, ParsedTdu argumentsItem, ParsedTdu leasesItem, int? deadline,
+        Exception? refusal, CallReadOptions options)
     {
         Target = target;
         ArgumentsItem = argumentsItem;
         LeasesItem = leasesItem;
+        Deadline = deadline;
+        Refusal = refusal;
         Options = options;
     }
 }
@@ -203,6 +226,9 @@ public sealed class CallComposeOptions
 
     /// <summary>The parity of the sender; when given, an id of it named twice is refused here.</summary>
     public LeaseParity? SenderParity { get; set; }
+
+    /// <summary><c>Deadline</c> of a call request: the milliseconds left; null leaves it out (docs/call-deadline.md).</summary>
+    public int? Deadline { get; set; }
 }
 
 /// <summary>
@@ -403,6 +429,58 @@ public static class Leases
     internal static bool IsTuple(TruIdentifier identifier)
         => identifier is TruIdentifier.Tuple2 or TruIdentifier.Tuple3 or TruIdentifier.Tuple4
             or TruIdentifier.Tuple5 or TruIdentifier.Tuple6 or TruIdentifier.Tuple7;
+
+    /// <summary>
+    /// The value of a <c>Deadline</c> item, an integer of any width, and null for <c>Null</c>
+    /// (docs/call-deadline.md, "Wire").
+    /// </summary>
+    /// <exception cref="CallValueException">Any other value.</exception>
+    static int? ReadDeadlineItem(ParsedTdu item)
+    {
+        var signed = false;
+
+        switch (item.Identifier)
+        {
+            case TduIdentifier.Null:
+                return null;
+            case TduIdentifier.UInt8:
+            case TduIdentifier.UInt16:
+            case TduIdentifier.UInt32:
+            case TduIdentifier.UInt64:
+            case TduIdentifier.UInt128:
+                break;
+            case TduIdentifier.Int8:
+            case TduIdentifier.Int16:
+            case TduIdentifier.Int32:
+            case TduIdentifier.Int64:
+            case TduIdentifier.Int128:
+                signed = true;
+                break;
+            default:
+                throw new CallValueException(LeaseErrors.Deadline);
+        }
+
+        // Little-endian: what a 32-bit integer does not hold is out of range, and a negative
+        // value has the top bit of its width.
+        var length = (int)item.PayloadLength;
+        ulong value = 0;
+
+        for (var i = length - 1; i >= 0; i--)
+        {
+            var part = item.Data[item.PayloadOffset + (uint)i];
+
+            if ((i >= 4 && part != 0) || (signed && i == length - 1 && part >= 0x80))
+                throw new CallValueException(LeaseErrors.Deadline);
+
+            if (i < 4)
+                value = (value << 8) | part;
+        }
+
+        if (value > int.MaxValue)
+            throw new CallValueException(LeaseErrors.Deadline);
+
+        return (int)value;
+    }
 
     static uint[] Numbers(object? values)
         => values is uint[] ids
@@ -726,7 +804,8 @@ public static class Leases
     /// <summary>
     /// The first half of <see cref="ReadCallRequest"/>: the items of the call request at
     /// <paramref name="offset"/> and its target, decoded; <c>Arguments</c> and <c>Leases</c>
-    /// located and not read. A node resolves the target and applies its managers between the two
+    /// located and not read. <c>Deadline</c>, which counts from now on, is read when the request
+    /// has it, and <c>Leases</c> then is checked before it (docs/call-deadline.md). A node resolves the target and applies its managers between the two
     /// halves, so that nothing in the arguments is decoded for a call it refuses
     /// (docs/tensor-arguments.md, "Node", step 1).
     /// </summary>
@@ -755,7 +834,24 @@ public static class Leases
             target[i] = await Settle(Codec.ParseAsync(current, connection!, options.RequestSequence!));
         }
 
-        return new CallTargetRead(target, items[targetCount], items[targetCount + 1], options);
+        int? deadline = null;
+        Exception? refusal = null;
+
+        if (items.Count > targetCount + 2)
+        {
+            try
+            {
+                // Told in the order of the items: what is wrong with Leases comes first.
+                await ReadLeasesItem(items[targetCount + 1], items[targetCount], options);
+                deadline = ReadDeadlineItem(items[targetCount + 2]);
+            }
+            catch (Exception ex)
+            {
+                refusal = Unwrap(ex);
+            }
+        }
+
+        return new CallTargetRead(target, items[targetCount], items[targetCount + 1], deadline, refusal, options);
     }
 
     /// <summary>
@@ -767,6 +863,9 @@ public static class Leases
     {
         var options = call.Options;
 
+        if (call.Refusal != null)
+            throw call.Refusal;
+
         // The ids first: they are paired with the heads as the heads are read.
         var ids = await ReadLeasesItem(call.LeasesItem, call.ArgumentsItem, options);
         var counter = new HeadCounter(ids, options.SenderParity);
@@ -774,7 +873,7 @@ public static class Leases
         var (form, arguments) = await ReadArguments(call.ArgumentsItem, counter, options);
         counter.Check();
 
-        return new CallRequestRead(call.Target, form, arguments, counter.Leases.ToArray());
+        return new CallRequestRead(call.Target, form, arguments, counter.Leases.ToArray(), call.Deadline);
     }
 
     /// <summary>
@@ -949,7 +1048,8 @@ public static class Leases
     /// (the indexed <c>TypedMap&lt;UInt8, Dynamic&gt;</c>). An argument may be a
     /// <see cref="LeaseRef"/>, or a <see cref="LeasedComposite"/> holding some; a lease is written
     /// as its head, in the complete typed form, and its id goes into <c>Leases</c> in byte order.
-    /// <c>Leases</c> is <c>Null</c> when there is no head.
+    /// <c>Leases</c> is <c>Null</c> when there is no head. <c>Deadline</c> follows when
+    /// <paramref name="options"/> give one.
     /// </summary>
     /// <param name="target">The items before <c>Arguments</c>, e.g. <c>[resourceId, index]</c>.</param>
     /// <exception cref="InvalidOperationException">A lease anywhere else, or a <see cref="TensorHead"/> that is no lease.</exception>
@@ -979,6 +1079,14 @@ public static class Leases
 
         items.AddItem(composed);
         items.AddItem(LeasesItem(leases, warehouse, connection));
+
+        if (options?.Deadline is int deadline)
+        {
+            if (deadline < 0)
+                throw new ArgumentOutOfRangeException(nameof(options), LeaseErrors.Deadline);
+
+            items.AddItem(Codec.ComposeInternal((uint)deadline, warehouse, connection!));
+        }
 
         var value = Tdu.Of(TduIdentifier.List, null, items, null);
         ParserGuard.EnsureRemotePacketSize(connection, (ulong)value.Length);

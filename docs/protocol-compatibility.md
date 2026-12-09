@@ -50,7 +50,8 @@ element of `tensor-bfloat16.md` and the `Float8E4M3` and `Float8E5M2` elements o
 `tensor-quantized.md`), the well-known definitions of `tensor-quantized.md`, the ragged tensors of
 `tensor-ragged.md`, packed float lists, `PropertyRegionModified`, tensor heads,
 `GetPropertyRegion`, `SetPropertyRegion`, the leased arguments and results of
-`tensor-arguments.md`, and the requests every library answers. A request outside the baseline that
+`tensor-arguments.md`, the call deadlines of `call-deadline.md`, and the requests every library
+answers. A request outside the baseline that
 has no feature number is probed: the answer `NotSupported` or `NotImplemented` means the peer does
 not have it.
 
@@ -97,6 +98,14 @@ The leases of `tensor-arguments.md` put these items in the baseline:
 - **Regions of a ragged value** address its values tensor, in `GetPropertyRegion`,
   `GetLeaseRegion`, `SetPropertyRegion`, `PropertyRegionModified` and the `Regions` of a reattach
   reply. A ragged `Value` of a region is refused.
+
+`call-deadline.md` puts these items in the baseline:
+
+- **`Deadline`**, an optional item after the `Leases` of `InvokeFunction`, `StaticCall` and
+  `ProcedureCall`: the milliseconds the call has left, an integer from 0 to 2,147,483,647, or
+  `Null` for none. Any other value is answered `ParseError`. A node that does not know it ignores
+  it.
+- **Exception code** 50 `DeadlineExceeded`, a Management error.
 
 ## What a peer does with what it does not know
 
@@ -188,6 +197,7 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Well-known `Esiur.QuantizedTensor` record and its validation at the member boundary (baseline) | yes | yes | yes | yes |
 | Leased arguments and results, `GetLeaseRegion`, `LeaseEnded` (baseline) | yes | yes | yes | yes |
 | Ragged tensors (TRU `0x4A`), ragged heads and leases, regions of the values tensor (baseline) | yes | yes | yes | yes |
+| Call deadlines: sends `Deadline` and ends a call at it (baseline) | yes | yes | yes | yes |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
 | Sends `KeepAlive` | no (timer not started) | no | no | no |

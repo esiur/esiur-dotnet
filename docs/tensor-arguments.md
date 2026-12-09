@@ -171,8 +171,8 @@ The lease wins on the points that decide K:
 6. **A result can outlive the call**: read later, in parts, passed back without moving (a KV cache
    that stays on the node), or passed on.
 7. **A cancellation lever.** A caller that gives up ends its argument leases, and a node that is
-   still loading fails the call without running the function. Non-stream calls have no
-   cancellation today.
+   still loading fails the call without running the function. A non-stream call that runs is
+   cancelled only at its deadline (`call-deadline.md`).
 
 What the lease costs: an explicit release (a few bytes per result), an idle timeout for leases the
 holder forgets, heads paired with ids by byte order rather than in place, and a request code.
@@ -186,10 +186,10 @@ No document described the call requests until now; this section is that descript
 
 | Request | Code | Items |
 |---|---|---|
-| `InvokeFunction` | `0x0` | `ResourceId`, `Index`, `Arguments`, `Leases` |
-| `ProcedureCall` | `0x19` | `Name`, `Arguments`, `Leases` |
-| `StaticCall` | `0x1A` | `TypeId`, `Index`, `Arguments`, `Leases` |
-| `IndirectCall` | `0x1B` | not implemented in any library; takes `Leases` after its arguments when it is |
+| `InvokeFunction` | `0x0` | `ResourceId`, `Index`, `Arguments`, `Leases`, `Deadline` |
+| `ProcedureCall` | `0x19` | `Name`, `Arguments`, `Leases`, `Deadline` |
+| `StaticCall` | `0x1A` | `TypeId`, `Index`, `Arguments`, `Leases`, `Deadline` |
+| `IndirectCall` | `0x1B` | not implemented in any library; takes `Leases` and `Deadline` after its arguments when it is |
 
 Only .NET has procedures, so only a .NET node serves a `ProcedureCall` and leases its arguments and
 result. Go can send one as a caller, and every library reads and refuses its bytes as the fixture
@@ -206,8 +206,10 @@ pins them.
   heads appear in the bytes, or `Null` when `Arguments` has no head (never an empty list). It is
   always present.
 
-Workstream I (step 3) adds its deadline to these requests. K recommends it go before `Arguments`,
-so that a node reads it with the target, before it parses or reads any argument.
+* `Deadline` is the milliseconds the call has left when the request is composed, an integer from 0 to
+  2,147,483,647 in the fewest bytes. It is left out when the call has no deadline, and `Null` is
+  read as none. Any other value is answered `ParseError`: "The deadline must be an integer from 0
+  to 2147483647." What both sides do with it is in `call-deadline.md`.
 
 ### Where a head is valid
 
@@ -354,6 +356,8 @@ Argument leases end with their call and need no `LeaseEnded`, except when the ca
 * `TransferFailed` = 49, Management: a leased value could not be read (a read failed, the lease
   ended, a wrong age, an unknown return-to-owner id). A node answers a call with it; a caller fails a
   call or a handle with it locally.
+* `DeadlineExceeded` = 50, Management: the deadline of a call passed before its reply
+  (`call-deadline.md`).
 
 Every library also answers an inline argument tensor above its allocation limit with the
 Management error `ParserLimitExceeded`. Before K, TypeScript, Python and Go answered `ParseError`,
@@ -453,7 +457,7 @@ byte order by construction.
 3. **The call ends** at its ending reply (`Completed`, `Leased`, `PermissionError`,
    `ExecutionError`, or the final `Completed` of a stream) or at the connection's close; its
    argument leases end then, with no packet, after the reply's return-to-owner ids are resolved
-   (see "Lease ids"). When the caller **gives up** (a local timeout, a cancel, I's deadline), it
+   (see "Lease ids"). When the caller **gives up** (a local timeout, a cancel, its deadline), it
    ends the argument leases and sends `LeaseEnded` for them, so a node that is still loading stops
    at once, answers `TransferFailed` and never runs the function. A node already running is not
    stopped by it; its later reads fail. A `Leased` reply whose callback id the caller no longer
@@ -653,11 +657,12 @@ refusal of a live event applies to them.
   elements of exactly this region follow on the bulk stream bound to this reply's callback id". A
   lease read has no ordering duty toward notifications and a constant age, so it is the easiest case
   to move.
-* **I step 3 (deadline).** Recommended place: before `Arguments` (see "Call requests"). Time a node
-  spends waiting for admission and loading argument leases counts against the deadline; at the
-  deadline the node stops reading and answers with I's error, and the caller's argument leases end
-  with that reply. A caller whose deadline passes gives up as in "Caller", step 3. Result leases
-  outlive the call by design and are bounded by the idle timeout, not by the deadline.
+* **I step 3 (deadline).** `Deadline` is the last item of a call request, after `Leases`
+  (`call-deadline.md`). Time a node spends waiting for admission and loading argument leases counts
+  against the deadline; at the deadline the node stops reading and answers `DeadlineExceeded`, and
+  the caller's argument leases end with that reply. A caller whose deadline passes gives up as in
+  "Caller", step 3. Result leases outlive the call by design and are bounded by the idle timeout,
+  not by the deadline.
 
 ## Limits and memory bounds
 
@@ -730,7 +735,7 @@ given, where 0 is the default and a negative value no bound; the settings a Go c
 |---|---|
 | The connection closes | Both lease tables of the connection end. Calls waiting for admission or loading argument leases fail and do not run; their reply is not sent. Lease reads in flight fail as pending requests do ("Connection closed"); a caller loading a result fails the call; handles report `TransferFailed`. A reattach restores no lease, and a reconnect is a new session even on the same connection object: every handle of the closed session is dead (composing it or reading it fails locally with `TransferFailed`, releasing it sends nothing, see "Sender: head or inline", rule 4), so no id of the old session reaches the new one, and the caller calls again. A function that had already run has done its work once, and the caller cannot tell, as for any call whose reply is lost today. |
 | The holder never reads or releases a result | `LeaseIdleTimeout` ends it with `LeaseEnded` `Timeout`. |
-| The node never replies | The argument leases live as long as the call: until the connection closes, the caller gives up, or I's deadline passes. The caller pins its own tensor, which it holds anyway. |
+| The node never replies | The argument leases live as long as the call: until the connection closes, the caller gives up, or the call's deadline passes. The caller pins its own tensor, which it holds anyway. |
 | The caller gives up | Its argument leases end and `LeaseEnded` is sent. A node still loading answers `TransferFailed` (the caller drops it) and does not run the function; a node already running is not stopped, and its later reads fail. A `Leased` reply that arrives after it is parsed for its `Leases`, which are released with `LeaseEnded`. |
 | The owner stops answering reads | The holder's `LeaseStallTimeout` fails the load with Management `Timeout`: at a node the call is answered with it and does not run, at a caller the call fails with it and the other result leases are released. The load's outstanding reads leave the pending table and free their window slots; late replies are ignored. |
 | The upstream connection of a relay closes | The forwarding leases it fed end; `LeaseEnded` with `TransferFailed` goes downstream. |
@@ -749,7 +754,8 @@ A head where none is valid is answered `ParseError` and never closes the connect
 head is valid").
 
 No library has a default request timeout, and K adds none: `LeaseStallTimeout` and
-`LeaseIdleTimeout` are the only new timers; I step 3 adds the deadline. Each library already lets a
+`LeaseIdleTimeout` are the only new timers here, and `call-deadline.md` adds the deadline a caller asks
+for. Each library already lets a
 caller give up locally (`AsyncReply.Timeout` in .NET and TypeScript, cancelling the request's future
 in Python, a cancelled context in Go); that is the point "Caller", step 3 hooks.
 
@@ -986,8 +992,8 @@ entries to `leaseReads` (17), and the value kinds `{"null":true}`, `{"uint8":n}`
 entries. `tensor-ragged.md` then added `ragged-leased` to `leasedCalls` and `leasedReplies` (26 and
 9 entries), `ragged-values-read` to `leaseReads` (18), `ragged-region-outside-the-values` to
 `leaseScripts` (15), four ragged entries to `leaseChoices` (21), and the value kind
-`{"ragged": {dtype, shape, offsets, data}}` and `offsets` in a `head`. The file now has 1146
-entries.
+`{"ragged": {dtype, shape, offsets, data}}` and `offsets` in a `head`. `call-deadline.md`
+added the section `callDeadlines` (20 entries). The file now has 1166 entries.
 
 Tests, in each library and across them (the esiur-ts interop .NET node, which needs a mode with
 small limits as the journal mode is a separate node; the Python and Go harnesses against esiur-ts

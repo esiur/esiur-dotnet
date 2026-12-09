@@ -30,10 +30,21 @@ namespace Esiur.Core
 
         internal volatile bool Ended;
 
+        ServedDeadline _deadline;
+
         /// <summary>
-        /// Gets a token that is cancelled when the caller terminates this execution.
+        /// Gets a token that is cancelled when the caller terminates this execution, and when the
+        /// deadline of the call passes (docs/call-deadline.md): the call is then answered, and the
+        /// result of a function that runs on is dropped.
         /// </summary>
         public CancellationToken CancellationToken => _cancellation.Token;
+
+        /// <summary>
+        /// Gets the time left of the deadline of the call, zero once it has passed, or
+        /// <see langword="null"/> for a call without one. A function that calls another resource
+        /// passes it on as <see cref="EpCallOptions.Deadline"/>.
+        /// </summary>
+        public TimeSpan? TimeLeft => _deadline?.TimeLeft;
 
         /// <summary>
         /// Gets whether a pausable execution is currently halted.
@@ -55,8 +66,38 @@ namespace Esiur.Core
             // An item of a stream that the peer's limits refuse ends the stream: it was answered
             // with ParserLimitExceeded, and the code producing items is stopped here
             // (docs/tensor-arguments.md, "Events and stream items").
-            if (!Connection.SendChunk(CallbackId, value) && StreamMode != StreamMode.None)
+            if (!SendItem(value, out var refused))
+                throw new Exception("Execution has ended.");
+
+            if (refused && StreamMode != StreamMode.None)
                 throw new StreamItemRefusedException();
+        }
+
+        /// <summary>
+        /// Sends an item, unless the deadline of the call has answered it: then false. One that the
+        /// peer's limits refuse answers the call, and the deadline does not any more.
+        /// </summary>
+        internal bool SendItem(object value, out bool refused)
+        {
+            var sent = true;
+            var open = SendPart(() =>
+            {
+                sent = Connection.SendChunk(CallbackId, value);
+                if (!sent)
+                    _deadline?.Answered();
+            });
+
+            refused = !sent;
+            return open;
+        }
+
+        bool SendPart(Action send)
+        {
+            if (_deadline != null)
+                return _deadline.SendPart(send);
+
+            send();
+            return true;
         }
 
         public void Progress(uint value, uint max)
@@ -64,7 +105,8 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
-            Connection.SendProgress(CallbackId, value, max);
+            if (!SendPart(() => Connection.SendProgress(CallbackId, value, max)))
+                throw new Exception("Execution has ended.");
         }
 
         public void Warning(byte level, string message)
@@ -72,7 +114,8 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
-            Connection.SendWarning(CallbackId, level, message);
+            if (!SendPart(() => Connection.SendWarning(CallbackId, level, message)))
+                throw new Exception("Execution has ended.");
         }
 
         public EpConnection Connection { get; internal set; }
@@ -89,9 +132,36 @@ namespace Esiur.Core
             Function = function;
         }
 
+        /// <summary>The call runs under this deadline, which tells its function when it passes.</summary>
+        internal void BindDeadline(ServedDeadline deadline)
+        {
+            _deadline = deadline;
+            deadline?.WhenPassed(DeadlinePassed);
+        }
+
+        void DeadlinePassed()
+        {
+            lock (_stateLock)
+            {
+                // A stream is terminated by the connection, as TerminateExecution terminates it.
+                if (StreamMode != StreamMode.None)
+                    return;
+
+                Ended = true;
+            }
+
+            _cancellation.Cancel();
+        }
+
+        /// <summary>
+        /// Whether the end of the execution may answer its call; false once its deadline has.
+        /// </summary>
+        internal bool TryEndCall() => _deadline?.TryEnd() ?? true;
+
         internal void InitializeStream(StreamMode streamMode, bool pausable)
         {
-            StreamMode = streamMode;
+            lock (_stateLock)
+                StreamMode = streamMode;
             Pausable = pausable;
         }
 
@@ -184,11 +254,19 @@ namespace Esiur.Core
             if (_enumerator == null)
                 throw new InvalidOperationException("Execution is not a synchronous stream.");
 
-            await WaitWhileHaltedAsync();
-            _cancellation.Token.ThrowIfCancellationRequested();
+            await _moveLock.WaitAsync(_cancellation.Token);
+            try
+            {
+                await WaitWhileHaltedAsync();
+                _cancellation.Token.ThrowIfCancellationRequested();
 
-            var hasValue = _enumerator.MoveNext();
-            return (hasValue, hasValue ? _enumerator.Current : null);
+                var hasValue = _enumerator.MoveNext();
+                return (hasValue, hasValue ? _enumerator.Current : null);
+            }
+            finally
+            {
+                _moveLock.Release();
+            }
         }
 
         internal bool Halt()
@@ -235,7 +313,11 @@ namespace Esiur.Core
             _cancellation.Token.ThrowIfCancellationRequested();
         }
 
-        internal async Task TerminateAsync()
+        /// <param name="afterMove">
+        /// Whether a source that is making an item is disposed only once it has made it, or has
+        /// stopped, and not while it runs. Everything else is done at once.
+        /// </param>
+        internal async Task TerminateAsync(bool afterMove = false)
         {
             TaskCompletionSource<bool> resumeSignal;
 
@@ -251,12 +333,32 @@ namespace Esiur.Core
 
             resumeSignal.TrySetResult(true);
             RunWhenEnded();
-            _cancellation.Cancel();
 
-            if (_asyncEnumerator != null)
-                await _asyncEnumerator.DisposeAsync();
+            try
+            {
+                _cancellation.Cancel();
+            }
+            catch (Exception ex)
+            {
+                // What code runs when it is told does not keep the source.
+                Esiur.Misc.Global.Log(ex);
+            }
 
-            (_enumerator as IDisposable)?.Dispose();
+            if (afterMove)
+                await _moveLock.WaitAsync();
+
+            try
+            {
+                if (_asyncEnumerator != null)
+                    await _asyncEnumerator.DisposeAsync();
+
+                (_enumerator as IDisposable)?.Dispose();
+            }
+            finally
+            {
+                if (afterMove)
+                    _moveLock.Release();
+            }
         }
 
         internal async Task EndAsync()
