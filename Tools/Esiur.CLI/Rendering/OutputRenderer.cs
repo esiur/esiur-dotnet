@@ -146,6 +146,9 @@ public sealed class OutputRenderer(TextWriter output)
             value = Tensor.FromArray(rectangular);
         if (value is Tensor tensor)
             return JsonSerializer.SerializeToElement(tensor);
+        // A ragged tensor too: element type, shape with null for a ragged size, offsets and elements.
+        if (value is RaggedTensor ragged)
+            return JsonSerializer.SerializeToElement(ragged);
         if (value is IResource resource) return resource.Instance?.Link;
         if (value is IDictionary dictionary)
         {

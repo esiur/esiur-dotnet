@@ -60,13 +60,15 @@ class ResourceJsonConverter : JsonConverter<IResource>
                 rt = Tensor.FromArray(array);
 
             // Generic values other than tensors have no JSON form here and are left out.
-            if (rt != null && rt.GetType().IsGenericType && !(rt is Tensor))
+            if (rt != null && rt.GetType().IsGenericType && !(rt is Tensor) && !(rt is RaggedTensor))
                 continue;
 
             writer.WritePropertyName(options.PropertyNamingPolicy?.ConvertName(pt.Name) ?? pt.Name);
 
             if (rt is Tensor tensor)
                 TensorJsonConverter.WriteTensor(writer, tensor);
+            else if (rt is RaggedTensor ragged)
+                RaggedTensorJsonConverter.WriteRagged(writer, ragged);
             else if (rt is IResource)
                 JsonSerializer.Serialize(writer, (IResource)rt, options);
             else

@@ -164,6 +164,10 @@ public static class TypeDefGenerator
         {
             name = "Tensor<" + GetTensorElementName(truTensor.ElementType) + ">";
         }
+        else if (tru is TruRagged truRagged)
+        {
+            name = "RaggedTensor<" + GetTensorElementName(truRagged.ElementType) + ">";
+        }
         //if (tru.Identifier == TruIdentifier.TypedResource)// == DataType.Resource)
         //    name = typeDefs.First(x => x.Id == tru.UUID && (x.Kind == TypeDefKind.Resource)).Name;
         //else if (tru.Identifier == TruIdentifier.TypedRecord)
@@ -258,6 +262,21 @@ public static class TypeDefGenerator
     /// </summary>
     public static string GetTensorShapeAttribute(Tru tru, string target = null)
     {
+        if (tru is TruRagged ragged)
+        {
+            if (ragged.AnyRank)
+                return "";
+
+            // A ragged dimension is TensorShapeAttribute.Ragged (int.MinValue); -1 and every other
+            // negative size is free.
+            var raggedSizes = ragged.Sizes.Select(size =>
+                size == TruRagged.RaggedSize ? "TensorShapeAttribute.Ragged"
+                : size == TruRagged.FreeSize || size > int.MaxValue ? "-1"
+                : size.ToString());
+
+            return $"[{(target == null ? "" : target + ": ")}TensorShape({String.Join(", ", raggedSizes)})] ";
+        }
+
         if (!(tru is TruTensor tensor) || tensor.AnyRank)
             return "";
 

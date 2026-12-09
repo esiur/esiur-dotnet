@@ -261,6 +261,10 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
             {
                 this._properties[i] = properties[i].Value;
             }
+
+            // The offsets the property holds start here (docs/tensor-ragged.md).
+            lock (_tensorSync)
+                OffsetsChanged_NoLock((ushort)i);
         }
 
         Instance.ObserveRemoteCursor(cursor, DateTime.MinValue);
@@ -301,10 +305,11 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
             if (index >= _properties.Length)
                 continue;
 
+            // The offsets change before the age (EpResourceRows.RowsOf relies on it).
+            TakeState(index, kv.Value.Value, out _, out _);
             Instance.SetAge(index, kv.Value.Age);
             Instance.SetModificationDate(index, kv.Value.Date);
             Instance.ForgetRegionLog(index);
-            TakeState(index, kv.Value.Value, out _, out _);
 
             // A whole value is something later regions can build on again.
             lock (_unsynchronized)
@@ -379,6 +384,19 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
                 if (previous.Events.TryGetValue(eventDef.Name, out var oldIndex) && oldIndex < oldEvents.Length)
                     rebound[eventDef.Index] = oldEvents[oldIndex];
             _events = rebound;
+        }
+
+        // The offsets counters follow their property; a read of rows in flight was computed for
+        // the old layout and is read again (docs/tensor-ragged.md, "Region updates and region writes").
+        lock (_tensorSync)
+        {
+            var oldCounters = new Dictionary<ushort, long>(_offsetsCounters);
+            _offsetsCounters.Clear();
+            foreach (var property in definition.Properties)
+                if (previous.Properties.TryGetValue(property.Name, out var oldIndex)
+                    && oldCounters.TryGetValue(oldIndex, out var counter))
+                    _offsetsCounters[property.Index] = counter;
+            _definitionChanges++;
         }
 
         RemapKeys(_propertyListeners, previous.Properties, name => definition.GetPropertyDefByName(name)?.Index);
@@ -1070,7 +1088,9 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
             _loads.TryGetValue(index, out load);
         }
 
-        var current = load?.Buffer ?? (head == null ? _properties[index] as Tensor : null);
+        // A region of a ragged property is one of its values tensor (docs/tensor-ragged.md).
+        var holder = _properties[index];
+        var current = load?.Buffer ?? (head == null ? ValuesOf(holder) : null);
         var elements = value as Tensor;
         // A region that was too large to send: its shape, and no elements.
         var regionHead = value as TensorHead;
@@ -1079,7 +1099,20 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
 
         var shape = current != null ? current.ShapeArray : head?.ShapeArray;
         var elementType = current?.ElementType ?? head?.ElementType;
-        var description = current != null ? current.ToString() : head?.ToString();
+        var description = head != null
+            ? head.DescribeWithValues()
+            : holder is RaggedTensor && load == null ? DescribeHeld(holder) : current?.ToString();
+
+        // A ragged value as the Value of a region is refused before the region is looked at, and
+        // the copy, which has missed a revision, is taken whole (docs/tensor-ragged.md, "Heads").
+        if (value is RaggedTensor raggedRegion)
+        {
+            Global.Log("EpResource:PropertyRegionModified", LogType.Warning,
+                $"Discarded a region update of `{Instance.Definition.Name}`: property `{pt.Name}`: " +
+                RaggedTensor.RegionValueMessage(raggedRegion));
+            RequestResynchronization(index, cursor.Revision);
+            return;
+        }
 
         // The region is a change to one revision of the tensor. A copy at another revision
         // has missed an update, whatever lost it, and the elements would land on old content.
@@ -1134,7 +1167,7 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         if (current != null && load == null)
         {
             // A new object over the same buffer, so that code comparing references sees a change.
-            visible = current.WithSameBuffer();
+            visible = OverValues(holder, current.WithSameBuffer());
             _properties[index] = visible;
         }
         else

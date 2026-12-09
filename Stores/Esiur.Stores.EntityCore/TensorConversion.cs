@@ -77,10 +77,87 @@ public sealed class TensorComparer<T> : ValueComparer<Tensor<T>> where T : unman
         => tensor == null ? null : new Tensor<T>(tensor.ToArray(), tensor.Shape.ToArray());
 }
 
+/// <summary>
+/// Keeps a <see cref="RaggedTensor{T}"/> in a binary column as its stored form: the descriptor,
+/// the offsets and the elements in one value, the bytes <see cref="RaggedTensor.Compose"/> gives
+/// (docs/tensor-ragged.md, "Stored form").
+/// </summary>
+public sealed class RaggedTensorConverter<T> : ValueConverter<RaggedTensor<T>, byte[]> where T : unmanaged
+{
+    public RaggedTensorConverter()
+        : base(tensor => tensor.Compose(), bytes => Read(bytes))
+    {
+    }
+
+    static RaggedTensor<T> Read(byte[] bytes)
+    {
+        var tensor = RaggedTensor.Parse(bytes);
+
+        return tensor as RaggedTensor<T> ?? throw new InvalidCastException(
+            $"The column holds {tensor} and the property is RaggedTensor<{Tensor.GetElementIdentifier(typeof(T))}>; " +
+            "the element type of a tensor is never converted.");
+    }
+}
+
+/// <summary>
+/// Compares ragged tensors by shape, offsets and elements and snapshots them by copy, as
+/// <see cref="TensorComparer{T}"/> does for a tensor: the elements of a ragged tensor are changed
+/// in place (a region of its values tensor), which a comparison by reference would never see.
+/// </summary>
+public sealed class RaggedTensorComparer<T> : ValueComparer<RaggedTensor<T>> where T : unmanaged
+{
+    public RaggedTensorComparer()
+        : base((left, right) => AreEqual(left, right), tensor => HashOf(tensor), tensor => Copy(tensor))
+    {
+    }
+
+    static bool AreEqual(RaggedTensor<T> left, RaggedTensor<T> right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+
+        if (left == null || right == null)
+            return false;
+
+        if (!left.Shape.SequenceEqual(right.Shape) || left.Offsets.Length != right.Offsets.Length)
+            return false;
+
+        for (var i = 0; i < left.Offsets.Length; i++)
+            if (!left.Offsets[i].AsSpan().SequenceEqual(right.Offsets[i]))
+                return false;
+
+        // By bytes, as for a tensor.
+        return left.Values.Shape.SequenceEqual(right.Values.Shape)
+            && MemoryMarshal.AsBytes(left.Values.Span).SequenceEqual(MemoryMarshal.AsBytes(right.Values.Span));
+    }
+
+    static int HashOf(RaggedTensor<T> tensor)
+    {
+        if (tensor == null)
+            return 0;
+
+        var hash = new HashCode();
+
+        foreach (var size in tensor.Shape)
+            hash.Add(size);
+
+        foreach (var list in tensor.Offsets)
+            hash.AddBytes(MemoryMarshal.AsBytes(list.AsSpan()));
+
+        hash.AddBytes(MemoryMarshal.AsBytes(tensor.Values.Span));
+
+        return hash.ToHashCode();
+    }
+
+    static RaggedTensor<T> Copy(RaggedTensor<T> tensor)
+        => tensor == null ? null : (RaggedTensor<T>)tensor.Copy();
+}
+
 public static class EsiurTensorExtensions
 {
     /// <summary>
-    /// Maps every <see cref="Tensor{T}"/> property of the model to a binary column. Call it from
+    /// Maps every <see cref="Tensor{T}"/> and <see cref="RaggedTensor{T}"/> property of the model
+    /// to a binary column. Call it from
     /// <c>DbContext.ConfigureConventions</c>: a tensor is a class, and a model that is not told
     /// it is a value takes it for an entity.
     /// </summary>
@@ -101,6 +178,12 @@ public static class EsiurTensorExtensions
                 .HaveConversion(
                     typeof(TensorConverter<>).MakeGenericType(element),
                     typeof(TensorComparer<>).MakeGenericType(element));
+
+            configurationBuilder
+                .Properties(typeof(RaggedTensor<>).MakeGenericType(element))
+                .HaveConversion(
+                    typeof(RaggedTensorConverter<>).MakeGenericType(element),
+                    typeof(RaggedTensorComparer<>).MakeGenericType(element));
         }
 
         return configurationBuilder;
@@ -114,5 +197,15 @@ public static class EsiurTensorExtensions
             throw new ArgumentNullException(nameof(propertyBuilder));
 
         return propertyBuilder.HasConversion(new TensorConverter<T>(), new TensorComparer<T>());
+    }
+
+    /// <summary>Maps one ragged tensor property to a binary column.</summary>
+    public static PropertyBuilder<RaggedTensor<T>> HasRaggedTensorConversion<T>(this PropertyBuilder<RaggedTensor<T>> propertyBuilder)
+        where T : unmanaged
+    {
+        if (propertyBuilder == null)
+            throw new ArgumentNullException(nameof(propertyBuilder));
+
+        return propertyBuilder.HasConversion(new RaggedTensorConverter<T>(), new RaggedTensorComparer<T>());
     }
 }

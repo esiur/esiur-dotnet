@@ -208,6 +208,12 @@ public sealed class TruTensor : Tru
     /// </summary>
     public static string? DescribeMismatch(Tru? declared, object? value)
     {
+        // A ragged declaration, a ragged value and a head take the ragged rules: a ragged
+        // declaration accepts no tensor and a tensor declaration no ragged value
+        // (docs/tensor-ragged.md, "Type descriptor").
+        if (declared is TruRagged || value is RaggedTensor || value is TensorHead)
+            return TruRagged.DescribeMismatch(declared, value);
+
         if (declared is not TruTensor declaration || value == null)
             return null;
 
@@ -306,7 +312,7 @@ public sealed class TruTensor : Tru
     internal static TruTensor ParseBody(byte[] data, ref uint offset, bool nullable)
     {
         if (offset + 2 > (uint)data.Length)
-            throw new ParserLimitException("Tensor descriptor is truncated.");
+            throw new ParserLimitException("Truncated tensor type descriptor.");
 
         var elementHeader = data[offset++];
 
@@ -316,7 +322,7 @@ public sealed class TruTensor : Tru
         var element = (TruIdentifier)elementHeader;
 
         if (!Tensor.IsElementType(element))
-            throw new ParserLimitException($"0x{elementHeader:X2} is not a tensor element type.");
+            throw new ParserLimitException($"TRU 0x{elementHeader:x} is not a tensor element type.");
 
         var rank = data[offset++];
 
@@ -328,7 +334,7 @@ public sealed class TruTensor : Tru
                 $"Tensor rank {rank} exceeds the maximum of {Tensor.MaximumRank}.");
 
         if ((ulong)offset + (ulong)rank * 4 > (ulong)data.Length)
-            throw new ParserLimitException("Tensor descriptor is truncated.");
+            throw new ParserLimitException("Truncated tensor type descriptor.");
 
         var sizes = new uint[rank];
 

@@ -242,7 +242,7 @@ public class MongoDBStore : IStore, IRegionStore
 
     internal AsyncReply Parse(BsonValue value)
     {
-        if (TensorBson.TryParse(value, out var tensor))
+        if (TensorBson.TryParseValue(value, out var tensor))
         {
             return new AsyncReply<object>(tensor);
         }

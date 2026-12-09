@@ -329,7 +329,8 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
         // or not as a tensor this region is part of. The tensor before the change is gone,
         // since the change is made in place before it is published, so the whole value after
         // it is recorded instead.
-        if (!(OwnCopy(entry.WholeValue) is Tensor whole) || ReferenceEquals(whole, entry.WholeValue))
+        var whole = OwnCopy(entry.WholeValue);
+        if (!(whole is Tensor || whole is RaggedTensor) || ReferenceEquals(whole, entry.WholeValue))
             throw new ArgumentException(
                 "A region entry is appended with the whole value of the property, which is recorded " +
                 "when the journal holds no whole value for the region to apply to.",
@@ -349,9 +350,11 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
         return member;
     }
 
+    // A ragged value is described by its values tensor, which its regions address
+    // (docs/tensor-ragged.md, "Journal").
     static void Describe(Member member, object whole)
     {
-        var tensor = whole as Tensor;
+        var tensor = whole as Tensor ?? (whole as RaggedTensor)?.Values;
 
         member.HasWhole = true;
         member.Element = tensor?.ElementType ?? default;
@@ -366,6 +369,9 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
         if (value is Tensor tensor)
             return CopyOf(tensor);
 
+        if (value is RaggedTensor ragged)
+            return ragged.Copy();
+
         if (value != null && Tensor.IsRectangularArrayType(value.GetType()))
             return Tensor.FromArray((Array)value);
 
@@ -374,9 +380,22 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
 
     static Tensor CopyOf(Tensor tensor) => tensor.CopyRegion(new int[tensor.Rank], tensor.ShapeArray);
 
+    // A whole value a region is written into: a tensor or a ragged value.
+    static object CopyOf(object whole) => whole is RaggedTensor ragged ? ragged.Copy() : CopyOf((Tensor)whole);
+
+    static void AssignRegion(object whole, TensorRegion region)
+    {
+        if (whole is RaggedTensor ragged)
+            ragged.AssignRegion(region);
+        else
+            ((Tensor)whole).AssignRegion(region);
+    }
+
     static long TensorBytesOf(ResourceJournalEntry entry) => entry.Value switch
     {
         Tensor tensor => tensor.ByteLength,
+        // A ragged value counts its content: its offsets and its elements.
+        RaggedTensor ragged => ragged.ContentLength,
         TensorRegion region => region.Value.ByteLength,
         // The tensors of a QuantizedTensor count toward the bound as a tensor value does
         // (docs/tensor-quantized.md, "Properties, regions, the journal and storage").
@@ -409,7 +428,7 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
         else
         {
             // A base exists: a region is retained only after a whole value of its property.
-            var whole = (Tensor)member.Base;
+            var whole = member.Base;
 
             if (!member.BaseOwned)
             {
@@ -418,7 +437,7 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
                 member.BaseOwned = true;
             }
 
-            whole.AssignRegion((TensorRegion)entry.Value);
+            AssignRegion(whole, (TensorRegion)entry.Value);
         }
 
         member.HasBase = true;
@@ -538,12 +557,12 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
             {
                 if (!own)
                 {
-                    value = CopyOf((Tensor)value);
+                    value = CopyOf(value);
                     own = true;
                     shared = false;
                 }
 
-                ((Tensor)value).AssignRegion((TensorRegion)entry.Value);
+                AssignRegion(value, (TensorRegion)entry.Value);
             }
 
             found = true;
@@ -553,7 +572,7 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
 
         // The base the buffer writes later regions into is never handed out.
         if (shared)
-            value = CopyOf((Tensor)value);
+            value = CopyOf(value);
 
         // No entry and not expired: the journal holds no change of the property up to there.
         var entries = found

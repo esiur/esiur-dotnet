@@ -35,6 +35,13 @@ public static class TypeScriptStubGenerator
             || typeDef.Events.Any(e => TypeScriptTypeMapper.UsesTensor(e.ArgumentType))
             || typeDef.Constants.Any(c => TypeScriptTypeMapper.UsesTensor(c.ValueType)));
 
+        var usesRaggedTensor = order.Any(typeDef =>
+            typeDef.Properties.Any(p => TypeScriptTypeMapper.UsesRaggedTensor(p.ValueType))
+            || typeDef.Functions.Any(f => TypeScriptTypeMapper.UsesRaggedTensor(f.ReturnType)
+                || (f.Arguments ?? []).Any(a => TypeScriptTypeMapper.UsesRaggedTensor(a.Type)))
+            || typeDef.Events.Any(e => TypeScriptTypeMapper.UsesRaggedTensor(e.ArgumentType))
+            || typeDef.Constants.Any(c => TypeScriptTypeMapper.UsesRaggedTensor(c.ValueType)));
+
         var usesQuantizedTensor = order.Any(typeDef =>
             typeDef.Properties.Any(p => TypeScriptTypeMapper.UsesQuantizedTensor(p.ValueType))
             || typeDef.Functions.Any(f => TypeScriptTypeMapper.UsesQuantizedTensor(f.ReturnType)
@@ -45,6 +52,7 @@ public static class TypeScriptStubGenerator
         var imports = new List<string>();
         if (usesDecimal128) imports.Add("Decimal128");
         if (usesQuantizedTensor) imports.Add("QuantizedTensor");
+        if (usesRaggedTensor) imports.Add("RaggedTensor");
         if (usesTensor) imports.Add("Tensor");
 
         // An imported name is taken: a peer type of the same last segment gets its full name.

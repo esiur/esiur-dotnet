@@ -129,6 +129,12 @@ partial class EpConnection
         {
             try
             {
+                // The offsets of a ragged value travel with its head too: offsets the peer's
+                // limits refuse make the property unfit (docs/tensor-ragged.md).
+                if (!shared.OffsetsFit(this))
+                    throw new ParserLimitException(
+                        "The offsets of the ragged property value pass the peer's limits, whatever travels as a head.");
+
                 // What the peer's limits refuse travels as a head: the peer learns the
                 // revision and reads the elements it wants (docs/tensor-large.md).
                 packet = shared.NeedsHead(this) ? shared.GetHead() : shared.Get();
@@ -460,6 +466,10 @@ partial class EpConnection
 
             if (shared != null)
             {
+                if (!shared.OffsetsFit(this))
+                    throw new ParserLimitException(
+                        "The offsets of the ragged property value pass the peer's limits, whatever travels as a head.");
+
                 // A whole value the peer's limits refuse is recovered as a head, which always fits.
                 packet = shared.NeedsHead(this) ? shared.GetHead() : shared.Get();
             }

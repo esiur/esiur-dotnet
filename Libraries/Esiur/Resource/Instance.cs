@@ -654,7 +654,7 @@ public class Instance
 		if (mismatch != null)
 			throw new ArgumentException($"Property `{pt.Name}` {mismatch}");
 
-		var tensor = value as Tensor;
+		var tensor = value as Tensor ?? (value as RaggedTensor)?.Values;
 		var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
 			? (Array)value
 			: null;
@@ -666,7 +666,7 @@ public class Instance
 
 		if (!TensorRegion.Fits(shape, offset, size))
 			throw new ArgumentException(
-				$"Property `{pt.Name}` is {(tensor != null ? tensor.ToString() : $"Tensor<{Tensor.GetElementIdentifier(array.GetType().GetElementType())}>{Tensor.FormatShape(shape)}")} " +
+				$"Property `{pt.Name}` is {DescribeTensor(value, tensor, array)} " +
 				$"and {TensorRegion.DescribeMissing(offset, size)}.");
 
 		IResource res;
@@ -723,8 +723,12 @@ public class Instance
 		return cursor.Revision;
 	}
 
-	static string DescribeTensor(Tensor tensor, Array array)
-		=> tensor != null
+	// A region of a ragged value is one of its values tensor, and is described with it:
+	// `Ragged<Int32>[2,~] with values Tensor<Int32>[4]` (docs/tensor-ragged.md, "Region requests").
+	static string DescribeTensor(object value, Tensor tensor, Array array)
+		=> value is RaggedTensor ragged
+			? ragged.DescribeWithValues()
+			: tensor != null
 			? tensor.ToString()
 			: $"Tensor<{Tensor.GetElementIdentifier(array.GetType().GetElementType())}>{Tensor.FormatShape(ShapeOf(array))}";
 
@@ -745,7 +749,7 @@ public class Instance
 
 			TryGetPropertyValue(pt.Name, out var value);
 
-			var tensor = value as Tensor;
+			var tensor = value as Tensor ?? (value as RaggedTensor)?.Values;
 			var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
 				? (Array)value
 				: null;
@@ -759,13 +763,13 @@ public class Instance
 
 			if (elementType != elements.ElementType)
 				throw new ArgumentException(
-					$"Property `{pt.Name}` is {DescribeTensor(tensor, array)} and cannot take a region of Tensor<{elements.ElementType}>.");
+					$"Property `{pt.Name}` is {DescribeTensor(value, tensor, array)} and cannot take a region of Tensor<{elements.ElementType}>.");
 
 			var shape = tensor != null ? tensor.ShapeArray : ShapeOf(array);
 
 			if (!TensorRegion.Fits(shape, offset, elements.ShapeArray))
 				throw new ArgumentException(
-					$"Property `{pt.Name}` is {DescribeTensor(tensor, array)} " +
+					$"Property `{pt.Name}` is {DescribeTensor(value, tensor, array)} " +
 					$"and {TensorRegion.DescribeMissing(offset, elements.ShapeArray)}.");
 
 			var current = ages[pt.Index] ?? 0;
@@ -819,7 +823,7 @@ public class Instance
 		{
 			TryGetPropertyValue(pt.Name, out var value);
 
-			var tensor = value as Tensor;
+			var tensor = value as Tensor ?? (value as RaggedTensor)?.Values;
 			var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
 				? (Array)value
 				: null;
@@ -831,7 +835,7 @@ public class Instance
 
 			if (!TensorRegion.Fits(shape, offset, size))
 				throw new ArgumentException(
-					$"Property `{pt.Name}` is {DescribeTensor(tensor, array)} " +
+					$"Property `{pt.Name}` is {DescribeTensor(value, tensor, array)} " +
 					$"and {TensorRegion.DescribeMissing(offset, size)}.");
 
 			reader(
@@ -901,7 +905,7 @@ public class Instance
 
 			if (proxyAge < current && regionLogs != null && regionLogs.TryGetValue(index, out var log))
 			{
-				var tensor = value as Tensor;
+				var tensor = value as Tensor ?? (value as RaggedTensor)?.Values;
 				var array = tensor == null && value != null && Tensor.IsRectangularArrayType(value.GetType())
 					? (Array)value
 					: null;

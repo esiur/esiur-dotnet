@@ -223,6 +223,12 @@ valid in eight positions:
 | 7 | the `Value` of a `Leased` reply | the lease `Leases` names |
 | 8 | a field of a `Record`, or an element of a `Tuple`, that is in position 7 | the lease `Leases` names |
 
+A ragged head (`tensor-ragged.md`, "Heads"), a ragged TDU (TRU `0x4A`) whose content is its
+offsets and nothing else, is valid in positions 1 to 3 and 5 to 8, and not in position 4: the
+`Value` of `PropertyRegionModified` is a region of the values tensor, so it is a tensor or a tensor
+head, and a ragged head there cannot be decoded. Its elements come from the same requests, which
+read the values tensor.
+
 Rules for positions 5-8:
 
 * A head is always written in the complete typed form. A record or tuple composer never writes a
@@ -315,6 +321,10 @@ never a head. A holder that reads an age other than 0 fails its load with `Trans
 | The region does not fit the holder's limits | Execution `ParserLimitExceeded`, as for `GetPropertyRegion` |
 | The owner has `MaximumPendingLeaseReads` reads of this connection waiting | Management `RateLimitExceeded` |
 | The owner's socket refused the reply | Execution `GeneralFailure` |
+
+On a lease of a ragged value `Offset` and `Size` address its values tensor
+(`tensor-ragged.md`, "Leases"), and the region error names both:
+``Lease 1 is Ragged<Float32>[2,~,1024] with values Tensor<Float32>[4000,1024] and has no region of size [1,2048] at offset [0,0].``
 
 A lease read is never attached, never seen by the managers (decision 3), takes no journal lock and
 is not ordered against notifications. A lease may be read any number of times, in any order, until
@@ -419,6 +429,14 @@ message:
    or by a finalizer, sends nothing.
 5. A tensor at any other position that does not fit is refused as today: the caller fails locally
    with Management `ParserLimitExceeded`, the node answers Execution `ParserLimitExceeded`.
+6. Added by `tensor-ragged.md` ("Leases"): a message in which one ragged value's offsets alone are
+   above the smaller of the peer's `MaximumAllocationSize` and half its `MaximumPacketSize`, or in
+   which rule 2 has leased every tensor and every ragged value with elements and the offsets left
+   inline still pass half the peer's `MaximumPacketSize`, is not sent, with the outcomes of rule 5.
+
+A ragged value is leased by these rules with its content length (offsets and elements) as its
+size. Its offsets stay inline when it is leased, so rule 2 counts them as inline bytes, and rule 2
+ends at rule 6 when nothing is left to lease. A ragged value with no elements is never leased.
 
 Every library checks the peer's allocation limit when it composes, which rule 1 needs (before K,
 Python and Go checked only the packet limit). The `leaseChoices` vectors pin the outcome across
@@ -442,8 +460,9 @@ byte order by construction.
    tracks (it gave up) is still parsed for its `Leases`, and the ids of the node's parity are
    released with one `LeaseEnded`.
 4. On `Leased`, by default, checks every head against the declared return type
-   (`DescribeHeadMismatch`) and against what the library can hold (a .NET `Tensor<T>` has at most
-   2^31 - 1 elements), adds up their bytes, and if the sum passes `MaximumResultLoad` reads nothing,
+   (`DescribeHeadMismatch`, which takes a ragged declaration and a ragged head) and against what
+   the library can hold (a .NET `Tensor<T>` has at most 2^31 - 1 elements, and so do the values
+   tensor and each offset list of a .NET `RaggedTensor<T>`), adds up their bytes, and if the sum passes `MaximumResultLoad` reads nothing,
    releases every lease and fails the call locally with `ParserLimitExceeded`. Otherwise it loads
    them (below), releases each lease as its load completes, and resolves the call with the loaded
    value. A load that fails releases the rest and fails the call with `TransferFailed`.
@@ -464,10 +483,12 @@ byte order by construction.
    denial) by .NET. The fixture does not pin which.
 2. Reads `Arguments` with heads in positions 5-6, and `Leases`. A mismatch is `ParseError`.
 3. Checks each head before any read, as it checks an inline tensor: against the declared parameter
-   type (`DescribeHeadMismatch` in every library; Execution `RuntimeException`; a `TensorLease`
-   parameter declares its element type, see "Compatibility"), against a maximum
+   type (`DescribeHeadMismatch` in every library, which takes a ragged declaration and a ragged
+   head; Execution `RuntimeException`; a `TensorLease` parameter declares its element type, see
+   "Compatibility"), against a maximum
    the function declares for the parameter (a local attribute or registration option), and against
-   what the library can hold.
+   what the library can hold (in .NET, at most 2^31 - 1 elements in a tensor, and in the values
+   tensor and each offset list of a ragged value).
 4. Adds up the bytes of the heads it will load: all but those whose parameter is declared
    `TensorLease` and returns to owner. A sum above `MaximumArgumentLoad` is answered with Management
    `ParserLimitExceeded` before any read. A sum that fits alone but not beside the loads of the other
@@ -678,6 +699,11 @@ connection because the calls are the peer's doing. A result was asked for by the
 not at any size, so the caller's bound is per call. A parameter whose declaration fixes every size,
 or declares a maximum, bounds its head by that declaration first.
 
+A ragged value (`tensor-ragged.md`, "Leases") is bounded by the element bytes of its values tensor
+in `MaximumArgumentLoad` and `MaximumResultLoad`, which are known from the head, whose offsets the
+holder already has. A ragged result lease counts its content length, offsets and elements, against
+`MaximumLeasedBytes` and the process bound, since the owner holds both until the lease ends.
+
 | Setting | Side | Default | Meaning |
 |---|---|---|---|
 | `MaximumArgumentLoad` | node | 256 MiB | leased arguments loaded for the calls in progress, per connection |
@@ -749,9 +775,13 @@ result is not cached, as calls that return streams or resource references are no
   `Tensor` with the element type the declaration gives. Where a library builds the type definition
   by reflection, the handle type carries the element type: `TensorLease<T>` in .NET (a
   `TensorLease<float>` parameter is `Tensor<Float32>`, as a `Tensor<float>` one is) and
-  `*ep.TensorLease[E]` in Go, read as the element type of `*data.Tensor[E]` is. TypeScript and
+  `*ep.TensorLease[E]` in Go, read as the element type of `*data.Tensor[E]` is. A ragged argument
+  (`tensor-ragged.md`) has its own handle types there, `RaggedLease<T>` in .NET and
+  `*ep.RaggedLease[E]` in Go, which declare `Ragged<element>` as the tensor handles declare
+  `Tensor<element>`. TypeScript and
   Python take the TRU of a parameter from its explicit declaration, which a `TensorLease` parameter
-  keeps. That TRU is what node step 3 checks a head against.
+  keeps, and use the one `TensorLease` for a ragged lease. That TRU is what node step 3 checks a
+  head against.
 
 Documents changed with K, in `esiur-dotnet/docs/` and `esiur-ts/docs/` alike:
 
@@ -925,7 +955,9 @@ regenerated in one change) gains:
 * `leaseReads`: `GetLeaseRegion` requests and replies (age 0) built from a tensor as `regionReads`
   is, `LeaseEnded` from the owner and from the holder, and the bytes of the examples above.
 * `leaseChoices`: the peer's limits, `InlineTensorLimit` and the tensors of a message, and which of
-  them every library leases (rules 1-3 of "Sender: head or inline").
+  them every library leases (rules 1-3 of "Sender: head or inline"). `tensor-ragged.md` added
+  ragged items: an entry gains `offsetBytes`, the offset bytes of each item (0 for a tensor), and
+  `refused`, true when rule 6 refuses the message, so the section covers rule 6 as well.
 * `leaseScripts`: packet sequences an owner or a holder receives, with the expected answer or
   outcome: a read after `LeaseEnded` (`LeaseNotFound`); a read of an id of the reader's own parity
   (`LeaseNotFound`); a region outside the shape (the message); a read after the call's ending reply
@@ -950,8 +982,12 @@ The entry count under "Conformance" in `tensor-type.md` is corrected: with these
 had 832 entries. `tensor-quantized.md` later added `quantized-values-leased` and
 `quantized-scale-and-values-leased` to `leasedCalls` and `leasedReplies` (25 and 8 entries), two FP8
 entries to `leaseReads` (17), and the value kinds `{"null":true}`, `{"uint8":n}` and
-`{"uint32":n}`; it also writes every K-section TypeDef id as a decimal string. The file now has
-1019 entries.
+`{"uint32":n}`; it also writes every K-section TypeDef id as a decimal string, which made 1019
+entries. `tensor-ragged.md` then added `ragged-leased` to `leasedCalls` and `leasedReplies` (26 and
+9 entries), `ragged-values-read` to `leaseReads` (18), `ragged-region-outside-the-values` to
+`leaseScripts` (15), four ragged entries to `leaseChoices` (21), and the value kind
+`{"ragged": {dtype, shape, offsets, data}}` and `offsets` in a `head`. The file now has 1146
+entries.
 
 Tests, in each library and across them (the esiur-ts interop .NET node, which needs a mode with
 small limits as the journal mode is a separate node; the Python and Go harnesses against esiur-ts

@@ -94,7 +94,8 @@ and a reattach across generations returns everything, as today.
 | 2 | Revision | `UInt64` | unchanged |
 | 3 | `Ages` | `TypedMap<UInt16, UInt64>` | optional: property index to the age of the proxy's copy |
 
-A proxy lists every property whose copy is a tensor, or the head of one (`tensor-large.md`). It
+A proxy lists every property whose copy is a tensor, or the head of one (`tensor-large.md`), and
+every property whose copy is a ragged value or a ragged head (`tensor-ragged.md`). It
 may list others (see "A copy that is behind"). An index the type does not have is ignored. For a
 property whose copy it does not trust, because an update could not be applied to it, the proxy
 sends the largest `UInt64`: an age no node has, which rule 3 below answers with the whole value.
@@ -132,18 +133,20 @@ Inside `SynchronizeJournal`, which is where the reply is built today, for each p
    the connection, since the proxy has shown that its copy is current.
 3. Listed, the proxy's age is later than the property's age: the proxy holds something the node
    never sent in this generation. The whole value.
-4. Listed, the value is a tensor, a log exists and the proxy's age is at or after its floor: take
-   the entries whose revision is after the proxy's age, reduce them (below), and copy the current
-   elements of each box out of the tensor. A `RegionDelta`.
-5. Listed, anything else (no log, an age before the floor, a value that is no tensor): the whole
-   value.
+4. Listed, the value is a tensor or a ragged value, a log exists and the proxy's age is at or
+   after its floor: take the entries whose revision is after the proxy's age, reduce them (below),
+   and copy the current elements of each box out of the tensor. A `RegionDelta`. For a ragged
+   value the boxes are boxes of its values tensor, and since a whole-value modification clears the
+   log, every box belongs to the current offsets.
+5. Listed, anything else (no log, an age before the floor, a value that is neither a tensor nor a
+   ragged value): the whole value.
 
 Reducing the boxes of step 4:
 
 * a box inside another is dropped;
 * boxes are merged, nearest first, until at most `MaximumRegionDeltaBoxes` (16) remain;
-* if the elements of the remaining boxes come to more than half of the tensor, the whole value is
-  sent instead. A delta is never larger than the value it replaces.
+* if the elements of the remaining boxes come to more than half of the tensor (of the values
+  tensor, for a ragged value), the whole value is sent instead. A delta is never larger than the value it replaces.
 
 The elements are copied inside the journal lock, as `ModifiedRegion` copies them, so the delta, the
 age and the subscription that follows are of one moment: every later modification reaches the
@@ -156,11 +159,11 @@ fit is replaced by the whole value, which is sent as a head when it does not fit
 
 ### Proxy
 
-The proxy sends `Ages` for the properties whose copy is a tensor, with the age it recorded for
-each. On the reply, for each entry of `Regions`:
+The proxy sends `Ages` for the properties whose copy is a tensor or a ragged value, or the head
+of one, with the age it recorded for each. On the reply, for each entry of `Regions`:
 
 1. If `Base` is not the age it holds for the property, or its copy is not a tensor every box fits
-   into, the delta is discarded and the property is taken whole, by the request for the whole
+   into (for a ragged copy, its values tensor), the delta is discarded and the property is taken whole, by the request for the whole
    state that a region notification that does not fit uses. A correct node never causes this; it
    is the check that keeps a wrong delta out.
 2. Otherwise every box is written into the copy, and the age and date of the property become those

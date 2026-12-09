@@ -72,6 +72,17 @@ named:
 
 The second and fourth messages are those of `Instance.ModifiedRegion`.
 
+On a ragged property (`tensor-ragged.md`, "Region updates and region writes") the request writes a
+region of its values tensor: `Offset` and `Value` have the rank of the values tensor, and the two
+messages that name the property's value name the ragged value and its values tensor:
+
+* ``Property `Tokens` is Ragged<Int32>[2,~] with values Tensor<Int32>[4] and cannot take a region of Tensor<Float32>.``
+* ``Property `Tokens` is Ragged<Int32>[2,~] with values Tensor<Int32>[4] and has no region of size [5] at offset [0].``
+
+A ragged value as the `Value` of the request is refused before the region is looked at, answered
+Management `ParseError` with ``The value of a region is a tensor, not Ragged<Int32>[2,~].``, and
+nothing changes. The offsets, and so the row lengths, change only by a whole `SetProperty`.
+
 ## Semantics
 
 ### Node
@@ -153,6 +164,12 @@ await layer.SetRegion(nameof(Layer.Weights), new[] { row, 0 }, rowTensor,
   changes when the notification arrives, as it does for every other subscriber. A client that
   wants to show the change at once keeps its own pending state.
 * The value is a tensor. Nothing converts: a list of numbers is made a tensor by the caller.
+* On a ragged property, `SetRows(name, first, rows)` (`tensor-ragged.md`) writes whole rows whose
+  lengths equal the current ones: it computes the run of the values tensor from the offsets the
+  proxy holds and sends it as one `SetPropertyRegion` with `Base` the age the proxy holds, so a
+  whole value it has not seen yet makes the write fail with `RevisionConflict` instead of landing
+  in other rows. A caller that computes a run from offsets itself and writes it with `SetRegion`
+  passes the age of those offsets as `baseAge` for the same reason.
 
 ### Conditional writes
 

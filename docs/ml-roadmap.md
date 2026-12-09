@@ -1,6 +1,6 @@
 # Machine-learning roadmap: work plan
 
-Status: plan. Workstreams A, K and B are implemented; nothing else here is. Written for an agent that takes one
+Status: plan. Workstreams A, K, B, C and D are implemented; nothing else here is. Written for an agent that takes one
 workstream at a time.
 Each workstream that changes the wire starts with a design document of its own; this file says what
 that document has to settle, what to build, and how to know it is done.
@@ -76,14 +76,14 @@ change in this plan lands before `4.0.0` is final.
 ## Identifiers reserved by this plan
 
 Provisional, so that workstreams running in parallel do not collide. A value becomes final when
-it is written into `protocol-compatibility.md`.
+it is written into `protocol-compatibility.md`; `0x19`, `0x1A`, `0x1B` and `0x4A` are final.
 
 | Kind | Value | For | Workstream |
 |---|---|---|---|
-| TRU | `0x19` | `BFloat16` | A |
-| TRU | `0x1A` | `Float8E4M3` | B |
-| TRU | `0x1B` | `Float8E5M2` | B |
-| TRU | `0x4A` | ragged tensor, if C decides on a TRU | C |
+| TRU | `0x19` | `BFloat16`, final (`tensor-bfloat16.md`) | A |
+| TRU | `0x1A` | `Float8E4M3`, final (`tensor-quantized.md`) | B |
+| TRU | `0x1B` | `Float8E5M2`, final (`tensor-quantized.md`) | B |
+| TRU | `0x4A` | `Ragged`, the ragged tensor, final (`tensor-ragged.md`) | C |
 | TRU | `0x4B` | sparse tensor, if F decides on a TRU | F |
 | Feature | 5 | `QuicStreams` (depends on the transport) | Q2 |
 | Feature | 6 | optional region codecs beyond the mandatory one, if F needs a number | F |
@@ -184,6 +184,9 @@ esiur-python.
 
 ## C. Ragged tensors (wire if the design chooses a TRU, medium)
 
+**Status: implemented** in all four libraries; the design is `tensor-ragged.md` (TRU `0x4A`, the
+ragged tensor form decision 1 chose; the fixture has 1146 entries).
+
 **Why.** A batch of token sequences has rows of different length. Today a caller pads or sends rows
 one by one.
 
@@ -215,6 +218,9 @@ record of tensors. Whichever runs first decides where such records live and how 
 type definition it did not get from a peer; the others follow it.
 
 ## D. Python and Go hand-off (no wire, small)
+
+**Status: implemented** in esiur-python and esiur-go; the numbers are in their `CHANGELOG.md`. Received
+tensors stay read-only by default; `set_writable_tensors(True)` is the opt-in copy (item 2).
 
 **What exists.** A received tensor is a view over the packet (`data/codec.py`, `_parse_tensor`) and
 becomes an `ndarray` through `numpy.frombuffer` with no copy. `Tensor.from_numpy` does not copy a
@@ -486,12 +492,16 @@ Decided: K is in scope (the K half of question 4 below). Whether L is in scope i
 Decided for B (2026-12-09): quantized values travel in a well-known record (question 1 for B), and
 `ml_dtypes` stays an optional extra of esiur-python (question 3 for `ml_dtypes`).
 
+Decided for C (2026-12-09): ragged values are a tensor form of their own, TRU `0x4A` (question 1
+for ragged); the ten decisions of `tensor-ragged.md` are accepted as recommended.
+
 Still open, and not the agent's to settle. Each has a recommendation; the agent writes the design
 on the recommendation, names the decision at the top of the document, and asks before it implements
 that part.
 
 1. **Container for ragged, quantized and sparse values**: a tensor form with its own TRU, or a
-   well-known record. Recommended: a TRU for ragged, records for the other two (C, B, F).
+   well-known record. Recommended: a TRU for ragged, records for the other two (C, B, F). Decided
+   for ragged (a TRU, C) and quantized (a record, B), above; open for sparse (F).
 2. **QUIC names**: the ALPN value, the URL scheme and the default port.
 3. **New dependencies**: `quic-go`, `aioquic`, `ml_dtypes`, and zstd libraries if F wants them.
    esiur-python has no required dependency today and esiur-go has one; all of these stay optional.

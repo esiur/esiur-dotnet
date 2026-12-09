@@ -87,6 +87,42 @@
   from `esiur`.
 - **Breaking for 4.0 previews.** An earlier 4.0 preview rejects a tensor of `0x1A` or `0x1B` and
   fails to resolve TypeDef `0xFFFFFFFFFFFFFF01`.
+- **Ragged tensors** (`docs/tensor-ragged.md`). A batch whose rows have different lengths is one
+  value: a new TRU `0x4A`, `Esiur.Data.TruRagged`, written `Ragged<Int32>[*,~,768]`, whose ragged
+  dimensions (`~`, any but dimension 0) have no size. `Esiur.Data.RaggedTensor<T>` holds the
+  `Shape` (`RaggedTensor.RaggedSize` for a ragged dimension), one `uint[]` of `Offsets` per ragged
+  dimension and the `Values` tensor of all elements, in the layout of Arrow, TensorFlow and
+  `torch.nested`; `FromRows`, `ToRows`, `Rows(first, count)`, `CopyRegion`, `AssignRegion`,
+  `Compose` and `Parse`. A member declares one with `[TensorShape(-1, TensorShapeAttribute.Ragged,
+  768)]`; `TensorShapeAttribute.Ragged` is `int.MinValue`, which is no longer a free size and is an
+  error on a `Tensor<T>` member. Offsets are checked when a value is read (start at 0, never
+  decrease, at most `0xFFFFFFFE`), with messages that every library gives alike.
+- **Ragged values everywhere a tensor goes.** A ragged property or argument above the limits
+  travels as a head that carries its offsets (not as the value of `PropertyRegionModified`), and
+  regions, chunks, leases, reattach deltas and journal regions address its values tensor.
+  `EpResource.LoadRagged(name)` and `LoadRagged<T>(name)` load one; `GetRows(name, first, count)`
+  reads rows as one region and `SetRows(name, first, rows)` writes rows of the same lengths,
+  conditional on the age the proxy holds. `RaggedLease<T>` is the handle of a leased ragged
+  argument. A ragged head whose offsets pass the peer's limits makes the property unfit on that
+  connection, and fails an attach or reattach reply with `ParserLimitExceeded`; a call whose
+  offsets alone do not fit is refused by the new sender rule 6. A ragged value as the `Value` of a
+  region is refused with `ParseError`.
+- **Casting.** A list of lists of numbers, a jagged array or a list of tensors is accepted where a
+  ragged tensor is declared and becomes the ragged value (rule 2r); a dense tensor for a ragged
+  declaration, a ragged value for a tensor declaration and a ragged value for a list are refused.
+- **JSON, stores and tooling.** `RaggedTensorJsonConverter` writes
+  `{"dtype":"int32","shape":[2,null],"offsets":[[0,3,4]],"data":"..."}` and reads the object form;
+  `RaggedTensor.FromJson(json, declared)` also reads nested arrays against a declaration.
+  `ResourceJsonConverter` writes ragged properties, the LLM schema gives
+  `{"dtype","shape"}` with `null` for a ragged dimension, and the CLI's TypeScript generator maps a
+  ragged member to `RaggedTensor`. `MongoDBStore` stores a ragged value as its composed bytes
+  under the tensor subtype `0x80`; `EntityStore` gains `RaggedTensorConverter<T>` and
+  `RaggedTensorComparer<T>`, and `UseEsiurTensors()` covers `RaggedTensor<T>`. The journal copies
+  ragged values and counts their content bytes.
+- `TruTensor` now writes ``TRU 0x4a is not a tensor element type.`` and ``Truncated tensor type
+  descriptor.``, the texts of the other three libraries. The fixture has 1146 entries.
+- **Breaking for 4.0 previews.** An earlier 4.0 preview misreads TRU `0x4A` as a composite and
+  fails to parse a type definition or a value that holds a ragged tensor.
 
 ## 4.0.0-preview.1
 

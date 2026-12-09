@@ -16,6 +16,12 @@ namespace Esiur.Data;
 /// </list>
 /// A rectangular array (<c>T[,]</c>) is a tensor in CLR clothing, so it converts to and from a
 /// tensor of the same element type and rank.
+/// <para>
+/// A ragged tensor (docs/tensor-ragged.md, "Casting") takes rule 2r: a list becomes the ragged
+/// value of a declared ragged tensor, which needs the declaration to say which dimensions are
+/// ragged (<see cref="ConformToDeclared"/>). A dense tensor is not a ragged value, a ragged value
+/// is not a tensor, and a ragged value converts to no list.
+/// </para>
 /// </summary>
 internal static class TensorCaster
 {
@@ -27,6 +33,9 @@ internal static class TensorCaster
     internal static bool TryConvert(object value, Type toType, RuntimeCastOptions options, out object? result)
     {
         result = null;
+
+        if (TryConvertRagged(value, toType, out result))
+            return true;
 
         var fromType = value.GetType();
         var tensor = value as Tensor;
@@ -138,6 +147,29 @@ internal static class TensorCaster
         if (value == null || declared == null)
             return value;
 
+        if (declared is TruRagged ragged)
+        {
+            // Rule 2r: a list becomes the ragged value of the declaration. A ragged value, and a
+            // dense tensor (rule 4), a rectangular array among them, are left for the shape check.
+            if (value is RaggedTensor || value is Tensor || value is Array { Rank: > 1 } || value is string || !(value is IList list))
+                return value;
+
+            try
+            {
+                return RaggedTensor.FromList(ragged, list);
+            }
+            catch (RaggedListException exception)
+            {
+                throw new InvalidCastException(
+                    $"Cannot convert a list to {TruRagged.DeclaredText(ragged)}: {exception.Message}.", exception);
+            }
+        }
+
+        // A ragged value converts to no list (docs/tensor-ragged.md, "Casting", decision 8).
+        if (value is RaggedTensor raggedValue && declared is TruComposite { Identifier: TruIdentifier.TypedList })
+            throw new InvalidCastException(
+                $"Cannot convert {raggedValue} to {TruRagged.DeclaredText(declared)}: a ragged value converts to no list.");
+
         if (declared is TruTensor declaration)
         {
             // Tensors and rectangular arrays are composed as tensors already.
@@ -162,9 +194,49 @@ internal static class TensorCaster
         return value;
     }
 
-    /// <summary>Whether a type is a tensor or a rectangular array of a tensor element type.</summary>
+    /// <summary>Whether a type is a tensor, a ragged tensor or a rectangular array of a tensor element type.</summary>
     internal static bool Involves(Type type)
-        => typeof(Tensor).IsAssignableFrom(type) || Tensor.IsRectangularArrayType(type);
+        => typeof(Tensor).IsAssignableFrom(type)
+           || typeof(RaggedTensor).IsAssignableFrom(type)
+           || Tensor.IsRectangularArrayType(type);
+
+    /// <summary>
+    /// The conversions with a ragged tensor on either side: none, but to the same type. A list
+    /// becomes a ragged value only against a declaration, which says which dimensions are ragged
+    /// (<see cref="ConformToDeclared"/>); a CLR type does not.
+    /// </summary>
+    static bool TryConvertRagged(object value, Type toType, out object? result)
+    {
+        result = null;
+
+        var toRagged = toType == typeof(RaggedTensor)
+                       || (toType.IsGenericType && toType.GetGenericTypeDefinition() == typeof(RaggedTensor<>));
+
+        if (value is RaggedTensor ragged)
+        {
+            if (toType == typeof(string) || toType == typeof(object))
+                return false;
+
+            if (toRagged)
+                throw ElementMismatch(ragged.ToString(), Describe(toType));
+
+            if (GetListElement(toType) != null)
+                throw new InvalidCastException(
+                    $"Cannot convert {ragged} to {Describe(toType)}: a ragged value converts to no list.");
+
+            throw new InvalidCastException($"Cannot convert {ragged} to {Describe(toType)}.");
+        }
+
+        if (!toRagged)
+            return false;
+
+        // Rule 4: a dense tensor is not a ragged value; a list needs the declaration.
+        if (value is Tensor tensor)
+            throw new InvalidCastException($"Cannot convert {tensor} to {Describe(toType)}: a tensor is not a ragged tensor.");
+
+        throw new InvalidCastException(
+            $"Cannot convert {Describe(value.GetType())} to {Describe(toType)} without its declared shape.");
+    }
 
     static TruIdentifier? GetTensorElement(Type type)
         => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Tensor<>)
@@ -208,6 +280,9 @@ internal static class TensorCaster
             var argument = type.GetGenericArguments()[0];
             return $"a list of {Tensor.GetElementIdentifier(argument)?.ToString() ?? argument.Name}";
         }
+
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(RaggedTensor<>))
+            return $"Ragged<{Tensor.GetElementIdentifier(type.GetGenericArguments()[0])}>";
 
         return type.Name;
     }
@@ -269,7 +344,7 @@ internal static class TensorCaster
         return new Tensor<T>(data, data.Length);
     }
 
-    static object ConvertElement(object item, Type elementType, RuntimeCastOptions options)
+    internal static object ConvertElement(object item, Type elementType, RuntimeCastOptions options)
     {
         // Float16, BFloat16 and the FP8 types are not among the caster's numeric types: an item of
         // one is widened to float first (exactly), and such a target goes through double. An FP8

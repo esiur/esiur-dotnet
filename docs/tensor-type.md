@@ -60,8 +60,9 @@ Non-goals that each need their own design:
 
 * Tensors larger than one packet. The negotiated limits still apply (see "Limits").
 * Compression, quantisation parameters, sparse tensors, strides or views, complex numbers,
-  ragged shapes. (`bfloat16` was added later, in `tensor-bfloat16.md`, and the FP8 elements and a
-  record for quantisation parameters in `tensor-quantized.md`.)
+  ragged shapes. (`bfloat16` was added later, in `tensor-bfloat16.md`, the FP8 elements and a
+  record for quantisation parameters in `tensor-quantized.md`, and ragged shapes, a value of their
+  own, `Ragged = 0x4A`, in `tensor-ragged.md`.)
 * Region writes from a client (`SetProperty` stays whole-value). A function on the resource is the
   place where an owner validates and merges a partial update.
 * Sending only the changed regions on reattach. Reattach sends the whole property. The region
@@ -132,6 +133,11 @@ size     UInt32   little-endian, one per dimension; 0xFFFFFFFF means free
 A free dimension and a free rank are valid only in a **declaration** (a member, argument or return
 type inside a TypeDef). A parser rejects a rank above 8 other than 0xFF, an element type outside the
 table, and a nullable element.
+
+`Ragged = 0x4A`, a ragged tensor, has the layout of this descriptor with a ragged size marker
+(`0xFFFFFFFE`, `~`) and a rank of 2 to 8; it is specified in `tensor-ragged.md`. A tensor
+declaration accepts no ragged value and a ragged declaration no tensor, and a ragged descriptor is
+not a tensor element type (``TRU 0x4a is not a tensor element type.``).
 
 A declaration **accepts** a value when the element types are equal, the rank is equal or the
 declared rank is free, and every declared size is equal to the value's or free. This is a separate
@@ -208,6 +214,10 @@ descriptor is the whole type. For a tensor it is not: the shape lives in the val
   is always written as a complete typed value, never as `TypeOfTarget` or `TypeContinuation`, even
   where the declared descriptor has every size fixed or the previous element has the same shape. A
   reader recognizes a head only in the complete form.
+* A ragged value (`tensor-ragged.md`, "Inside other values") is read the same way:
+  `TypeOfTarget` only when the declared descriptor has a known rank, every size that is not ragged
+  fixed, and matches the value's, since the offsets are in the content; `TypeContinuation` when the
+  descriptors are equal, which two ragged values with different row lengths can be.
 
 This applies in `TypedArrayComposer`, `TypedMapComposer`, `RecordComposer` and `TupleComposer`, the
 four places that write `TypeOfTarget` today. Their current test compares the declared descriptor
@@ -240,13 +250,17 @@ in chunks, under acceptance bounds of its own (`tensor-arguments.md`). As an eve
 still refused, on the sender: the connection whose peer would refuse it is skipped and the other
 subscribers receive the event.
 
+A ragged value (`tensor-ragged.md`, "Limits") is bounded the same way by its content length, its
+offsets and its elements. Its head is not a few bytes: it carries the offsets, 4 bytes per row
+and 4 more for one ragged dimension, and a head whose offsets do not fit the peer's limits is not sent.
+
 ## Mapping
 
 | Library | Tensor | Notes |
 |---------|--------|-------|
 | .NET | `Esiur.Data.Tensor<T>` with `int[] Shape` and `Memory<T> Data` | Rectangular arrays (`T[,]`, `T[,,]`, up to rank 8) are declared and sent as tensors; see "Tooling". `float[]` stays a typed list. The name collides with `System.Numerics.Tensors.Tensor<T>`; conversions can be added for targets that have it. |
 | TypeScript | `Tensor` with `shape: number[]` and `data` as the typed array from the table | 64-bit elements use the `BigInt` arrays. `Float16Array` where the runtime has it. |
-| Python | `numpy.ndarray` when NumPy is installed (`esiur[numpy]`), otherwise `Tensor` over a `memoryview` | Parsing is `numpy.frombuffer(...).reshape(shape)`: a read-only view over the packet, no copy. PyTorch takes it with `torch.from_numpy`. |
+| Python | `numpy.ndarray` when NumPy is installed (`esiur[numpy]`), otherwise `Tensor` over a `memoryview` | Parsing is `numpy.frombuffer(...).reshape(shape)`: a read-only view over the packet, no copy; `set_writable_tensors(True)` gives each received tensor its own writable buffer (one copy). `Tensor` also exports `__array__`, `__dlpack__` and, from Python 3.12, the buffer protocol; `esiur.data.torch_tensors` (`esiur[torch]`) converts to and from `torch.Tensor`. |
 | Go | `Tensor[T]` with `Shape []int` and `Data []T` | |
 | Dart | `Tensor` over the `dart:typed_data` lists | Planned; not implemented (see "Phasing"). |
 
@@ -265,7 +279,9 @@ public partial class Encoder
 ```
 
 `TensorShape` takes `-1` for a free dimension. Without the attribute the declaration has a free
-rank.
+rank. `TensorShapeAttribute.Ragged` (`int.MinValue`) marks a ragged dimension of a
+`RaggedTensor<T>` member (`tensor-ragged.md`); it is no longer a free size, as every negative size
+was before, and on a `Tensor<T>` member it is an error when the type definition is built.
 
 ## Typed lists of floats
 
@@ -320,6 +336,10 @@ and their place in the connection's ordered queue. `Base` is written like `Revis
   element type and rank, and `Offset + size` must lie inside the current shape in every dimension.
   A region update never changes the shape; a change of shape is an ordinary `PropertyModified`.
   A region with a size of 0 in some dimension is valid: it changes no element and takes a revision.
+  That holds for a tensor property. On a ragged property (`tensor-ragged.md`) the region is one of
+  its values tensor: `Value` has the element type and the rank of the values tensor, the region
+  lies inside the values tensor, and the offsets change only by a whole value. A ragged `Value` is
+  refused (`tensor-ragged.md`, "Heads").
 * It takes a new revision exactly like a whole-value modification, and the property's age becomes
   that revision. Cursors, ordering and permission checks (`GetProperty` on the member, evaluated per
   notification) are unchanged.
@@ -367,7 +387,9 @@ Instance.ModifiedRegion(nameof(Weights), new[] { row, 0 }, new[] { 1, cols });
 ```
 
 `ModifiedRegion` reads the property's current tensor, copies the region out, takes the next cursor
-and raises the modification. It works on a `Tensor<T>` and on a rectangular array. A region that
+and raises the modification. It works on a `Tensor<T>`, on a rectangular array, and on a
+`RaggedTensor<T>`, whose region is given in the coordinates of its values tensor and named by the
+ragged messages of `tensor-ragged.md` ("Region requests and notifications"). A region that
 is not one of the tensor is refused before anything is published, in one form for all libraries:
 ``Property `Weights` is Tensor<Float32>[2,3] and has no region of size [1,4] at offset [1,0].``
 The same sentence covers an offset or size of the wrong rank. A property that holds no tensor
@@ -435,15 +457,16 @@ entry.
 * **Append, whole value.** Retained as today. A tensor is copied (see "Copies").
 * **Append, region.** Retained as a region when the buffer already holds a whole value for that
   property, either a retained entry or the base, and the region is part of it: that value is a
-  tensor of the region's element type and the region lies inside its shape. Otherwise the property
+  tensor of the region's element type and the region lies inside its shape, or a ragged value
+  whose values tensor is and does. Otherwise the property
   was loaded from the store and never journaled whole, or it was replaced without a modification
   by a tensor of another shape or element type, and the tensor before the update no longer exists,
   because `ModifiedRegion` is called after the change. The buffer then records a whole-value entry in place of the region, copied from the live
   tensor that came with the entry. A region entry that comes without it in that case is refused,
   and the journal is left as it was.
 * **Discard, whole value.** It becomes the property's base.
-* **Discard, region.** It is written into the base. A base always exists at this point, by the
-  append rule.
+* **Discard, region.** It is written into the base, into its values tensor when the base is a
+  ragged value. A base always exists at this point, by the append rule.
 
 A node that replaces a tensor with one of the same shape and element type and does not publish it
 is not noticed: the journal goes on applying regions to the value it was last given whole, exactly
@@ -466,7 +489,8 @@ every tensor it retains and never holds a reference to a live one. A persistent 
 value during the call, which is the same guarantee.
 
 `ResourceJournalBuffer` copies a value that is a tensor, and keeps a rectangular array as a tensor,
-which is what every reader over a connection sees anyway. The elements of a region are already a
+which is what every reader over a connection sees anyway. A ragged value is copied whole, its
+offsets and its elements, as a tensor is. The elements of a region are already a
 copy, made by `ModifiedRegion`. A tensor inside another value (a list or a record) is kept by
 reference, as every other value is.
 
@@ -475,14 +499,16 @@ reference, as every other value is.
 `ResourceJournalBuffer` bounds a journal by entry count (`maximumEntriesPerResource`, 10,000). With
 tensors an entry can be megabytes, so the buffer gains `maximumBytesPerResource` (64 MiB by
 default), counting the tensor bytes of retained entries, whole values and regions, and not the
-bases. The oldest entries are discarded when either bound is exceeded. An entry that is larger than
+bases. A ragged value counts its content bytes, offsets and elements; a region of one counts its
+element bytes. The oldest entries are discarded when either bound is exceeded. An entry that is larger than
 the byte bound on its own is discarded as it is appended: nothing is retained, a reader that follows
 gets `CursorExpired`, and the value is the base, so its state is still there.
 
 ### Reading
 
 **Following changes.** A reader that holds the state at cursor `c` queries with `After = c` and
-receives the entries as recorded: a whole value replaces its copy, a region is written into it.
+receives the entries as recorded: a whole value replaces its copy, a region is written into it,
+into its values tensor when the copy is a ragged value.
 `CursorExpired` means what it means today: the reader's state is older than the journal can
 continue from, and it takes a state first.
 
@@ -538,7 +564,9 @@ Two properties of the current send path are harmless for small values and wrong 
 
 A property notification whose value is a tensor or a region has the same bytes on every connection:
 the resource id is the node's instance id, the cursor, time and index are shared, and a tensor
-contains nothing that is relative to a connection (no resource reference, no TypeDef id).
+contains nothing that is relative to a connection (no resource reference, no TypeDef id). The
+same holds for a ragged value and a ragged head (`tensor-ragged.md`), so a `PropertyModified`
+whose value is one uses the shared packet too.
 
 * The modification carries one **shared packet**, composed on first use and reused by every
   connection. It is written straight into a buffer of its final size, which is known from the shape.
@@ -659,6 +687,12 @@ empty array, a float list, a list of tensors, one byte more or less) is refused 
 
     The bytes are not a stored tensor.
 
+A ragged value (`tensor-ragged.md`, "Stored form") is stored the same way, as its composed TDU:
+`RaggedTensor.Compose()` and `RaggedTensor.Parse(bytes)` (`compose()` and `RaggedTensor.parse`
+in TypeScript), which refuses anything but one ragged value with a fixed descriptor that fills the
+array with ``The bytes are not a stored ragged tensor.`` `Tensor.Parse` keeps refusing a ragged
+value.
+
 ### Regions
 
 A store may implement the optional `IRegionStore` (`IRegionStore` with `isRegionStore` in
@@ -675,7 +709,8 @@ public interface IRegionStore
 `Instance.ModifiedRegion` calls it when the store has it and `IStore.Modify` with the whole value
 otherwise; exactly one of the two is called for a region update, and a refused region reaches
 neither. `region` is the copy the notification and the journal share. `whole` is the live value,
-a tensor or a rectangular array, with the change in it, valid during the call. The result is
+a tensor, a rectangular array or a ragged value (whose values tensor `region` addresses), with the
+change in it, valid during the call. The result is
 ignored, as the result of `Modify` is.
 
 A store that writes later must not keep `whole`. In .NET it reads the property when it writes, with
@@ -713,6 +748,9 @@ A model that is told neither has no mapping for a `Tensor<T>` property.
 * A rectangular array property (`float[,]`) is not mapped; declare `Tensor<T>`.
 * `EntityStore` is not a region store. It writes nothing on a modification, whole or region; the
   application's `SaveChanges` does.
+* A `RaggedTensor<T>` property is kept the same way, in its stored form, by
+  `RaggedTensorConverter<T>` with `RaggedTensorComparer<T>`; `UseEsiurTensors()` covers
+  `RaggedTensor<T>` properties too.
 
 The mapping is tested on SQLite (`Tests/Stores/EntityCore`). It uses nothing of a provider beyond
 its `byte[]` column, and it has not been run against PostgreSQL or MySQL.
@@ -722,7 +760,9 @@ its `byte[]` column, and it has not been run against PostgreSQL or MySQL.
 A tensor, and a rectangular array, which is a tensor to every reader, is one `BsonBinaryData` with
 the stored form as its bytes and the user-defined subtype `0x80` (`TensorBson`). The subtype is what
 tells it from a `byte[]` property, which the driver writes with subtype 0. A value with that subtype
-that is not a stored tensor is refused when the resource is loaded. A document is limited to
+that is not a stored tensor is refused when the resource is loaded. A ragged value
+(`tensor-ragged.md`) shares the subtype `0x80`; the descriptor byte after the TDU header tells it
+from a tensor. A document is limited to
 16 MiB, so a resource with several large tensors has to keep their total under that or put them on
 child resources.
 
@@ -818,6 +858,13 @@ type of a member (`RuntimeCaster` in .NET), and in the shape check at each bound
    another element type, a nullable one included, falls under rule 1.
 4. Nothing else converts: no change of rank, no flattening.
 
+Where a ragged tensor is declared (`tensor-ragged.md`, "Casting"), rule 2r applies where rule 2
+does: a list of lists of numbers, or a list of tensors, becomes the ragged value of the declared
+element type. A dense tensor given for a ragged declaration, and a ragged value given for a tensor
+declaration, are refused by rule 4 with the message of the shape check; a ragged value given where
+a list is declared is refused where rule 3 refuses a tensor, with the reason
+``a ragged value converts to no list``.
+
 The shape check treats a list given for a tensor as the tensor it becomes, so a list of three
 numbers for a member declared `Tensor<Float32>[*,4]` is refused with the same message as a tensor
 of shape `[3]`, on the sending side as well as the receiving one.
@@ -906,14 +953,21 @@ In .NET the form belongs to the type: `Tensor` and `Tensor<T>` carry `TensorJson
 properties, and rectangular arrays as the tensors they are, where it left them out. In TypeScript it
 is `tensor.toJSON()`, which `JSON.stringify` calls, and `Tensor.fromJSON(value, element)`.
 
+A ragged value has a JSON form of its own, the object above with `null` for a ragged dimension in
+`shape` and a member `offsets`, and nested arrays read against a ragged declaration; it is
+specified in `tensor-ragged.md` ("JSON").
+
 ### Schema and command line
 
 * **LLM schema.** `Schema/Llm` takes type names from `Tru.ToString()`, so `TruTensor.ToString()`
   returns the readable form, `Tensor<Float32>[*,768]`. `LlmTypeModel.ToJson(resource)` copies
   property values into the model; for a tensor it writes `{ "dtype": "float32", "shape": [2, 768] }`
-  and not the elements, since a megabyte of base64 in a prompt helps nobody.
-* **`esiur` command line.** `describe` shows the readable form of the declared type. A tensor value
-  prints in the JSON form, in the `json`, `jsonl` and `raw` outputs.
+  and not the elements, since a megabyte of base64 in a prompt helps nobody. A ragged value is
+  written the same way with `null` for a ragged dimension, `{ "dtype": "int32", "shape": [2, null] }`,
+  without its offsets.
+* **`esiur` command line.** `describe` shows the readable form of the declared type,
+  `Ragged<Int32>[*,~,768]` for a ragged one. A tensor value prints in the JSON form, in the `json`,
+  `jsonl` and `raw` outputs.
 
 ## Network cache
 
@@ -1042,8 +1096,10 @@ signature of a definition that uses one does not change with this release.
   `AnyTensor` is a tensor of any element type. A Go type carries the element type and no shape,
   so a member declares its shape in a struct tag, `tensor:"[*,768]"`, and a method in
   `FunctionTypes`; without a declaration a `*Tensor[float32]` is a `Tensor<Float32>` of any
-  rank. A received tensor is the `*Tensor[E]` of its element type, with its own elements: the
-  bytes are converted, not viewed, so that the code is the same on every byte order. The proxy
+  rank. A received tensor is the `*Tensor[E]` of its element type, with its own elements: never a
+  view of the packet. On a little-endian host, and for one-byte elements on any host, the bytes
+  are copied into the new slice as they are; a big-endian host and `Bool` convert element by
+  element. The proxy
   writes a region into the tensor it holds, so `RemoteResource.View` reads a tensor while no
   update is applied to it. `Property.Set` and `Event.Emit` panic on a tensor their declaration
   does not accept, and `Property.TrySet` returns the error.
@@ -1108,6 +1164,11 @@ One result to design around: a batch of 1,000 embeddings as one `Tensor[1000,768
 the list composer builds each element and then copies it into the list. Parsing is the same for
 both. A batch is one tensor, not a list of them.
 
+A batch of rows of different length is one ragged value, not a padded tensor. The token-batch case
+(`tensor-ragged.md`, "Benchmark") sends 32 sequences of 8,549 tokens as `Ragged<Int32>[32,~]` in
+34,342 bytes, against 81,949 for `Tensor<Int32>[32,512]` and its `Bool` mask, and parses them in a
+quarter of the time; with 768 `Float32` per token the ragged value is 52 % of the padded tensor.
+
 ## Conformance
 
 The Python and Go libraries are checked against esiur-ts with shared JSON vectors, and neither has
@@ -1128,10 +1189,11 @@ compose to the same bytes and read back. The journal has three sections: reply p
 bytes (`journalReplies`), histories that each library appends to a `ResourceJournalBuffer` and then
 reads back, with what is retained and the state of every property at every revision
 (`journalScripts`), and queries a journal refuses, with the message (`journalRejects`). The
-`notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 593
-entries in these sections, and 1019 in the file with the sections of the later designs
-(`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md`, `tensor-arguments.md` and
-`tensor-quantized.md`).
+`notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 600
+entries in these sections, 7 of them ragged values added by `tensor-ragged.md` (in `tensorLists`,
+`regions`, `regionRejects`, `notifications` and `journalScripts`), and 1146 in the file with the
+sections of the later designs (`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md`,
+`tensor-arguments.md`, `tensor-quantized.md` and `tensor-ragged.md`).
 The stored form has no vectors of its own: it is the `hex` of each `tensors` entry, which both
 libraries compose with `Tensor.Compose` and read with `Tensor.Parse`, and both refuse
 the float lists, the lists of tensors and the `rejects` as stored tensors. The full set:

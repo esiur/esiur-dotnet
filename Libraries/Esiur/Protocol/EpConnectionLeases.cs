@@ -324,13 +324,14 @@ internal sealed class LeaseAdmission
 /// <summary>The leased arguments of a call, loaded, and the admission that bounds them.</summary>
 internal sealed class LoadedArguments
 {
-    internal LoadedArguments(Tensor[] tensors, LeaseAdmission admission)
+    internal LoadedArguments(object[] tensors, LeaseAdmission admission)
     {
         Tensors = tensors;
         Admission = admission;
     }
 
-    internal Tensor[] Tensors { get; }
+    /// <summary>The loaded values: a tensor, or the ragged value of a ragged head.</summary>
+    internal object[] Tensors { get; }
 
     internal LeaseAdmission Admission { get; }
 }
@@ -438,8 +439,14 @@ internal sealed class ConnectionLeases
         internal uint Id;
         internal TensorHead Head = null!;
 
-        /// <summary>The leased tensor, or null for a forwarding lease.</summary>
+        /// <summary>
+        /// The leased tensor, or null for a forwarding lease; for a ragged value its values tensor,
+        /// which the reads are served from (docs/tensor-ragged.md, "Leases").
+        /// </summary>
         internal Tensor? Tensor;
+
+        /// <summary>The leased ragged value, given back by a return to owner; null for a tensor.</summary>
+        internal RaggedTensor? Ragged;
 
         /// <summary>The handle a forwarding lease reads from.</summary>
         internal TensorLease? Forward;
@@ -754,6 +761,7 @@ internal sealed class ConnectionLeases
             var count = sources.Count;
             var heads = new TensorHead[count];
             var tensors = new Tensor?[count];
+            var raggeds = new RaggedTensor?[count];
             var forwards = new TensorLease?[count];
             long bytes = 0;
             var counted = 0;
@@ -777,6 +785,18 @@ internal sealed class ConnectionLeases
                         if (idle)
                         {
                             bytes += heads[i].ByteLength;
+                            counted++;
+                        }
+                        break;
+
+                    case RaggedTensor ragged:
+                        // A ragged value counts its content length: the owner holds its offsets too.
+                        heads[i] = TensorHead.Of(ragged);
+                        raggeds[i] = ragged;
+                        tensors[i] = ragged.Values;
+                        if (idle)
+                        {
+                            bytes += ragged.ContentLength;
                             counted++;
                         }
                         break;
@@ -830,6 +850,12 @@ internal sealed class ConnectionLeases
                     for (var i = 0; i < count; i++)
                         if (sources[i] is Tensor tensor)
                             tensors[i] = tensor.CopyRegion(new int[tensor.Rank], tensor.ShapeArray);
+                        else if (sources[i] is RaggedTensor ragged)
+                        {
+                            // A ragged value is copied whole, offsets and elements.
+                            raggeds[i] = ragged.Copy();
+                            tensors[i] = raggeds[i]!.Values;
+                        }
 
                 for (var i = 0; i < count; i++)
                 {
@@ -839,9 +865,10 @@ internal sealed class ConnectionLeases
                         Id = AllocateId(),
                         Head = heads[i],
                         Tensor = tensors[i],
+                        Ragged = raggeds[i],
                         Forward = forward,
                         Call = ownership.Call,
-                        Bytes = tensors[i] != null && idle ? heads[i].ByteLength : 0,
+                        Bytes = tensors[i] != null && idle ? heads[i].ByteLength + (raggeds[i]?.OffsetBytes ?? 0) : 0,
                         CountedBy = forward != null || idle ? countedBy : null,
                     };
 
@@ -933,7 +960,9 @@ internal sealed class ConnectionLeases
                 return null;
 
             Touch(lease);
-            return (object?)lease.Tensor ?? lease.Forward;
+
+            // A ragged lease gives back the ragged value, not its values tensor.
+            return (object?)lease.Ragged ?? (object?)lease.Tensor ?? lease.Forward;
         }
     }
 
@@ -2285,7 +2314,7 @@ internal sealed class ConnectionLeases
     /// Bytes the result loads besides <paramref name="handles"/>, counted with them: a forwarding
     /// lease of this side returned to it, which is read from the connection it forwards.
     /// </param>
-    internal AsyncReply<Tensor[]> LoadResult(IReadOnlyList<TensorLease> handles, long extraBytes = 0)
+    internal AsyncReply<object[]> LoadResult(IReadOnlyList<TensorLease> handles, long extraBytes = 0)
     {
         var bytes = extraBytes;
         foreach (var handle in handles)
@@ -2296,7 +2325,7 @@ internal sealed class ConnectionLeases
         if (maximum > 0 && bytes > maximum)
         {
             ReleaseHandles(handles);
-            return Failed<Tensor[]>(new AsyncException(ErrorType.Management,
+            return Failed<object[]>(new AsyncException(ErrorType.Management,
                 (ushort)ExceptionCode.ParserLimitExceeded,
                 $"The leased result is {bytes} bytes, above MaximumResultLoad ({maximum})."));
         }
@@ -2304,10 +2333,12 @@ internal sealed class ConnectionLeases
         return LoadEach(handles, release: true);
     }
 
-    AsyncReply<Tensor[]> LoadEach(IReadOnlyList<TensorLease> handles, bool release)
+    // A ragged lease loads its values tensor and gives the ragged value, with the offsets of its
+    // head (docs/tensor-ragged.md, "Leases").
+    AsyncReply<object[]> LoadEach(IReadOnlyList<TensorLease> handles, bool release)
     {
-        var reply = new AsyncReply<Tensor[]>();
-        var tensors = new Tensor[handles.Count];
+        var reply = new AsyncReply<object[]>();
+        var tensors = new object[handles.Count];
         var remaining = handles.Count;
         var failed = 0;
 
@@ -2325,7 +2356,7 @@ internal sealed class ConnectionLeases
             handle.Load()
                 .Then(tensor =>
                 {
-                    tensors[index] = tensor;
+                    tensors[index] = WholeOf(handle.Head, tensor);
 
                     if (release)
                         ReleaseHandles(new[] { handle });
@@ -2350,6 +2381,10 @@ internal sealed class ConnectionLeases
 
         return reply;
     }
+
+    /// <summary>The whole value of a head over its loaded values: a tensor, or a ragged value.</summary>
+    internal static object WholeOf(TensorHead head, Tensor values)
+        => head.Ragged != null ? RaggedTensor.OfHead(head.Ragged, values) : values;
 
     /// <summary>Stops the load of a handle that is no longer wanted, without ending the lease.</summary>
     void CancelLoad(TensorLease handle)

@@ -251,7 +251,7 @@ public sealed class TensorJsonConverter : JsonConverterFactory
     /// missing or stray padding, no URL alphabet. The framework decoders skip whitespace, which
     /// would make two libraries disagree on what a valid tensor is. Returns null when invalid.
     /// </summary>
-    static byte[]? DecodeBase64(string text)
+    internal static byte[]? DecodeBase64(string text)
     {
         if (text.Length % 4 != 0)
             return null;
@@ -312,7 +312,7 @@ public sealed class TensorJsonConverter : JsonConverterFactory
         return reader.TryGetDouble(out var number) ? ToInteger(number) : null;
     }
 
-    static long? ToInteger(double number)
+    internal static long? ToInteger(double number)
     {
         // Beyond 2^63 a double is not a long; anything that large is out of every range here.
         if (double.IsNaN(number) || number != Math.Floor(number) || Math.Abs(number) >= 9.2e18)
@@ -373,6 +373,30 @@ public sealed class TensorJsonConverter : JsonConverterFactory
         };
     }
 
+    /// <summary>
+    /// Reads one element of the nested-array form, by the rules <see cref="ReadNested"/> applies:
+    /// what the ragged nested form reads its elements with (docs/tensor-ragged.md, "JSON").
+    /// </summary>
+    internal static object ReadElement(JsonElement e, TruIdentifier element) => element switch
+    {
+        TruIdentifier.Bool => ReadBool(e),
+        TruIdentifier.UInt8 => (byte)ReadRanged(e, byte.MinValue, byte.MaxValue, "uint8"),
+        TruIdentifier.Int8 => (sbyte)ReadRanged(e, sbyte.MinValue, sbyte.MaxValue, "int8"),
+        TruIdentifier.UInt16 => (ushort)ReadRanged(e, ushort.MinValue, ushort.MaxValue, "uint16"),
+        TruIdentifier.Int16 => (short)ReadRanged(e, short.MinValue, short.MaxValue, "int16"),
+        TruIdentifier.UInt32 => (uint)ReadRanged(e, uint.MinValue, uint.MaxValue, "uint32"),
+        TruIdentifier.Int32 => (int)ReadRanged(e, int.MinValue, int.MaxValue, "int32"),
+        TruIdentifier.UInt64 => (ulong)ReadRanged(e, 0, MaximumNestedInteger, "uint64"),
+        TruIdentifier.Int64 => ReadRanged(e, -MaximumNestedInteger, MaximumNestedInteger, "int64"),
+        TruIdentifier.Float16 => (Float16)ReadNumber(e),
+        TruIdentifier.BFloat16 => (BFloat16)ReadNumber(e),
+        TruIdentifier.Float8E4M3 => (Float8E4M3)ReadNumber(e),
+        TruIdentifier.Float8E5M2 => (Float8E5M2)ReadNumber(e),
+        TruIdentifier.Float32 => (float)ReadNumber(e),
+        TruIdentifier.Float64 => ReadNumber(e),
+        _ => throw new JsonException($"{element} is not a tensor element type."),
+    };
+
     static Tensor<T> Fill<T>(JsonElement root, int[] shape, Func<JsonElement, T> read) where T : unmanaged
     {
         var tensor = new Tensor<T>(shape);
@@ -407,7 +431,7 @@ public sealed class TensorJsonConverter : JsonConverterFactory
         }
     }
 
-    static bool ReadBool(JsonElement element) => element.ValueKind switch
+    internal static bool ReadBool(JsonElement element) => element.ValueKind switch
     {
         JsonValueKind.True => true,
         JsonValueKind.False => false,
@@ -415,7 +439,7 @@ public sealed class TensorJsonConverter : JsonConverterFactory
         _ => throw new JsonException($"A bool element must be true, false or a number; found {element.ValueKind}."),
     };
 
-    static double ReadNumber(JsonElement element)
+    internal static double ReadNumber(JsonElement element)
     {
         if (element.ValueKind != JsonValueKind.Number)
             throw new JsonException($"A tensor element must be a number; found {element.ValueKind}.");
@@ -426,7 +450,7 @@ public sealed class TensorJsonConverter : JsonConverterFactory
         return number;
     }
 
-    static long ReadRanged(JsonElement element, long minimum, long maximum, string dtype)
+    internal static long ReadRanged(JsonElement element, long minimum, long maximum, string dtype)
     {
         if (element.ValueKind != JsonValueKind.Number)
             throw new JsonException($"A tensor element must be a number; found {element.ValueKind}.");

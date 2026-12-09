@@ -1241,7 +1241,9 @@ partial class EpConnection
 
                 try
                 {
-                    value = TensorHead.TryRead(parsed, out var tensorHead)
+                    // A ragged head is a whole value's head; a region is one of a values
+                    // tensor and is never a ragged head (docs/tensor-ragged.md, "Heads").
+                    value = TensorHead.TryRead(parsed, out var tensorHead, allowRagged: !region, ParsingWarehouse)
                         ? tensorHead
                         : Codec.ParseAsync(parsed, this, null);
                 }
@@ -1471,7 +1473,11 @@ partial class EpConnection
                         // A tensor the peer's limits refuse travels as a head, so that the
                         // resource attaches whatever it holds (docs/tensor-large.md).
                         var values = r.Instance.Serialize();
-                        ApplyHeads(values);
+
+                        // A reply whose ragged offsets do not fit fails to compose, as a too-large
+                        // reply value does (docs/tensor-ragged.md, "Properties, heads and loading").
+                        if (!TryApplyHeads(r, callback, values))
+                            return true;
 
                         SendReply(EpPacketReply.Completed, callback,
                             r.Instance.Definition.ServedId,
@@ -1597,7 +1603,8 @@ partial class EpConnection
                             MaximumRegionDeltaBoxes, BoxFits, out regions);
 
                     var values = new List<PropertyValue>(properties.Values);
-                    ApplyHeads(values, boxBytes);
+                    if (!TryApplyHeads(r, callback, values, boxBytes))
+                        return true;
 
                     // The ninth item is there only when a property is answered with regions.
                     if (regions != null)
@@ -2762,7 +2769,7 @@ partial class EpConnection
                     for (byte i = 0; i < pis.Length - 1; i++)
                     {
                         if (indexedArguments.ContainsKey(i))
-                            args[i] = BindArgument(indexedArguments[i], pis[i].ParameterType);
+                            args[i] = BindArgument(indexedArguments[i], pis[i].ParameterType, DeclaredArgument(ft, i));
                         else if (ft.Arguments[i].Type.Nullable)
                             args[i] = null;
                         else
@@ -2773,7 +2780,7 @@ partial class EpConnection
                 {
                     for (var i = 0; (i < arrayArguments.Length) && (i < pis.Length - 1); i++)
                     {
-                        args[i] = BindArgument(arrayArguments[i], pis[i].ParameterType);
+                        args[i] = BindArgument(arrayArguments[i], pis[i].ParameterType, DeclaredArgument(ft, i));
                     }
 
                     for (var i = arrayArguments.Length; i < pis.Length - 1; i++)
@@ -2786,7 +2793,7 @@ partial class EpConnection
                     // assume first argument
                     // Note: if object[] is intended, sender should send nest it withing object[] { object[] }
                     if (pis.Length > 1)
-                        args[0] = BindArgument(arguments, pis[0].ParameterType);
+                        args[0] = BindArgument(arguments, pis[0].ParameterType, DeclaredArgument(ft, 0));
                 }
 
                 args[args.Length - 1] = this;
@@ -2799,7 +2806,7 @@ partial class EpConnection
                     for (byte i = 0; i < pis.Length - 1; i++)
                     {
                         if (indexedArguments.ContainsKey(i))
-                            args[i] = BindArgument(indexedArguments[i], pis[i].ParameterType);
+                            args[i] = BindArgument(indexedArguments[i], pis[i].ParameterType, DeclaredArgument(ft, i));
                         else if (ft.Arguments[i].Type.Nullable)
                             args[i] = null;
                         else
@@ -2811,7 +2818,7 @@ partial class EpConnection
                 {
                     for (var i = 0; (i < arrayArguments.Length) && (i < pis.Length - 1); i++)
                     {
-                        args[i] = BindArgument(arrayArguments[i], pis[i].ParameterType);
+                        args[i] = BindArgument(arrayArguments[i], pis[i].ParameterType, DeclaredArgument(ft, i));
                     }
 
                     for (var i = arrayArguments.Length; i < pis.Length - 1; i++)
@@ -2824,7 +2831,7 @@ partial class EpConnection
                     // assume first argument
                     // Note: if object[] is intended, sender should send nest it withing object[] { object[] }
                     if (pis.Length > 1)
-                        args[0] = BindArgument(arguments, pis[0].ParameterType);
+                        args[0] = BindArgument(arguments, pis[0].ParameterType, DeclaredArgument(ft, 0));
 
                     //throw new NotImplementedException("Arguments type not supported.");
                 }
@@ -2839,7 +2846,7 @@ partial class EpConnection
                     for (byte i = 0; i < pis.Length; i++)
                     {
                         if (indexedArguments.ContainsKey(i))
-                            args[i] = BindArgument(indexedArguments[i], pis[i].ParameterType);
+                            args[i] = BindArgument(indexedArguments[i], pis[i].ParameterType, DeclaredArgument(ft, i));
                         else if (ft.Arguments[i].Type.Nullable) //Nullable.GetUnderlyingType(pis[i].ParameterType) != null)
                             args[i] = null;
                         else
@@ -2850,7 +2857,7 @@ partial class EpConnection
                 {
                     for (var i = 0; (i < arrayArguments.Length) && (i < pis.Length); i++)
                     {
-                        args[i] = BindArgument(arrayArguments[i], pis[i].ParameterType);
+                        args[i] = BindArgument(arrayArguments[i], pis[i].ParameterType, DeclaredArgument(ft, i));
                     }
 
                     for (var i = arrayArguments.Length; i < pis.Length; i++)
@@ -2863,7 +2870,7 @@ partial class EpConnection
                     // assume first argument
                     // Note: if object[] is intended, sender should send nest it withing object[] { object[] }
                     if (pis.Length > 0)
-                        args[0] = BindArgument(arguments, pis[0].ParameterType);
+                        args[0] = BindArgument(arguments, pis[0].ParameterType, DeclaredArgument(ft, 0));
                 }
 
             }
@@ -3818,7 +3825,8 @@ partial class EpConnection
                                     }
                                     else
                                     {
-                                        value = RuntimeCaster.Cast(value, pi.PropertyType);
+                                        // Rule 2r on the receiver (docs/tensor-ragged.md, "Casting").
+                                        value = RuntimeCaster.Cast(TensorCaster.ConformToDeclared(pt.ValueType, value), pi.PropertyType);
                                     }
 
                                     pi.SetValue(r, value);
@@ -3851,7 +3859,8 @@ partial class EpConnection
                                 }
                                 else
                                 {
-                                    value = RuntimeCaster.Cast(value, pi.PropertyType);
+                                    // Rule 2r on the receiver (docs/tensor-ragged.md, "Casting").
+                                    value = RuntimeCaster.Cast(TensorCaster.ConformToDeclared(pt.ValueType, value), pi.PropertyType);
                                 }
 
                                 pi.SetValue(r, value);

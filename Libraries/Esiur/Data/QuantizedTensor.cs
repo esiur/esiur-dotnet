@@ -453,6 +453,21 @@ public sealed class QuantizedTensor : IRecord
         {
             case null:
                 return null;
+            // A ragged value arrives from the wire in a `Dynamic` field, and a ragged head is named
+            // as the ragged value it stands for, never by its values tensor: by its descriptor, the
+            // same in every library (docs/tensor-ragged.md, "Inside other values").
+            case RaggedTensor ragged:
+                other = ragged.ToString();
+                return null;
+            case TensorHead { Ragged: not null } raggedHead:
+                other = raggedHead.ToString();
+                return null;
+            case LeaseRef { Head.Ragged: not null } raggedLease:
+                other = raggedLease.Head.ToString();
+                return null;
+            case TensorLease { Head.Ragged: not null } raggedHandle:
+                other = raggedHandle.Head.ToString();
+                return null;
             case Tensor tensor:
                 return new FieldShape(tensor.ElementType, tensor.Shape.ToArray());
             case TensorHead head:

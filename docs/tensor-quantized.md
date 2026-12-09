@@ -256,7 +256,7 @@ warehouse included.
 |---|---|---|---|
 | `0xFFFFFFFFFFFFFF00` | unused | | |
 | `0xFFFFFFFFFFFFFF01` | `Esiur.QuantizedTensor` | Record | this document |
-| `0xFFFFFFFFFFFFFF02`–`…FF` | reserved | | C and F, if they choose records |
+| `0xFFFFFFFFFFFFFF02`–`…FF` | reserved | | F, if it chooses records (C chose a TRU, `0x4A`, in `tensor-ragged.md`) |
 
 Rules:
 
@@ -504,9 +504,14 @@ are the same in every library. A packing is named as in the table above (`Int4`,
 1. `Values` is a tensor of `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, `Float8E4M3` or
    `Float8E5M2`:
    ``QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32.``
-   (`not Null` when it is `Null`. A value that is not a tensor at all, which only code that builds
-   the record can produce, is named by the name its library gives the value's type, so that text
-   is not the same everywhere and the fixture pins none.)
+   (`not Null` when it is `Null`. A ragged value, which can arrive from the wire since `Values` is
+   declared `Dynamic`, is named by its descriptor as `TruRagged.ToString()` writes it, the same in
+   every library, and the fixture pins it:
+   ``QuantizedTensor `Values` must be a tensor of a quantized element type, not Ragged<Int8>[2,~].``
+   A ragged head there, or a lease handle of one, is named the same way, never as its values
+   tensor (`tensor-ragged.md`, "Inside other values"). Any other value that is not a tensor is
+   named by the name its library gives the value's type, so that text is not the same everywhere
+   and the fixture pins none.)
 2. With a packing, `Values` is `UInt8` of rank 1 or more, and its last size is `ceil(Width / 2)`,
    so `Width` is 0 only for an empty packed tensor, whose last size is 0. Without a packing,
    `Width` is 0:
@@ -827,7 +832,8 @@ another type. That is the accepted cost of a preview.
 * "Baseline": the two FP8 elements, the well-known definitions, the reserved id range and the
   `LocalType64` rule for it.
 * "Reserved identifiers": `0x1A` and `0x1B` leave the table; `0x1C`–`0x1F` stay. A new row:
-  "TypeDef ids `0xFFFFFFFFFFFFFF02`–`…FF`: well-known definitions (C, F)".
+  "TypeDef ids `0xFFFFFFFFFFFFFF02`–`…FF`: well-known definitions (F)"; it said "(C, F)" until C
+  chose a TRU (`tensor-ragged.md`).
 * "Where each library stands": a row for the FP8 elements and one for `QuantizedTensor`.
 
 After 4.0 a well-known definition is frozen. A new well-known definition is a new id in the range,
@@ -1213,7 +1219,8 @@ The regenerated file has 1019 entries: 593 in the sections of `tensor-type.md`, 
 in the six sections of this design (`float8Narrowing` 51, `wellKnown` 5, `quantized` 16,
 `quantizedAccepts` 3, `quantizedRejects` 24, `quantizedFields` 9). The element count the tests read is the number of
 distinct elements in `tensors`, 15, and each test also checks it against its own library's element
-types.
+types. `tensor-ragged.md` later added `values-ragged` to `quantizedRejects` (25) and brought the
+file to 1146 entries.
 
 `tensor-type.md` also changes where this design changes what it says:
 
@@ -1337,7 +1344,9 @@ compare equal.
   `Int8` `Values` and a `Values` `Tensor<UInt8>[2,3]` with `Width` 0; a top-level invalid record
   refused on send, and the same record inside a list, which is not checked; and the references
   `46 02 FF…FF` and `C6 02 FF…FF`
-  (`TypeDef 18446744073709551362 is reserved and not known here.`). 24 entries in three kinds:
+  (`TypeDef 18446744073709551362 is reserved and not known here.`), and, added by
+  `tensor-ragged.md`, `values-ragged` (kind `record`, a `Values` of `Ragged<Int8>[2,~]`). 25
+  entries in three kinds:
   `record` (`hex`, `fields`, `message` with its `QuantizedTensor ` prefix, `outcomes`), `nested`
   (the record of `values-float32` as the item of a `List`, with `message` `null` and a `reason`)
   and `reference` (`hex`, `message`). `outcomes` is the same object on every record entry:

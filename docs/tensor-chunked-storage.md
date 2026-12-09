@@ -89,6 +89,14 @@ values.Weights: {
 An entry has `value` or `tensor`, never both, so no value of any type can be mistaken for a
 manifest. `age` and `modification` are those of the revision the chunks at `seq` hold.
 
+A ragged value (`tensor-ragged.md`, "Stored form") has a manifest of version 2, `v: 2`, so a
+reader that knows only version 1 refuses it ("the manifest names a known version") instead of
+reading its values tensor as the whole value. Its `shape` writes a ragged dimension as `null`, and
+it gains `offsets`, a binary value holding the offset lists exactly as they travel. The chunks are
+linear runs of the values tensor's elements, so a region of the values tensor touches the chunks
+it would touch for a tensor. A whole-value modification is a new tensor id with new offsets. The
+offsets have to fit the document with the rest of the resource (16 MiB, about four million rows).
+
 ### Chunks
 
 Chunks live in one collection per store, `tensor_chunks`:
@@ -119,6 +127,9 @@ all zeros, so a new tensor that is mostly zeros stores only what is not.
 | `MongoDBStore.TensorChunkBytes` | 256 KiB | Target size of a chunk; fixed per stored tensor in its manifest |
 | `MongoDBStore.TensorChunkThreshold` | 1 MiB | A tensor below this stays one binary value |
 | `MongoDBStore.TensorFlushInterval` | 1 s | Unchanged |
+
+For a ragged value the threshold compares with its content length, offsets and elements, the
+size it would have as one binary value.
 
 A tensor below the threshold is stored as today: one value with subtype `0x80`. Chunking buys
 nothing for it, and the common small tensor keeps its single write. A tensor crosses the threshold
@@ -188,6 +199,10 @@ and copies it into place. Then it checks what it can:
   overflow;
 * every chunk has the length its number implies;
 * no chunk number is beyond the shape.
+
+For a ragged value `Fetch` first checks the offsets by rules 1 to 3 of "Validation of a value" in
+`tensor-ragged.md`, and derives the values tensor's shape from them (the last offset of the last
+ragged dimension, then the sizes after it); the chunks are checked against that shape.
 
 A manifest or a chunk that fails is refused when the resource is loaded, with the property named,
 like a value of subtype `0x80` that is not a stored tensor.

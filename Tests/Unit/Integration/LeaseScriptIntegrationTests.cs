@@ -100,8 +100,8 @@ public class LeaseScriptIntegrationTests
     [Fact]
     public void EveryScriptAndChoice_IsReplayed()
     {
-        Assert.Equal(14, Names("leaseScripts").Count());
-        Assert.Equal(17, Names("leaseChoices").Count());
+        Assert.Equal(15, Names("leaseScripts").Count());
+        Assert.Equal(21, Names("leaseChoices").Count());
     }
 
     [Theory]
@@ -134,6 +134,21 @@ public class LeaseScriptIntegrationTests
             Assert.Equal("float32", lease.GetProperty("dtype").GetString());
             var id = lease.GetProperty("leaseId").GetUInt32();
             self.LeaseTables.NextId = id;
+            // A ragged lease (docs/tensor-ragged.md, "Leases"): a shape with "~" and its offsets.
+            if (lease.TryGetProperty("offsets", out var offsets))
+            {
+                var raggedShape = lease.GetProperty("shape").EnumerateArray()
+                    .Select(size => size.ValueKind == JsonValueKind.String ? RaggedTensor.RaggedSize : size.GetInt32())
+                    .ToArray();
+                var offsetLists = offsets.EnumerateArray()
+                    .Select(list => list.EnumerateArray().Select(x => x.GetUInt32()).ToArray())
+                    .ToArray();
+                var valuesShape = RaggedTensor.CheckParts(RaggedTensor.DescriptorOf(TruIdentifier.Float32, raggedShape), offsetLists);
+                var ragged = new RaggedTensor<float>(raggedShape, offsetLists, new Tensor<float>(valuesShape));
+                Assert.Equal(id, self.LeaseTables.RegisterOwnedLease(ragged, LeaseOwnership.Result));
+                continue;
+            }
+
             var shape = lease.GetProperty("shape").EnumerateArray().Select(size => size.GetInt32()).ToArray();
             Assert.Equal(id, self.LeaseTables.RegisterOwnedLease(OwnerTensor(shape), LeaseOwnership.Result));
         }
@@ -257,16 +272,23 @@ public class LeaseScriptIntegrationTests
         var byteLengths = entry.GetProperty("byteLengths").EnumerateArray().Select(bytes => bytes.GetInt64()).ToArray();
         var leased = entry.GetProperty("leased").EnumerateArray().Select(value => value.GetBoolean()).ToArray();
 
+        var offsetBytes = entry.TryGetProperty("offsetBytes", out var offsets)
+            ? offsets.EnumerateArray().Select(bytes => bytes.GetInt64()).ToArray()
+            : null;
+
         // The rule itself, as the sender applies it.
-        Assert.Equal(leased, Leases.ChooseLeases(byteLengths, new LeaseChoiceLimits
+        var plan = Leases.PlanLeases(byteLengths, offsetBytes, new LeaseChoiceLimits
         {
             MaximumAllocationSize = limits.GetProperty("maximumAllocationSize").GetUInt64(),
             MaximumPacketSize = limits.GetProperty("maximumPacketSize").GetUInt64(),
             InlineTensorLimit = limits.GetProperty("inlineTensorLimit").GetInt64(),
             AlreadyInline = limits.GetProperty("alreadyInline").GetInt64(),
-        }));
+        });
+        Assert.Equal(leased, plan.Leased);
+        Assert.Equal(entry.TryGetProperty("refused", out var refused) && refused.GetBoolean(), plan.Refused);
 
-        if (!Live(entry))
+        // A ragged choice is replayed with ragged values by RaggedLeaseIntegrationTests.
+        if (!Live(entry) || offsetBytes != null)
             return;
 
         // The node advertises the limits of the choice at the handshake; 0 is the default here,

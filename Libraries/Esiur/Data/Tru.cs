@@ -31,6 +31,7 @@ namespace Esiur.Data
                     TruIdentifier.TypedList,
                     TruIdentifier.TypedMap,
                     TruIdentifier.Tensor,
+                    TruIdentifier.Ragged,
                     TruIdentifier.Tuple2,
                     TruIdentifier.Tuple3,
                     TruIdentifier.Tuple4,
@@ -409,6 +410,19 @@ namespace Esiur.Data
 
                 return new TruTensor(element.Value, nullable);
             }
+            else if (type.IsGenericType
+                && (type.GetGenericTypeDefinition() == typeof(RaggedTensor<>)
+                    || type.GetGenericTypeDefinition() == typeof(Esiur.Protocol.RaggedLease<>)))
+            {
+                // As for a tensor: the free-rank declaration, which TensorShapeAttribute narrows
+                // where a member is declared (docs/tensor-ragged.md, ".NET").
+                var element = Tensor.GetElementIdentifier(type.GetGenericArguments()[0]);
+
+                if (element == null)
+                    throw new Exception("Unsupported tensor element type: " + type.GetGenericArguments()[0].FullName);
+
+                return new TruRagged(element.Value, nullable);
+            }
             else if (type.IsGenericType)
             {
                 var genericType = type.GetGenericTypeDefinition();
@@ -726,6 +740,15 @@ namespace Esiur.Data
                 return new ParseResult<TruTensor>(tensor, offset - oOffset);
             }
 
+            if (identifier == TruIdentifier.Ragged)
+            {
+                // A ragged tensor reads its own body as a tensor does (docs/tensor-ragged.md,
+                // "Type descriptor"), and counts two levels.
+                ParserGuard.EnsureTypeMetadataDepth(warehouse, depth + 1);
+                var ragged = TruRagged.ParseBody(data, ref offset, nullable);
+                return new ParseResult<TruRagged>(ragged, offset - oOffset);
+            }
+
             if (TruIdentifier.IsTensorOnly(identifier))
                 throw new ParserLimitException($"{identifier} is valid only as the element type of a tensor.");
 
@@ -882,6 +905,15 @@ namespace Esiur.Data
                 ParserGuard.EnsureTypeMetadataDepth(ParserGuard.GetWarehouse(connection), depth + 1);
                 var tensor = TruTensor.ParseBody(data, ref offset, nullable);
                 return new ParseResult<TruTensor>(tensor, offset - oOffset);
+            }
+
+            if (identifier == TruIdentifier.Ragged)
+            {
+                // A ragged tensor reads its own body as a tensor does (docs/tensor-ragged.md,
+                // "Type descriptor"), and counts two levels.
+                ParserGuard.EnsureTypeMetadataDepth(ParserGuard.GetWarehouse(connection), depth + 1);
+                var ragged = TruRagged.ParseBody(data, ref offset, nullable);
+                return new ParseResult<TruRagged>(ragged, offset - oOffset);
             }
 
             if (TruIdentifier.IsTensorOnly(identifier))

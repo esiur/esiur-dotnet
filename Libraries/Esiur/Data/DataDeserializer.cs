@@ -1269,6 +1269,17 @@ public static class DataDeserializer
     }
 
     /// <summary>
+    /// Parses a ragged tensor (docs/tensor-ragged.md, "Validation of a value"): the descriptor, the
+    /// value's own or the declared one of a <c>TypeOfTarget</c>, must have a fixed rank and every
+    /// size fixed or ragged; the content length is checked against the allocation limit before
+    /// anything is read; then the offsets of each ragged dimension, outermost first, and the
+    /// elements, exactly. A ragged value is one object and is not counted against the
+    /// collection-items limit; its offsets are not items.
+    /// </summary>
+    public static RaggedTensor RaggedParser(ParsedTdu tdu, TruRagged tru, Warehouse warehouse)
+        => RaggedTensor.ParseContent(tru, tdu.Data, tdu.PayloadOffset, tdu.PayloadLength, warehouse);
+
+    /// <summary>
     /// A typed list of Float32 or Float64 with a non-nullable element carries its elements as
     /// one little-endian block. A nullable element keeps the per-element form, because it has
     /// to be able to carry Null.
@@ -2095,6 +2106,9 @@ public static class DataDeserializer
         if (tru is TruTensor truTensor)
             return new AsyncReply(TensorParser(tdu, truTensor, connection?.ParsingWarehouse));
 
+        if (tru is TruRagged truRagged)
+            return new AsyncReply(RaggedParser(tdu, truRagged, connection?.ParsingWarehouse));
+
         if (tru is TruComposite truComposite)
         {
             return tru.Identifier switch
@@ -2127,6 +2141,9 @@ public static class DataDeserializer
 
         if (tru is TruTensor truTensor)
             return TensorParser(tdu, truTensor, warehouse);
+
+        if (tru is TruRagged truRagged)
+            return RaggedParser(tdu, truRagged, warehouse);
 
         if (tru is TruComposite truComposite)
         {
@@ -2172,7 +2189,8 @@ public static class DataDeserializer
 
             ParserGuard.EnsureCollectionCount(connection?.ParsingWarehouse, ++count, IntPtr.Size);
 
-            if (count % group == 0 && TensorHead.TryRead(current, out var head))
+            // A ragged head is valid here too (docs/tensor-ragged.md, "Heads").
+            if (count % group == 0 && TensorHead.TryRead(current, out var head, allowRagged: true, connection?.ParsingWarehouse))
                 rt.Add(head);
             else
                 rt.Add(Codec.ParseAsync(current, connection, requestSequence));

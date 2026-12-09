@@ -591,24 +591,40 @@ partial class EpConnection
                     continue;
                 }
 
-                // A handle released or ended here, or one of another connection: its loaded copy.
+                // A handle released or ended here, or one of another connection: its loaded copy,
+                // the ragged value for a ragged handle (its record holds the values tensor).
                 var copy = handle.Record.Loaded;
                 if (copy == null)
                     throw LeaseTransferFailed(
                         $"Lease {handle.LeaseId} is {(handle.IsReleased ? "released" : "ended")} and was not loaded; it cannot be sent.");
 
-                tensors.Add((slot, copy));
+                tensors.Add((slot, ConnectionLeases.WholeOf(handle.Head, copy)));
             }
 
+        // A ragged value is sized by its content length; its offsets stay inline when it is
+        // leased, and so do those of a forwarded or returned ragged handle, whose LeaseRef
+        // carries them: they count in rules 2 and 6 with no elements (docs/tensor-ragged.md, "Leases").
         var limits = Session;
-        var leased = Leases.ChooseLeases(
-            tensors.Select(entry => TensorBytes(entry.Tensor)).ToArray(),
+        var plan = Leases.PlanLeases(
+            tensors.Select(entry => TensorBytes(entry.Tensor))
+                .Concat(forwarded.Select(_ => 0L))
+                .Concat(returned.Select(_ => 0L)).ToArray(),
+            tensors.Select(entry => OffsetBytes(entry.Tensor))
+                .Concat(forwarded.Select(slot => ((TensorLease)slot.Value).Head.Ragged?.ContentLength ?? 0L))
+                .Concat(returned.Select(handle => handle.Head.Ragged?.ContentLength ?? 0L)).ToArray(),
             new LeaseChoiceLimits
             {
                 MaximumAllocationSize = limits?.RemoteMaximumAllocationSize ?? 0,
                 MaximumPacketSize = limits?.RemoteMaximumPacketSize ?? 0,
                 InlineTensorLimit = InlineTensorLimit,
             });
+
+        // Sender rule 6: the offsets do not fit, leased or not.
+        if (plan.Refused)
+            throw new RemoteParserLimitException(
+                "The offsets of the ragged values of the message pass the peer's limits, whatever is leased.");
+
+        var leased = plan.Leased;
 
         var sources = new List<object>();
         var targets = new List<LeaseSlot>();
@@ -666,13 +682,13 @@ partial class EpConnection
         {
             // A handle that holds no lease is the tensor it wraps, wherever it is sent.
             if (value is TensorLease { IsLocal: true } local)
-                value = local.Record.Loaded!;
+                value = ConnectionLeases.WholeOf(local.Head, local.Record.Loaded!);
 
             Value = value;
             Replacement = value;
         }
 
-        /// <summary>What the code gave: a <see cref="Tensor"/>, a rectangular array or a <see cref="TensorLease"/>.</summary>
+        /// <summary>What the code gave: a <see cref="Tensor"/>, a <see cref="RaggedTensor"/>, a rectangular array or a <see cref="TensorLease"/>.</summary>
         internal readonly object Value;
 
         /// <summary>What stands there when the value is rebuilt: the value itself until it is decided.</summary>
@@ -699,7 +715,7 @@ partial class EpConnection
     }
 
     static bool IsLeasable(object? value)
-        => value is Tensor || value is TensorLease
+        => value is Tensor || value is TensorLease || value is RaggedTensor
            || (value != null && !(value is Tensor) && Tensor.IsRectangularArrayType(value.GetType()));
 
     static bool IsValueTuple(Type type)
@@ -1095,7 +1111,8 @@ partial class EpConnection
 
             // Read for this result, and not kept in the handle.
             foreach (var (reference, source) in forwarded)
-                values[reference] = await source.GetRegion(new int[source.Head.ShapeArray.Length], source.Head.ShapeArray);
+                values[reference] = ConnectionLeases.WholeOf(source.Head,
+                    await source.GetRegion(new int[source.Head.ShapeArray.Length], source.Head.ShapeArray));
         }
         catch (Exception ex)
         {
@@ -1152,8 +1169,17 @@ partial class EpConnection
     /// receives a tensor, sent inline or a return to owner of this side's own, gets a handle that
     /// holds no lease over it (<see cref="TensorLease.IsLocal"/>), as esiur-ts binds the tensor.
     /// </summary>
-    object? BindArgument(object? value, Type type)
+    object? BindArgument(object? value, Type type, Tru? declared = null)
     {
+        // Rule 2r on the receiver: a list given for a ragged tensor becomes the ragged value of
+        // the declaration (docs/tensor-ragged.md, "Casting").
+        if (declared is TruRagged)
+            value = TensorCaster.ConformToDeclared(declared, value);
+
+        // A ragged value, sent inline or returned to its owner, for a lease parameter.
+        if (value is RaggedTensor ragged && typeof(TensorLease).IsAssignableFrom(type))
+            return TensorLease.Local(ragged, LeaseTables);
+
         if (value is Tensor tensor && typeof(TensorLease).IsAssignableFrom(type))
         {
             if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(TensorLease<>))
@@ -1164,6 +1190,9 @@ partial class EpConnection
 
         return RuntimeCaster.Cast(value, type);
     }
+
+    static Tru? DeclaredArgument(FunctionDef? ft, int index)
+        => ft?.Arguments != null && index >= 0 && index < ft.Arguments.Length ? ft.Arguments[index].Type : null;
 
     static long MaximumBytesOf(ArgumentDef? parameter)
         => parameter?.ParameterInfo?.GetCustomAttribute<MaximumBytesAttribute>(true)?.Bytes ?? 0;
@@ -1383,7 +1412,8 @@ partial class EpConnection
 
             try
             {
-                bound[reference] = await source.GetRegion(new int[source.Head.ShapeArray.Length], source.Head.ShapeArray);
+                bound[reference] = ConnectionLeases.WholeOf(source.Head,
+                    await source.GetRegion(new int[source.Head.ShapeArray.Length], source.Head.ShapeArray));
             }
             catch (Exception ex)
             {
@@ -1799,6 +1829,14 @@ partial class EpConnection
     /// </summary>
     static string? DescribeHeadMismatch(string place, Tru? declared, TensorHead head)
     {
+        // A ragged head is checked as the ragged value it stands for, and a ragged declaration
+        // accepts no tensor head (docs/tensor-ragged.md, "Heads").
+        if (head.Ragged != null || declared is TruRagged)
+        {
+            var mismatch = TruTensor.DescribeMismatch(declared, head);
+            return mismatch == null ? null : $"{place} {mismatch}";
+        }
+
         if (!(declared is TruTensor tensor) || tensor.Accepts(head.ElementType, head.ShapeArray))
             return null;
 

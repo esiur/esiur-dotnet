@@ -35,6 +35,9 @@ public static class TypeScriptTypeMapper
         // element type and shape are runtime values. The declared ones go into the member's
         // documentation comment: see DescribeTensors.
         TruTensor => "Tensor",
+        // A ragged tensor is esiur-ts's `RaggedTensor` class (exported from "esiur"), documented
+        // the same way (docs/tensor-ragged.md, ".NET").
+        TruRagged => "RaggedTensor",
         TruComposite composite => MapComposite(composite, names),
         TruPrimitive primitive => MapPrimitive(primitive.Identifier),
         _ => "unknown",
@@ -108,19 +111,34 @@ public static class TypeScriptTypeMapper
         _ => false,
     };
 
+    /// <summary>True when any type reachable from <paramref name="type"/> is a ragged tensor, so
+    /// the emitter knows whether to import <c>RaggedTensor</c>.</summary>
+    public static bool UsesRaggedTensor(Tru? type) => type switch
+    {
+        null => false,
+        TruRagged => true,
+        TruComposite composite => composite.SubTypes.Any(UsesRaggedTensor),
+        _ => false,
+    };
+
     /// <summary>
-    /// The wire type of a declaration that involves a tensor, for example
-    /// <c>Tensor&lt;Float32&gt;[*,768]</c> or <c>Tensor&lt;Float32&gt;[768][]</c>, or null when it
-    /// involves none. The TypeScript type says only <c>Tensor</c>, so this is what tells the
-    /// reader of a generated stub which element type and shape the member takes.
+    /// The wire type of a declaration that involves a tensor or a ragged tensor, for example
+    /// <c>Tensor&lt;Float32&gt;[*,768]</c>, <c>Tensor&lt;Float32&gt;[768][]</c> or
+    /// <c>Ragged&lt;Int32&gt;[*,~,768]</c>, or null when it involves none. The TypeScript type says
+    /// only <c>Tensor</c> or <c>RaggedTensor</c>, so this is what tells the reader of a generated
+    /// stub which element type and shape the member takes.
     /// </summary>
-    public static string? DescribeTensors(Tru? type) => UsesTensor(type) ? Describe(type!) : null;
+    public static string? DescribeTensors(Tru? type)
+        => UsesTensor(type) || UsesRaggedTensor(type) ? Describe(type!) : null;
 
     static string Describe(Tru type)
     {
-        // A tensor descriptor prints itself, nullable marker included.
+        // A tensor or ragged descriptor prints itself, nullable marker included.
         if (type is TruTensor tensor)
             return tensor.ToString();
+
+        if (type is TruRagged ragged)
+            return ragged.ToString();
 
         var text = type switch
         {

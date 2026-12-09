@@ -30,7 +30,10 @@ public abstract class TensorLease : IDisposable
     /// <summary>The lease id the owner gave the tensor on this connection.</summary>
     public uint LeaseId => Record.Id;
 
-    /// <summary>The element type and the shape of the leased tensor.</summary>
+    /// <summary>
+    /// The element type and the shape of the leased tensor; for a ragged lease, of its values
+    /// tensor, with <see cref="TensorHead.Ragged"/> holding the descriptor and the offsets.
+    /// </summary>
     public TensorHead Head => Record.Head;
 
     /// <summary>The connection the lease was received on.</summary>
@@ -87,11 +90,11 @@ public abstract class TensorLease : IDisposable
     /// <summary>Releases the lease (<see cref="Release"/>).</summary>
     public void Dispose() => Release();
 
-    /// <summary><c>Lease 2: Tensor&lt;Float32&gt;[2048,1024]</c>.</summary>
+    /// <summary><c>Lease 2: Tensor&lt;Float32&gt;[2048,1024]</c>, or <c>Lease 2: Ragged&lt;Float32&gt;[2,~,1024]</c>.</summary>
     public override string ToString() => $"Lease {Record.Id}: {Record.Head}";
 
     /// <summary>The handle of a lease, typed by the element type of its head.</summary>
-    internal static TensorLease Create(HeldLease record) => record.Head.ElementType switch
+    internal static TensorLease Create(HeldLease record) => record.Head.Ragged != null ? CreateRagged(record) : record.Head.ElementType switch
     {
         TruIdentifier.Bool => new TensorLease<bool>(record),
         TruIdentifier.UInt8 => new TensorLease<byte>(record),
@@ -110,6 +113,43 @@ public abstract class TensorLease : IDisposable
         TruIdentifier.Float8E5M2 => new TensorLease<Float8E5M2>(record),
         _ => throw new ArgumentException($"{record.Head.ElementType} is not a tensor element type."),
     };
+
+    /// <summary>The handle of a ragged lease, typed by its element type.</summary>
+    static TensorLease CreateRagged(HeldLease record) => record.Head.ElementType switch
+    {
+        TruIdentifier.Bool => new RaggedLease<bool>(record),
+        TruIdentifier.UInt8 => new RaggedLease<byte>(record),
+        TruIdentifier.Int8 => new RaggedLease<sbyte>(record),
+        TruIdentifier.UInt16 => new RaggedLease<ushort>(record),
+        TruIdentifier.Int16 => new RaggedLease<short>(record),
+        TruIdentifier.UInt32 => new RaggedLease<uint>(record),
+        TruIdentifier.Int32 => new RaggedLease<int>(record),
+        TruIdentifier.Float32 => new RaggedLease<float>(record),
+        TruIdentifier.UInt64 => new RaggedLease<ulong>(record),
+        TruIdentifier.Int64 => new RaggedLease<long>(record),
+        TruIdentifier.Float64 => new RaggedLease<double>(record),
+        TruIdentifier.Float16 => new RaggedLease<Float16>(record),
+        TruIdentifier.BFloat16 => new RaggedLease<BFloat16>(record),
+        TruIdentifier.Float8E4M3 => new RaggedLease<Float8E4M3>(record),
+        TruIdentifier.Float8E5M2 => new RaggedLease<Float8E5M2>(record),
+        _ => throw new ArgumentException($"{record.Head.ElementType} is not a tensor element type."),
+    };
+
+    /// <summary>
+    /// A handle that holds no lease, over a ragged value this side has: what a parameter declaring
+    /// a <see cref="RaggedLease{T}"/> receives for an inline argument or a return to owner. A value
+    /// without elements has no head, so it has no handle either.
+    /// </summary>
+    internal static TensorLease Local(RaggedTensor value, ConnectionLeases owner)
+    {
+        var record = new HeldLease(0, TensorHead.Of(value), LeaseKind.Argument, new LeaseSession(), owner)
+        {
+            State = HeldLeaseState.Local,
+            Loaded = value.Values,
+        };
+
+        return Create(record);
+    }
 
     /// <summary>
     /// A handle that holds no lease, over a tensor this side has (<see cref="IsLocal"/>): what a

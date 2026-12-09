@@ -931,6 +931,13 @@ public static class DataSerializer
                    && declaredTensor.IsFixed
                    && declaredTensor.Match(valueTensor);
 
+        // A ragged value likewise, when the declaration fixes every size that is not ragged: its
+        // offsets are in its content, so nothing is lost (docs/tensor-ragged.md, "Inside other values").
+        if (tdu.Metadata is TruRagged valueRagged)
+            return declared is TruRagged declaredRagged
+                   && declaredRagged.IsFixed
+                   && declaredRagged.Match(valueRagged);
+
         return valueClrTru != null && declared.Match(valueClrTru);
     }
 
@@ -956,10 +963,45 @@ public static class DataSerializer
     }
 
     /// <summary>
-    /// Composes a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md).
+    /// Composes a ragged tensor (docs/tensor-ragged.md, "Value"): the Typed TDU whose metadata is
+    /// the value's own descriptor, every size fixed or ragged, and whose content is the offsets of
+    /// each ragged dimension, outermost first, then the elements, written straight into a buffer
+    /// of the final size. It is one object, bounded by the peer's allocation limit with its
+    /// content length (offsets and elements).
+    /// </summary>
+    public static Tdu RaggedComposer(object value, Warehouse warehouse, EpConnection connection)
+    {
+        if (value == null)
+            return new Tdu(TduIdentifier.Null, new byte[0], 0, null, null);
+
+        var ragged = (RaggedTensor)value;
+        var contentLength = (ulong)ragged.ContentLength;
+
+        ParserGuard.EnsureRemoteAllocation(connection, contentLength, "ragged tensor");
+
+        var tdu = Tdu.CreateTyped(ragged.Descriptor, contentLength, connection, out var contentOffset);
+        ragged.WriteContent(tdu.Composed.AsSpan(contentOffset, (int)contentLength));
+        return tdu;
+    }
+
+    /// <summary>
+    /// Composes a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md). A
+    /// ragged head is its ragged descriptor and its offsets, and no elements
+    /// (docs/tensor-ragged.md, "Heads").
     /// </summary>
     public static Tdu TensorHeadComposer(TensorHead head, EpConnection connection)
     {
+        if (head.Ragged != null)
+        {
+            var contentLength = (ulong)head.Ragged.ContentLength;
+            ParserGuard.EnsureRemoteAllocation(connection, contentLength, "ragged tensor head");
+
+            var ragged = Tdu.CreateTyped(head.Ragged.Descriptor, contentLength, connection, out var contentOffset);
+            RaggedTensor.WriteOffsets(head.Ragged.Offsets, ragged.Composed.AsSpan(contentOffset, (int)contentLength));
+            ragged.Head = true;
+            return ragged;
+        }
+
         var tdu = Tdu.CreateTyped(head.Descriptor, 0, connection, out _);
         tdu.Head = true;
         return tdu;

@@ -230,7 +230,23 @@ public partial class TensorConformanceFixtureTests
     static Tensor? FieldTensor(JsonElement field)
         => field.ValueKind == JsonValueKind.Null ? null : PlainTensor(field);
 
-    static QuantizedTensor QuantizedOf(JsonElement fields) => new()
+    // A ragged `Values` (docs/tensor-ragged.md, "Inside other values") fits no property of the
+    // record: the record keeps its fields as they came, as a reader does.
+    static QuantizedTensor QuantizedOf(JsonElement fields)
+        => HasRaggedShape(fields.GetProperty("Values"))
+            ? QuantizedTensor.FromFields(new object?[]
+            {
+                fields.GetProperty("Axis").ValueKind == JsonValueKind.Null ? null : fields.GetProperty("Axis").GetByte(),
+                fields.GetProperty("BlockSize").GetUInt32(),
+                fields.GetProperty("Packing").GetByte(),
+                FieldTensor(fields.GetProperty("Scale")),
+                RaggedOfEntry(fields.GetProperty("Values"), "data"),
+                fields.GetProperty("Width").GetUInt32(),
+                FieldTensor(fields.GetProperty("ZeroPoint")),
+            })
+            : TypedQuantizedOf(fields);
+
+    static QuantizedTensor TypedQuantizedOf(JsonElement fields) => new()
     {
         Axis = fields.GetProperty("Axis").ValueKind == JsonValueKind.Null ? null : fields.GetProperty("Axis").GetByte(),
         BlockSize = fields.GetProperty("BlockSize").GetUInt32(),
@@ -258,7 +274,12 @@ public partial class TensorConformanceFixtureTests
         Assert.Equal(fields.GetProperty("BlockSize").GetUInt32(), actual.BlockSize);
         Assert.Equal(fields.GetProperty("Packing").GetByte(), actual.Packing);
         AssertField(fields.GetProperty("Scale"), actual.Scale);
-        AssertField(fields.GetProperty("Values"), actual.Values);
+        if (HasRaggedShape(fields.GetProperty("Values")))
+            Assert.Equal(
+                DescribeRagged(RaggedOfEntry(fields.GetProperty("Values"), "data")),
+                DescribeRagged(Assert.IsAssignableFrom<RaggedTensor>(actual.WireFields![4])));
+        else
+            AssertField(fields.GetProperty("Values"), actual.Values);
         Assert.Equal(fields.GetProperty("Width").GetUInt32(), actual.Width);
         AssertField(fields.GetProperty("ZeroPoint"), actual.ZeroPoint);
     }
@@ -359,8 +380,10 @@ public partial class TensorConformanceFixtureTests
                 }
 
                 // The same rules hold for the record a reader leaves with its fields as values.
+                // A field no property holds (a ragged `Values`) is kept in the record's wire fields.
                 var leased = new LeasedRecord(WellKnownTypeDefs.QuantizedTensor,
-                    WellKnownTypeDefs.QuantizedTensor.Properties.Select(p => p.PropertyInfo.GetValue(read)).ToArray());
+                    read.WireFields?.ToArray()
+                    ?? WellKnownTypeDefs.QuantizedTensor.Properties.Select(p => p.PropertyInfo.GetValue(read)).ToArray());
                 Assert.Equal(message, QuantizedTensor.DescribeInvalid(leased));
                 Assert.Equal(message, Assert.Throws<QuantizedTensorException>(() => QuantizedTensor.Validate(leased)).Message);
                 Assert.Equal(message, (await Assert.ThrowsAsync<QuantizedTensorException>(async () =>

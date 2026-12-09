@@ -2,8 +2,11 @@ using System.Diagnostics;
 
 namespace Esiur.Tests.Tensor;
 
-/// <summary>One measured operation: mean time and allocation per call.</summary>
-public readonly record struct Measurement(double Nanoseconds, double AllocatedBytes);
+/// <summary>
+/// One measured operation: time and allocation per call in the best of five rounds, and the time per
+/// call in the median round.
+/// </summary>
+public readonly record struct Measurement(double Nanoseconds, double AllocatedBytes, double MedianNanoseconds);
 
 public static class Bench
 {
@@ -28,6 +31,7 @@ public static class Bench
 
         var best = double.MaxValue;
         double allocated = 0;
+        var rounds = new double[5];
 
         for (var round = 0; round < 5; round++)
         {
@@ -43,6 +47,7 @@ public static class Bench
             var after = GC.GetAllocatedBytesForCurrentThread();
 
             var ns = watch.Elapsed.TotalMilliseconds * 1_000_000.0 / calls;
+            rounds[round] = ns;
             if (ns < best)
             {
                 best = ns;
@@ -50,7 +55,8 @@ public static class Bench
             }
         }
 
-        return new Measurement(best, allocated);
+        Array.Sort(rounds);
+        return new Measurement(best, allocated, rounds[rounds.Length / 2]);
     }
 
     public static string Time(double ns) => ns switch

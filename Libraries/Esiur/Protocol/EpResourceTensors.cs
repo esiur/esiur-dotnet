@@ -26,13 +26,59 @@ public partial class EpResource : IDynamicRegionResource
         internal int Outstanding;
         internal long TotalBytes;
         internal long DoneBytes;
+        // For a whole load of a ragged head, its descriptor and offsets: the buffer is its values
+        // tensor, and the completed load is the ragged value (docs/tensor-ragged.md, "Properties,
+        // heads and loading").
+        internal RaggedHead Ragged;
     }
 
     sealed class LoadWaiter
     {
-        internal AsyncReply<Tensor> Reply;
+        // A tensor, or the ragged value of a ragged property.
+        internal AsyncReply<object> Reply;
         internal Action<long, long> Progress;
     }
+
+    // The offsets counter of each property (docs/tensor-ragged.md, "Properties, heads and
+    // loading"): one more on every whole value and every head received for it, whatever the
+    // state. Local, never sent; GetRows keys on it.
+    readonly Dictionary<ushort, long> _offsetsCounters = new();
+
+    // Inside the lock.
+    void OffsetsChanged_NoLock(ushort index)
+    {
+        _offsetsCounters.TryGetValue(index, out var counter);
+        _offsetsCounters[index] = counter + 1;
+    }
+
+    // One more on every change of definition (RebindDefinition): a read of rows in flight was
+    // computed for the old layout. Inside the lock.
+    long _definitionChanges;
+
+    // Inside the lock.
+    long OffsetsCounter_NoLock(ushort index)
+        => _offsetsCounters.TryGetValue(index, out var counter) ? counter : 0;
+
+    /// <summary>Whether the offsets of a property may have changed since its counter and the definition generation were taken.</summary>
+    bool OffsetsMoved(ushort index, long counter, long definition)
+    {
+        lock (_tensorSync)
+            return _definitionChanges != definition || OffsetsCounter_NoLock(index) != counter;
+    }
+
+    /// <summary>The tensor a region of a held value addresses: a tensor, or the values tensor of a ragged value.</summary>
+    static Tensor ValuesOf(object value) => value as Tensor ?? (value as RaggedTensor)?.Values;
+
+    /// <summary>A held value as the region messages name it: a ragged value with its values tensor.</summary>
+    static string DescribeHeld(object value) => value is RaggedTensor ragged ? ragged.DescribeWithValues() : value?.ToString();
+
+    /// <summary>
+    /// The value a proxy holds after its values changed in place: a new tensor over the same
+    /// buffer, or a ragged value with the same offsets over it, so that code comparing references
+    /// sees a change.
+    /// </summary>
+    static object OverValues(object held, Tensor values)
+        => held is RaggedTensor ragged ? ragged.WithValues(values) : values;
 
     readonly object _tensorSync = new();
 
@@ -99,7 +145,11 @@ public partial class EpResource : IDynamicRegionResource
         var buffer = (Tensor)Activator.CreateInstance(
             Tensor.GetTensorClrType(head.ElementType), new object[] { (int[])head.ShapeArray.Clone() });
 
-        var load = new TensorLoad { Index = index, Buffer = buffer, Whole = true, TotalBytes = head.ByteLength };
+        // A ragged head loads its values tensor; its offsets came with it.
+        var load = new TensorLoad
+        {
+            Index = index, Buffer = buffer, Whole = true, TotalBytes = head.ByteLength, Ragged = head.Ragged,
+        };
 
         foreach (var chunk in TensorChunks.Plan(head.ShapeArray, buffer.ElementSize, _connection.ChunkBytes))
             load.Pending.Enqueue(chunk);
@@ -231,7 +281,7 @@ public partial class EpResource : IDynamicRegionResource
     void CompleteLoad(TensorLoad load)
     {
         List<LoadWaiter> waiters;
-        Tensor value;
+        object value;
         var index = load.Index;
 
         lock (_tensorSync)
@@ -245,7 +295,10 @@ public partial class EpResource : IDynamicRegionResource
                 _heads.Remove(index);
 
             // A new object over the same buffer, so that code comparing references sees a change.
-            value = load.Whole ? load.Buffer : load.Buffer.WithSameBuffer();
+            // A ragged head's load is the ragged value of its offsets over the buffer.
+            value = load.Whole
+                ? load.Ragged != null ? RaggedTensor.OfHead(load.Ragged, load.Buffer) : load.Buffer
+                : OverValues(_properties[index], load.Buffer.WithSameBuffer());
             _properties[index] = value;
 
             _loadWaiters.TryGetValue(index, out waiters);
@@ -284,6 +337,9 @@ public partial class EpResource : IDynamicRegionResource
         {
             _loads.Remove(index);
 
+            // A whole value or a head: the only way the offsets of a ragged property change.
+            OffsetsChanged_NoLock(index);
+
             if (head == null)
             {
                 _heads.Remove(index);
@@ -315,8 +371,8 @@ public partial class EpResource : IDynamicRegionResource
         {
             foreach (var waiter in waiters)
             {
-                if (value is Tensor tensor)
-                    waiter.Reply.Trigger(tensor);
+                if (value is Tensor || value is RaggedTensor)
+                    waiter.Reply.Trigger(value);
                 else
                     waiter.Reply.TriggerError(new InvalidOperationException("The property no longer holds a tensor."));
             }
@@ -325,11 +381,20 @@ public partial class EpResource : IDynamicRegionResource
         return visible;
     }
 
-    /// <summary>What a head has to match for the declaration of its property.</summary>
+    /// <summary>
+    /// What a head has to match for the declaration of its property. A ragged head is checked as
+    /// the ragged value it stands for (docs/tensor-ragged.md, "Heads").
+    /// </summary>
     static string DescribeHeadMismatch(PropertyDef pt, TensorHead head)
     {
-        if (pt?.ValueType is TruTensor declared && !declared.Accepts(head.ElementType, head.ShapeArray))
+        if (pt?.ValueType is TruTensor declared && head.Ragged == null && !declared.Accepts(head.ElementType, head.ShapeArray))
             return $"is declared {declared} and cannot hold {head}";
+
+        if (pt?.ValueType is TruTensor || pt?.ValueType is TruRagged)
+        {
+            var mismatch = TruTensor.DescribeMismatch(pt.ValueType, head);
+            return mismatch?.TrimEnd('.');
+        }
 
         return null;
     }
@@ -342,7 +407,7 @@ public partial class EpResource : IDynamicRegionResource
     {
         var reply = new AsyncReply<bool>();
         var started = new List<TensorLoad>();
-        var waiting = new List<AsyncReply<Tensor>>();
+        var waiting = new List<AsyncReply<object>>();
 
         lock (_tensorSync)
         {
@@ -351,7 +416,7 @@ public partial class EpResource : IDynamicRegionResource
                 if (_loads.ContainsKey(kv.Key) || !Wanted_NoLock(kv.Key, kv.Value))
                     continue;
 
-                var waiter = new LoadWaiter { Reply = new AsyncReply<Tensor>() };
+                var waiter = new LoadWaiter { Reply = new AsyncReply<object>() };
 
                 if (!_loadWaiters.TryGetValue(kv.Key, out var list))
                     _loadWaiters.Add(kv.Key, list = new List<LoadWaiter>());
@@ -410,9 +475,63 @@ public partial class EpResource : IDynamicRegionResource
     /// </summary>
     public AsyncReply<Tensor> LoadTensor(string name, Action<long, long> progress = null)
     {
+        var reply = new AsyncReply<Tensor>();
+
+        LoadValue(name, progress).Then(value =>
+        {
+            if (value is Tensor tensor)
+                reply.Trigger(tensor);
+            else
+                reply.TriggerError(new InvalidCastException(
+                    $"Property `{name}` is {value}; LoadRagged loads a ragged value."));
+        }).Error(ex => reply.TriggerError(ex));
+
+        return reply;
+    }
+
+    /// <summary>
+    /// Loads a ragged property the node sent without its elements: its values tensor in chunks,
+    /// with the offsets its head brought (docs/tensor-ragged.md, "Properties, heads and loading").
+    /// Like <see cref="LoadTensor(string, Action{long, long})"/>, it keeps the property loaded.
+    /// </summary>
+    public AsyncReply<RaggedTensor> LoadRagged(string name, Action<long, long> progress = null)
+    {
+        var reply = new AsyncReply<RaggedTensor>();
+
+        LoadValue(name, progress).Then(value =>
+        {
+            if (value is RaggedTensor ragged)
+                reply.Trigger(ragged);
+            else
+                reply.TriggerError(new InvalidCastException(
+                    $"Property `{name}` is {value} and not a ragged value; LoadTensor loads it."));
+        }).Error(ex => reply.TriggerError(ex));
+
+        return reply;
+    }
+
+    /// <summary>Typed form of <see cref="LoadRagged(string, Action{long, long})"/>.</summary>
+    public AsyncReply<RaggedTensor<T>> LoadRagged<T>(string name, Action<long, long> progress = null) where T : unmanaged
+    {
+        var reply = new AsyncReply<RaggedTensor<T>>();
+
+        LoadRagged(name, progress).Then(value =>
+        {
+            if (value is RaggedTensor<T> typed)
+                reply.Trigger(typed);
+            else
+                reply.TriggerError(new InvalidCastException(
+                    $"The property is {value} and not a ragged tensor of {typeof(T).Name}."));
+        }).Error(ex => reply.TriggerError(ex));
+
+        return reply;
+    }
+
+    AsyncReply<object> LoadValue(string name, Action<long, long> progress)
+    {
         var pt = RequireProperty(name);
         var index = pt.Index;
-        var reply = new AsyncReply<Tensor>();
+        var reply = new AsyncReply<object>();
         TensorLoad started = null;
 
         lock (_tensorSync)
@@ -421,8 +540,8 @@ public partial class EpResource : IDynamicRegionResource
 
             if (!_heads.TryGetValue(index, out var head))
             {
-                if (_properties[index] is Tensor tensor)
-                    reply.Trigger(tensor);
+                if (_properties[index] is Tensor || _properties[index] is RaggedTensor)
+                    reply.Trigger(_properties[index]);
                 else
                     reply.TriggerError(new InvalidOperationException(
                         $"Property `{pt.Name}` holds no tensor to load."));
@@ -476,6 +595,10 @@ public partial class EpResource : IDynamicRegionResource
             if (!_heads.ContainsKey(index) && _properties[index] is Tensor tensor && tensor.Length > 0)
                 _heads[index] = TensorHead.Of(tensor);
 
+            // A ragged value keeps its offsets in its head; one without elements has no head.
+            if (!_heads.ContainsKey(index) && _properties[index] is RaggedTensor ragged && ragged.Values.Length > 0)
+                _heads[index] = TensorHead.Of(ragged);
+
             changed = _heads.ContainsKey(index) && _properties[index] != null;
 
             if (changed)
@@ -511,24 +634,29 @@ public partial class EpResource : IDynamicRegionResource
         Tensor held = null;
         Tensor refreshing = null;
         TensorHead head;
+        object holder;
 
         lock (_tensorSync)
         {
             _heads.TryGetValue(index, out head);
+            holder = _properties[index];
 
             // A loaded tensor of which a box is being fetched again is behind in that box, so
-            // the node is asked; its shape is the shape of the copy.
+            // the node is asked; its shape is the shape of the copy. A region of a ragged value
+            // is one of its values tensor (docs/tensor-ragged.md).
             if (head == null)
             {
                 if (_loads.TryGetValue(index, out var load))
                     refreshing = load.Buffer;
                 else
-                    held = _properties[index] as Tensor;
+                    held = ValuesOf(holder);
             }
         }
 
         var described = held ?? refreshing;
-        var description = described != null ? described.ToString() : head?.ToString();
+        var description = head != null
+            ? head.DescribeWithValues()
+            : holder is RaggedTensor ? DescribeHeld(holder) : described?.ToString();
         var shape = described != null ? described.ShapeArray : head?.ShapeArray;
 
         if (shape == null)
@@ -605,16 +733,23 @@ public partial class EpResource : IDynamicRegionResource
 
         Tensor held;
         TensorHead head;
+        object holder;
 
         lock (_tensorSync)
         {
             _heads.TryGetValue(index, out head);
-            held = head == null ? _properties[index] as Tensor : null;
+            holder = _properties[index];
+            held = head == null ? ValuesOf(holder) : null;
         }
 
         // What can be checked here is checked before anything is sent, with the node's messages.
-        var description = held != null ? held.ToString() : head != null ? head.ToString() : pt.ValueType?.ToString();
-        var element = held?.ElementType ?? head?.ElementType ?? (pt.ValueType as TruTensor)?.ElementType;
+        // A ragged copy is checked on its values tensor, and named with it (docs/tensor-ragged.md,
+        // "Region requests and notifications").
+        var description = held != null
+            ? DescribeHeld(holder)
+            : head != null ? head.DescribeWithValues() : pt.ValueType?.ToString();
+        var element = held?.ElementType ?? head?.ElementType
+            ?? (pt.ValueType as TruTensor)?.ElementType ?? (pt.ValueType as TruRagged)?.ElementType;
         var shape = held != null ? held.ShapeArray : head?.ShapeArray;
 
         if (element.HasValue && element.Value != value.ElementType)
@@ -674,7 +809,7 @@ public partial class EpResource : IDynamicRegionResource
             {
                 var index = (ushort)i;
 
-                if (!every && !(_properties[i] is Tensor) && !_heads.ContainsKey(index))
+                if (!every && !(_properties[i] is Tensor) && !(_properties[i] is RaggedTensor) && !_heads.ContainsKey(index))
                     continue;
 
                 bool untrusted;
@@ -731,7 +866,8 @@ public partial class EpResource : IDynamicRegionResource
                 _loads.TryGetValue(index, out load);
             }
 
-            var target = load?.Buffer ?? (head == null ? _properties[index] as Tensor : null);
+            // The boxes of a ragged value are regions of its values tensor (docs/tensor-ragged.md, "Reattach").
+            var target = load?.Buffer ?? (head == null ? ValuesOf(_properties[index]) : null);
             var shape = target != null ? target.ShapeArray : head?.ShapeArray;
             var element = target?.ElementType ?? head?.ElementType;
 
@@ -795,7 +931,7 @@ public partial class EpResource : IDynamicRegionResource
 
             if (target != null && load == null)
             {
-                visible = target.WithSameBuffer();
+                visible = OverValues(_properties[index], target.WithSameBuffer());
                 _properties[index] = visible;
             }
             else

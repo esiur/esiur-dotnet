@@ -114,6 +114,7 @@ foreach (var (name, count) in workloads)
 }
 
 TensorCodecs.RunExtra(warehouse);
+RaggedBench.Run(warehouse);
 await RegionBench.RunAsync();
 
 /// <summary>A way to carry a block of Float32 values.</summary>

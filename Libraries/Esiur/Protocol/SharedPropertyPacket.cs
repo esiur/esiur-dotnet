@@ -80,7 +80,9 @@ internal sealed class SharedPropertyPacket
         if (head != null)
             return new SharedPropertyPacket(resource, property, null, null, cursor, recordedAt, baseAge, head, regionOffset);
 
-        if (region == null && (value == null || (!(value is Tensor) && !Tensor.IsRectangularArrayType(value.GetType()))))
+        // A ragged value is a whole value only (docs/tensor-ragged.md, "Notifications and delivery").
+        if (region == null && (value == null
+                               || (!(value is Tensor) && !(value is RaggedTensor) && !Tensor.IsRectangularArrayType(value.GetType()))))
             return null;
 
         return new SharedPropertyPacket(resource, property, value, region, cursor, recordedAt, baseAge, null, null);
@@ -103,6 +105,9 @@ internal sealed class SharedPropertyPacket
             if (value is Tensor tensor)
                 return tensor.ByteLength;
 
+            if (value is RaggedTensor ragged)
+                return ragged.ElementBytes;
+
             if (value is Array array)
             {
                 var element = Tensor.GetElementIdentifier(array.GetType().GetElementType()!);
@@ -123,11 +128,14 @@ internal sealed class SharedPropertyPacket
         if (head != null)
             return true;
 
-        var bytes = PayloadBytes;
+        var elements = PayloadBytes;
 
-        // A tensor without elements has no head, and always fits.
-        if (bytes == 0)
+        // A tensor or a ragged value without elements has no head; it travels as it is.
+        if (elements == 0)
             return false;
+
+        // A ragged value is sized by its content length, offsets and elements.
+        var bytes = value is RaggedTensor ragged ? ragged.ContentLength : elements;
 
         var inlineLimit = connection.InlineTensorLimit;
         if (inlineLimit > 0 && bytes > inlineLimit)
@@ -164,7 +172,9 @@ internal sealed class SharedPropertyPacket
 
             var tensor = region?.Value ?? value as Tensor;
             var descriptor = head
-                ?? (tensor != null
+                ?? (value is RaggedTensor raggedValue && region == null
+                    ? TensorHead.Of(raggedValue)
+                    : tensor != null
                     ? TensorHead.Of(tensor)
                     : new TensorHead(
                         Tensor.GetElementIdentifier(value!.GetType().GetElementType()!)!.Value,
@@ -231,7 +241,7 @@ internal sealed class SharedPropertyPacket
             ? EpPacketNotification.PropertyRegionModified
             : EpPacketNotification.PropertyModified;
 
-        var tensor = region?.Value ?? value as Tensor ?? Tensor.FromArray((Array)value!);
+        object tensor = region?.Value ?? value as Tensor ?? value as RaggedTensor ?? (object)Tensor.FromArray((Array)value!);
 
         var id = resource.Instance.Id;
         var generation = cursor.Generation.ToByteArray();
@@ -247,31 +257,36 @@ internal sealed class SharedPropertyPacket
     }
 
     /// <summary>
-    /// Composes a notification whose arguments are <paramref name="head"/> followed by one tensor.
-    /// The result equals what the general composer gives for the same arguments; the difference
-    /// is that the elements are copied once, from the tensor into their place in the packet.
+    /// Composes a notification whose arguments are <paramref name="head"/> followed by one tensor
+    /// or ragged value. The result equals what the general composer gives for the same arguments;
+    /// the difference is that the elements are copied once, from the tensor into their place in
+    /// the packet. For a ragged value the content is its offsets, then its elements.
     /// </summary>
     internal static byte[] Compose(
         EpPacketNotification action,
         object[] head,
-        Tensor tensor,
+        object value,
         Warehouse warehouse,
         out long elementBytes,
         out int elementOffset)
     {
         var prefix = DataSerializer.DynamicArrayComposer(head, warehouse, null);
-        var metadata = TruTensor.ForValue(tensor).Compose(null);
+        var ragged = value as RaggedTensor;
+        var tensor = value as Tensor;
+        var metadata = ragged != null ? ragged.Descriptor.Compose(null) : TruTensor.ForValue(tensor!).Compose(null);
 
-        elementBytes = tensor.ByteLength;
+        // The bytes after the descriptor: the elements, or a ragged value's offsets and elements.
+        var contentBytes = ragged != null ? ragged.ContentLength : tensor!.ByteLength;
+        elementBytes = ragged != null ? ragged.ElementBytes : tensor!.ByteLength;
 
-        var tensorLength = (ulong)metadata.Length + (ulong)elementBytes;
+        var tensorLength = (ulong)metadata.Length + (ulong)contentBytes;
         var tensorHeader = Tdu.HeaderSize(tensorLength);
         var listLength = (ulong)prefix.Length + (ulong)tensorHeader + tensorLength;
         var listHeader = Tdu.HeaderSize(listLength);
         var total = 1UL + (ulong)listHeader + listLength;
 
         if (total > int.MaxValue)
-            throw new ArgumentOutOfRangeException(nameof(tensor), "The value is too large for one packet.");
+            throw new ArgumentOutOfRangeException(nameof(value), "The value is too large for one packet.");
 
         var composed = new byte[(int)total];
         var position = 0;
@@ -287,10 +302,44 @@ internal sealed class SharedPropertyPacket
         Buffer.BlockCopy(metadata, 0, composed, position, metadata.Length);
         position += metadata.Length;
 
+        if (ragged != null)
+        {
+            ragged.WriteContent(composed.AsSpan(position, (int)contentBytes));
+            elementOffset = position + (int)ragged.OffsetBytes;
+            return composed;
+        }
+
         elementOffset = position;
-        tensor.CopyBytesTo(composed.AsSpan(position, (int)elementBytes));
+        tensor!.CopyBytesTo(composed.AsSpan(position, (int)elementBytes));
 
         return composed;
+    }
+
+    /// <summary>
+    /// Whether the offsets of a ragged value, which travel inline as a head too, fit the peer: at
+    /// most the smaller of its allocation limit and half its packet limit (docs/tensor-ragged.md,
+    /// "Properties, heads and loading"). A property whose offsets do not fit is unfit. Always true
+    /// for a tensor.
+    /// </summary>
+    internal bool OffsetsFit(EpConnection connection)
+    {
+        var offsets = value is RaggedTensor ragged
+            ? ragged.OffsetBytes
+            : head?.Ragged?.ContentLength ?? 0;
+
+        if (offsets == 0)
+            return true;
+
+        var session = connection.Session;
+        if (session == null)
+            return true;
+
+        var allocationLimit = session.RemoteMaximumAllocationSize;
+        if (allocationLimit > 0 && (ulong)offsets > allocationLimit)
+            return false;
+
+        var packetLimit = session.RemoteMaximumPacketSize;
+        return !(packetLimit > 0 && (ulong)offsets > packetLimit / 2);
     }
 
     /// <summary>An offset as it is sent: a list of UInt32, one entry per dimension.</summary>
@@ -310,6 +359,9 @@ internal sealed class SharedPropertyPacket
     /// </summary>
     internal bool FitsPeer(EpConnection connection)
     {
+        if (!OffsetsFit(connection))
+            return false;
+
         if (head != null)
             return true;
 

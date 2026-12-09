@@ -242,7 +242,9 @@ graph to snapshot is an open question below.
 ### Tensor properties
 
 A tensor property (`tensor-type.md`) can be megabytes, is changed in place, and receives region
-updates (`PropertyRegionModified`) as well as whole values. Three rules cover it.
+updates (`PropertyRegionModified`) as well as whole values. Three rules cover it. A ragged
+property (`tensor-ragged.md`) is cached by the same rules, with its regions applied to the values
+tensor of the cached ragged value; its offsets change only by a whole value.
 
 **A region is applied to the mirror as the proxy applies it.** The mirror's value of the property
 is the proxy's tensor, so the region is written once and both have it. The proxy applies a region

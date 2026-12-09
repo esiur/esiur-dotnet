@@ -167,6 +167,58 @@ public class TensorBsonTests
 
         Assert.Equal("The bytes are not a stored tensor.", exception.Message);
     }
+
+    // docs/tensor-ragged.md, "Stored form": the subtype is shared, and the descriptor byte after
+    // the TDU header tells a ragged value from a tensor.
+    [Fact]
+    public void ARaggedTensor_SharesTheSubtypeAndIsToldApartByItsDescriptor()
+    {
+        var ragged = RaggedTensor<int>.FromRows(new[] { 1, 2, 3 }, new int[0], new[] { 4 });
+        var tensor = new Tensor<int>(new[] { 1, 2, 3, 4 }, 2, 2);
+
+        Assert.True(TensorBson.IsTensor(ragged));
+
+        var value = TensorBson.Compose(ragged);
+        Assert.Equal(TensorBson.SubType, value.SubType);
+        Assert.Equal(ragged.Compose(), value.Bytes);
+        Assert.True(TensorBson.IsStoredRagged(value.Bytes));
+        Assert.False(TensorBson.IsStoredRagged(tensor.Compose()));
+        Assert.False(TensorBson.IsStoredRagged(new byte[] { 1, 2, 3 }));
+        Assert.False(TensorBson.IsStoredRagged(new byte[0]));
+
+        var document = new BsonDocument { { "ragged", value }, { "tensor", TensorBson.Compose(tensor) } };
+        var read = BsonSerializer.Deserialize<BsonDocument>(document.ToBson());
+
+        Assert.True(TensorBson.TryParseValue(read["ragged"], out var parsedRagged));
+        var back = Assert.IsType<RaggedTensor<int>>(parsedRagged);
+        Assert.Equal("Ragged<Int32>[3,~]", back.ToString());
+        Assert.Equal(new uint[] { 0, 3, 3, 4 }, back.Offsets[0]);
+        Assert.Equal(new[] { 1, 2, 3, 4 }, back.Values.ToArray());
+
+        Assert.True(TensorBson.TryParseValue(read["tensor"], out var parsedTensor));
+        Assert.Equal(tensor.ToArray(), Assert.IsType<Tensor<int>>(parsedTensor).ToArray());
+
+        Assert.False(TensorBson.TryParseValue(new BsonBinaryData(ragged.Compose()), out _));
+        Assert.False(TensorBson.TryParseValue(BsonNull.Value, out _));
+
+        // TryParse reads tensors only: a ragged value is not one.
+        var exception = Assert.Throws<FormatException>(() => TensorBson.TryParse(read["ragged"], out _));
+        Assert.Equal("The bytes are not a stored tensor.", exception.Message);
+    }
+
+    [Fact]
+    public void BytesThatSayRaggedAndAreNot_AreRefused()
+    {
+        var bytes = RaggedTensor<int>.FromRows(new[] { 1, 2 }).Compose();
+        Array.Resize(ref bytes, bytes.Length - 1);
+
+        Assert.True(TensorBson.IsStoredRagged(bytes));
+
+        var exception = Assert.Throws<FormatException>(
+            () => TensorBson.TryParseValue(new BsonBinaryData(bytes, TensorBson.SubType), out _));
+
+        Assert.Equal("The bytes are not a stored ragged tensor.", exception.Message);
+    }
 }
 
 public class MongoDBStoreTensorTests

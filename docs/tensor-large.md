@@ -84,6 +84,11 @@ written value or region, the value of a region reply) it is a value that cannot 
 request is answered `ParseError`, a reply fails its request with `ParseError`, a notification is
 dropped, and the connection stays open.
 
+A ragged value (`tensor-ragged.md`, "Heads") has a head of its own: its descriptor and its
+offsets, with no elements. It is valid in the first three positions above and not as the value of
+`PropertyRegionModified`, which is a region of the values tensor and so stays a tensor or a tensor
+head.
+
 ### Request: `GetPropertyRegion` (0x6)
 
 In the invoke group, after `SetPropertyRegion` (0x5).
@@ -105,7 +110,10 @@ execution errors the two messages of `Instance.ModifiedRegion`:
 ``Property `Weights` holds no tensor to take a region of.``
 
 The request works on any tensor property, loaded or not, and needs the resource to be attached on
-the connection.
+the connection. On a ragged property `Offset` and `Size` address its values tensor, and the errors
+name the ragged value and its values tensor:
+``Property `Tokens` is Ragged<Int32>[2,~] with values Tensor<Int32>[4] and has no region of size [5] at offset [0].``
+A ragged value as the `Value` of the reply is refused (`tensor-ragged.md`, "Heads").
 
 `GetLeaseRegion` (`tensor-arguments.md`) ends in the same `Offset` and `Size` and is answered with
 the same `[Age, Value]`, so a change to the shape of one is made to the other. A head as the
@@ -129,8 +137,19 @@ The node decides per value and per connection, from the limits the peer advertis
 A head has the same bytes on every connection, so a modification has at most two shared packets,
 the inline one and the head one, each composed on first use.
 
+A ragged value (`tensor-ragged.md`, "Properties, heads and loading") follows these rules with its
+content length, offsets and elements, as its size. Its head keeps the offsets inline, so in rule 2
+a ragged head still counts its offset bytes, and a ragged value with no elements is never a head.
+Rule 2 can therefore end with every tensor and ragged value a head and a reply that still passes
+half the packet limit; that reply, and one in which the offsets of one ragged value are above the
+smaller of the peer's `MaximumAllocationSize` and half its `MaximumPacketSize`, fails to compose
+with `ParserLimitExceeded` (`tensor-ragged.md`, "Limits").
+
 With heads a property is never unfit: the recovering value of a stale property ("Slow subscribers"
-in `tensor-type.md`) is a head when the whole value does not fit, and a head always fits.
+in `tensor-type.md`) is a head when the whole value does not fit, and a head always fits. The
+exception is a ragged head whose offsets do not fit the peer's limits: as the value of a
+`PropertyModified` it is not sent, and the property is unfit on that connection until its next
+whole value.
 
 ### Node: reading a region
 
@@ -157,6 +176,14 @@ which restarts the load (below).
 A head makes the property `Unloaded`. Its value reads as null, `EpResource.GetTensorHead(name)`
 gives the element type and shape, and a modification is raised whose value is null. The `Base`
 check is the same in all three states, since it compares ages and not elements.
+
+A ragged property (`tensor-ragged.md`) has the same three states over its values tensor:
+`Unloaded` holds the head with its offsets, the buffer of `Loading` has the values tensor's shape,
+and `Loaded` holds the ragged value. A received head is checked against the property's declaration
+before it is compared with `MaximumTensorSize`, which counts the values tensor's element bytes.
+Beside the load number the proxy keeps an offsets counter for each ragged property, incremented by
+every whole value and every head it receives for it, since an `Unloaded` property that receives a
+new head starts no load though its offsets change.
 
 **Loading.** The proxy allocates the buffer, splits the shape into chunks (below) and sends
 `GetPropertyRegion` for each, with at most `TensorFetchWindow` (4) requests outstanding. Then it
@@ -246,6 +273,17 @@ Tensor<float> all = await layer.LoadTensor<float>(nameof(Layer.Weights), progres
 
 A .NET `Tensor<T>` is indexed by `int`, so a tensor of more than 2^31 - 1 elements cannot be
 `Loaded` there. `GetRegion` still reads it.
+
+On a ragged property (`tensor-ragged.md`, "Region updates and region writes") `GetTensorHead`
+returns a head whose `Ragged` gives the offsets, which is how `GetRows` reads them on an
+`Unloaded` property. Beside `GetRegion` and `LoadTensor` there are:
+
+* `GetRows(name, first, count)`, which reads rows of the batch as one region of the values tensor
+  and returns them as a ragged value, and `SetRows(name, first, rows)`, which writes rows whose
+  lengths equal the current ones; TypeScript `getRows` and `setRows`, Python `get_rows` and
+  `set_rows`.
+* In .NET, `LoadRagged(name)` and `LoadRagged<T>(name)` load a ragged property, as `LoadTensor`
+  loads a tensor one; TypeScript's `loadTensor` gives either.
 
 ### Relays
 

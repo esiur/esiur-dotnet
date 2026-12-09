@@ -66,6 +66,13 @@ namespace Esiur.Data
         /// </summary>
         Tensor = 0x49,
 
+        /// <summary>
+        /// A ragged tensor (docs/tensor-ragged.md): one sub-type (the element), followed by the
+        /// rank and one UInt32 size per dimension, <c>0xFFFFFFFE</c> marking a ragged one (see
+        /// <see cref="TruRagged"/>).
+        /// </summary>
+        Ragged = 0x4A,
+
         Tuple2 = 0x50, // Followed by element type
         TypedMap = 0x51, // Followed by key type and value type
         Tuple3 = 0x58,

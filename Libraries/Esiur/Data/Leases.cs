@@ -88,7 +88,7 @@ public static class LeaseErrors
 
     /// <summary><c>GetLeaseRegion</c> with a region the leased tensor does not have.</summary>
     public static string LeaseRegion(uint leaseId, TensorHead head, IReadOnlyList<int>? offset, IReadOnlyList<int>? size)
-        => $"Lease {leaseId} is {head} and {TensorRegion.DescribeMissing(offset, size)}.";
+        => $"Lease {leaseId} is {head.DescribeWithValues()} and {TensorRegion.DescribeMissing(offset, size)}.";
 }
 
 /// <summary>The form of the <c>Arguments</c> of a call request.</summary>
@@ -203,6 +203,25 @@ public sealed class CallComposeOptions
 
     /// <summary>The parity of the sender; when given, an id of it named twice is refused here.</summary>
     public LeaseParity? SenderParity { get; set; }
+}
+
+/// <summary>
+/// What <see cref="Leases.PlanLeases"/> decides: which items are leased, and whether sender rule 6
+/// refuses the message (docs/tensor-ragged.md, "Leases").
+/// </summary>
+public sealed class LeasePlan
+{
+    internal LeasePlan(bool[] leased, bool refused)
+    {
+        Leased = leased;
+        Refused = refused;
+    }
+
+    /// <summary>For each item, whether it is leased.</summary>
+    public bool[] Leased { get; }
+
+    /// <summary>Whether sender rule 6 refuses the message: the offsets do not fit, whatever is leased.</summary>
+    public bool Refused { get; }
 }
 
 /// <summary>What a sender decides with (docs/tensor-arguments.md, "Sender: head or inline").</summary>
@@ -487,7 +506,8 @@ public static class Leases
     /// </summary>
     static async AsyncReply<object?> LeasedItem(ParsedTdu current, ParsedTdu? previous, CallReadOptions options, HeadReader onHead)
     {
-        if (TensorHead.TryRead(current, out var head))
+        // A ragged head is valid wherever a head is (docs/tensor-ragged.md, "Heads").
+        if (TensorHead.TryRead(current, out var head, allowRagged: true, options.Connection?.ParsingWarehouse))
             return onHead(head!, null);
 
         if (current.Identifier == TduIdentifier.TypeContinuation && previous != null)
@@ -527,7 +547,7 @@ public static class Leases
                 throw new Exception("Unknown type.");
 
             // It is read before a short form takes another's type.
-            if (TensorHead.TryRead(current, out var head))
+            if (TensorHead.TryRead(current, out var head, allowRagged: true, connection?.ParsingWarehouse))
             {
                 values[i] = onHead(head!, i);
                 leased = true;
@@ -572,7 +592,7 @@ public static class Leases
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
 
-            if (TensorHead.TryRead(current, out var head))
+            if (TensorHead.TryRead(current, out var head, allowRagged: true, connection?.ParsingWarehouse))
             {
                 values[i] = onHead(head!, i);
                 leased = true;
@@ -616,7 +636,7 @@ public static class Leases
             // The next continuation takes the type this item resolved to, not its short form:
             // the composers chain a run of one type as continuations of its first item.
             var resolved = current;
-            if (!TensorHead.TryRead(current, out _)
+            if (!TensorHead.TryRead(current, out _, allowRagged: true, options.Connection?.ParsingWarehouse)
                 && current.Identifier == TduIdentifier.TypeContinuation && previous != null)
                 TakeTypeOf(ref resolved, previous.Value);
             previous = resolved;
@@ -1021,25 +1041,66 @@ public static class Leases
     /// <param name="byteLengths">The bytes of the elements of each tensor, in byte order.</param>
     /// <returns>For each tensor, whether it is leased.</returns>
     public static bool[] ChooseLeases(IReadOnlyList<long> byteLengths, LeaseChoiceLimits limits)
+        => PlanLeases(byteLengths, null, limits).Leased;
+
+    /// <summary>
+    /// <see cref="ChooseLeases"/> with ragged values (docs/tensor-ragged.md, "Leases"). An item is
+    /// a tensor (offset bytes 0) or a ragged value: <paramref name="byteLengths"/> its element
+    /// bytes, what a lease moves, and <paramref name="offsetBytes"/> the bytes of its offsets,
+    /// which stay inline when it is leased. Rules 1 to 3, and the largest-first order of rule 2,
+    /// use the content length, the sum of the two; an item without elements is passed over by them
+    /// and its offsets count as inline.
+    /// <para>
+    /// Rule 6 refuses the message when one item's offsets are above the smaller of the peer's
+    /// allocation limit and half its packet limit, or when rule 2 has leased every item with
+    /// elements and the offsets left inline (of the leased ragged values and of those without
+    /// elements) still pass half the packet limit. <see cref="LeaseChoiceLimits.AlreadyInline"/>
+    /// takes part in rule 2 and not in rule 6, which counts the offsets alone.
+    /// </para>
+    /// </summary>
+    /// <param name="offsetBytes">The offset bytes of each item, or null when every item is a tensor.</param>
+    public static LeasePlan PlanLeases(IReadOnlyList<long> byteLengths, IReadOnlyList<long>? offsetBytes, LeaseChoiceLimits limits)
     {
         var allocation = limits.MaximumAllocationSize;
         var packet = limits.MaximumPacketSize;
         var inlineLimit = limits.InlineTensorLimit;
+        var half = packet / 2;
         var leased = new bool[byteLengths.Count];
+
+        long OffsetsOf(int index) => offsetBytes == null || index >= offsetBytes.Count ? 0 : offsetBytes[index];
+
+        // Rule 6, its first half: offsets that no packet carries.
+        long offsetsTotal = 0;
+
+        for (var index = 0; index < byteLengths.Count; index++)
+        {
+            var offsets = OffsetsOf(index);
+            offsetsTotal += offsets;
+
+            if ((allocation > 0 && (ulong)offsets > allocation) || (packet > 0 && (ulong)offsets > half))
+                return new LeasePlan(leased, true);
+        }
 
         var inline = new List<(int Index, long Bytes)>();
         var total = limits.AlreadyInline;
 
         for (var index = 0; index < byteLengths.Count; index++)
         {
-            var bytes = byteLengths[index];
+            var elements = byteLengths[index];
+            var offsets = OffsetsOf(index);
 
-            if (bytes <= 0)
+            if (elements <= 0)
+            {
+                total += offsets;
                 continue;
+            }
+
+            var bytes = elements + offsets;
 
             if ((allocation > 0 && (ulong)bytes > allocation) || (inlineLimit > 0 && bytes > inlineLimit))
             {
                 leased[index] = true;
+                total += offsets;
                 continue;
             }
 
@@ -1047,22 +1108,21 @@ public static class Leases
             total += bytes;
         }
 
-        var half = packet / 2;
-
-        if (inline.Count == 0 || packet == 0 || total <= 0 || (ulong)total <= half)
-            return leased;
+        if (packet == 0 || total <= 0 || (ulong)total <= half)
+            return new LeasePlan(leased, false);
 
         // Largest first; among equals the earlier, as a stable sort leaves them.
         foreach (var (index, bytes) in inline.OrderByDescending(x => x.Bytes))
         {
             leased[index] = true;
-            total -= bytes;
+            total -= bytes - OffsetsOf(index);
 
             if (total <= 0 || (ulong)total <= half)
-                break;
+                return new LeasePlan(leased, false);
         }
 
-        return leased;
+        // Rule 6, its second half: everything with elements is leased and the offsets still pass half.
+        return new LeasePlan(leased, offsetsTotal > 0 && (ulong)offsetsTotal > half);
     }
 
     // ---- region reads: GetPropertyRegion and GetLeaseRegion --------------------------------
@@ -1178,9 +1238,13 @@ public static class Leases
     /// Reads the decoded reply of a region read. A head as the <c>Value</c> never gets here: the
     /// general parser refuses it (docs/tensor-arguments.md, "Room for F, Q2 and I").
     /// </summary>
-    /// <exception cref="CallValueException">It is not <c>[Age, Tensor]</c>.</exception>
+    /// <exception cref="CallValueException">It is not <c>[Age, Tensor]</c>; a ragged <c>Value</c>
+    /// with the message of docs/tensor-ragged.md ("Heads").</exception>
     public static (ulong Age, Tensor Value) ReadRegionReply(object? value)
     {
+        // A ragged value decodes, and is refused before the region is looked at.
+        if (value is IList list && list.Count >= 2 && list[1] is RaggedTensor ragged)
+            throw new CallValueException(RaggedTensor.RegionValueMessage(ragged));
         if (!(value is IList items) || items.Count < 2 || !(items[1] is Tensor region))
             throw new CallValueException("The reply to a region read carried no tensor.");
 

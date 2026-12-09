@@ -2,6 +2,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using Esiur.Core;
 using Esiur.Data;
 using Esiur.Data.Types;
@@ -65,10 +66,15 @@ partial class EpConnection
     // Node: head or inline
     // ------------------------------------------------------------------------------------
 
+    // The element bytes of a value: a tensor's, a rectangular array's, or the values tensor's of a
+    // ragged value, what a head or a lease would move (docs/tensor-ragged.md, "Leases").
     static long TensorBytes(object? value)
     {
         if (value is Tensor tensor)
             return tensor.ByteLength;
+
+        if (value is RaggedTensor ragged)
+            return ragged.ElementBytes;
 
         if (value != null && Tensor.IsRectangularArrayType(value.GetType()))
         {
@@ -79,10 +85,23 @@ partial class EpConnection
         return 0;
     }
 
+    // The bytes of a value that stay inline whatever is a head: a ragged value's offsets, which
+    // travel with its head, and the offsets of a ragged head a relay holds.
+    static long OffsetBytes(object? value) => value switch
+    {
+        RaggedTensor ragged => ragged.OffsetBytes,
+        TensorHead head => head.Ragged?.ContentLength ?? 0,
+        LeaseRef lease => lease.Head.Ragged?.ContentLength ?? 0,
+        _ => 0,
+    };
+
     static TensorHead HeadOf(object value)
     {
         if (value is Tensor tensor)
             return TensorHead.Of(tensor);
+
+        if (value is RaggedTensor ragged)
+            return TensorHead.Of(ragged);
 
         var array = (Array)value;
         var shape = new int[array.Rank];
@@ -94,52 +113,55 @@ partial class EpConnection
     }
 
     /// <summary>
+    /// <see cref="ApplyHeads"/> for an attach or reattach reply: when the offsets of its ragged
+    /// values do not fit the peer, the reply fails with Execution <c>ParserLimitExceeded</c> and
+    /// the resource is not attached (docs/tensor-ragged.md, "Properties, heads and loading").
+    /// </summary>
+    bool TryApplyHeads(IResource resource, uint callback, IList<PropertyValue> values, long alreadyInline = 0)
+    {
+        try
+        {
+            ApplyHeads(values, alreadyInline);
+            return true;
+        }
+        catch (RemoteParserLimitException ex)
+        {
+            Unsubscribe(resource);
+            SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.ParserLimitExceeded, ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Decides, for the property values of an attach or reattach reply, which tensors travel
     /// as heads (docs/tensor-large.md, "Node: head or inline"): one that passes the peer's
     /// allocation limit or this node's inline limit, and then the largest ones until the
-    /// tensors left inline are at most half of the peer's packet limit.
+    /// tensors left inline are at most half of the peer's packet limit. A ragged value is sized by
+    /// its content length and keeps its offsets inline as a head; a reply whose offsets do not fit,
+    /// whatever is a head, fails to compose (docs/tensor-ragged.md, "Properties, heads and loading").
     /// </summary>
+    /// <exception cref="RemoteParserLimitException">The offsets of the ragged values do not fit.</exception>
     void ApplyHeads(IList<PropertyValue> values, long alreadyInline = 0)
     {
         var session = Session;
-        var allocation = (long)(session?.RemoteMaximumAllocationSize ?? 0);
-        var packet = (long)(session?.RemoteMaximumPacketSize ?? 0);
-        var inlineLimit = InlineTensorLimit;
+        var plan = Leases.PlanLeases(
+            values.Select(value => TensorBytes(value.Value)).ToArray(),
+            values.Select(value => OffsetBytes(value.Value)).ToArray(),
+            new LeaseChoiceLimits
+            {
+                MaximumAllocationSize = session?.RemoteMaximumAllocationSize ?? 0,
+                MaximumPacketSize = session?.RemoteMaximumPacketSize ?? 0,
+                InlineTensorLimit = InlineTensorLimit,
+                AlreadyInline = alreadyInline,
+            });
 
-        List<(int Index, long Bytes)>? inline = null;
-        var total = alreadyInline;
+        if (plan.Refused)
+            throw new RemoteParserLimitException(
+                "The offsets of the ragged property values pass the peer's limits, whatever travels as a head.");
 
         for (var i = 0; i < values.Count; i++)
-        {
-            var bytes = TensorBytes(values[i].Value);
-
-            if (bytes == 0)
-                continue;
-
-            if ((allocation > 0 && bytes > allocation) || (inlineLimit > 0 && bytes > inlineLimit))
-            {
+            if (plan.Leased[i])
                 values[i].Value = HeadOf(values[i].Value);
-                continue;
-            }
-
-            (inline ??= new()).Add((i, bytes));
-            total += bytes;
-        }
-
-        if (inline == null || packet <= 0 || total <= packet / 2)
-            return;
-
-        // Largest first, and in the order of the reply among equals: List.Sort is not stable.
-        inline.Sort((a, b) => a.Bytes != b.Bytes ? b.Bytes.CompareTo(a.Bytes) : a.Index.CompareTo(b.Index));
-
-        foreach (var (index, bytes) in inline)
-        {
-            values[index].Value = HeadOf(values[index].Value);
-            total -= bytes;
-
-            if (total <= packet / 2)
-                break;
-        }
     }
 
     /// <summary>
@@ -181,6 +203,14 @@ partial class EpConnection
         if (args.Length < 5)
         {
             SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ParseError);
+            return;
+        }
+
+        // A ragged value decodes, and is refused before the region is looked at; nothing changes
+        // (docs/tensor-ragged.md, "Heads").
+        if (args[4] is RaggedTensor ragged)
+        {
+            SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ParseError, RaggedTensor.RegionValueMessage(ragged));
             return;
         }
 
@@ -402,6 +432,15 @@ partial class EpConnection
                     var args = result as object[];
                     age = Convert.ToUInt64(args![0]);
                     region = args[1] as Tensor;
+
+                    // A ragged value decodes, and is refused before the region is looked at
+                    // (docs/tensor-ragged.md, "Heads"); the connection stays open.
+                    if (args[1] is RaggedTensor ragged)
+                    {
+                        failed(new AsyncException(ErrorType.Management, (ushort)ExceptionCode.ParseError,
+                            RaggedTensor.RegionValueMessage(ragged)));
+                        return;
+                    }
                 }
                 catch (Exception ex)
                 {

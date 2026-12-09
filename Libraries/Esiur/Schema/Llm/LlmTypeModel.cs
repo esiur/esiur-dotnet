@@ -66,7 +66,10 @@ namespace Esiur.Schema.Llm
         /// <summary>
         /// What a model is told about a tensor value: its element type and shape, as
         /// <c>{ "dtype": "float32", "shape": [2, 768] }</c>. The elements are left out, since a
-        /// megabyte of base64 in a prompt helps nobody. Returns null for any other value.
+        /// megabyte of base64 in a prompt helps nobody. A ragged tensor is told the same way, with
+        /// <c>null</c> for each ragged dimension and without its offsets:
+        /// <c>{ "dtype": "int32", "shape": [2, null] }</c> (docs/tensor-ragged.md, "JSON").
+        /// Returns null for any other value.
         /// </summary>
         static object? SummariseTensor(object? value)
         {
@@ -76,6 +79,20 @@ namespace Esiur.Schema.Llm
                     ["dtype"] = TensorJsonConverter.GetDtype(tensor.ElementType),
                     ["shape"] = tensor.Shape.ToArray(),
                 };
+
+            if (value is RaggedTensor ragged)
+            {
+                var shape = new int?[ragged.Rank];
+
+                for (var i = 0; i < shape.Length; i++)
+                    shape[i] = ragged.Shape[i] == RaggedTensor.RaggedSize ? (int?)null : ragged.Shape[i];
+
+                return new Dictionary<string, object>
+                {
+                    ["dtype"] = TensorJsonConverter.GetDtype(ragged.ElementType),
+                    ["shape"] = shape,
+                };
+            }
 
             if (value is Array array && Tensor.IsRectangularArrayType(array.GetType()))
             {

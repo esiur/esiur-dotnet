@@ -76,6 +76,7 @@ public partial class TensorConformanceFixtureTests
                      "leasedCalls", "leasedReplies", "leaseReads", "leaseChoices", "leaseRejects", "leaseScripts",
                      "float8Narrowing", "wellKnown", "quantized", "quantizedAccepts", "quantizedRejects",
                      "quantizedFields",
+                     "raggedDescriptors", "ragged", "raggedRejects", "raggedAccepts", "raggedJson", "raggedCasting",
                  })
             Assert.NotEmpty(Fixture.GetProperty(section).EnumerateArray());
     }
@@ -233,6 +234,24 @@ public partial class TensorConformanceFixtureTests
     public void TensorList(string name)
     {
         var entry = Entry("tensorLists", name);
+
+        // A list of ragged values (docs/tensor-ragged.md, "Inside other values"): the continuation
+        // form when two descriptors are equal, whatever the rows.
+        if (entry.GetProperty("items").EnumerateArray().Any(HasRaggedShape))
+        {
+            var raggedItems = entry.GetProperty("items").EnumerateArray().Select(x => RaggedOfEntry(x)).ToArray();
+            var raggedList = Array.CreateInstance(RaggedTensor.GetRaggedClrType(Element(entry))!, raggedItems.Length);
+            for (var i = 0; i < raggedItems.Length; i++)
+                raggedList.SetValue(raggedItems[i], i);
+
+            Assert.Equal(entry.GetProperty("hex").GetString(), Hex(Codec.Compose(raggedList, Warehouse.Default, null)));
+
+            var raggedParsed = Assert.IsAssignableFrom<Array>(Parse(Bytes(entry, "hex")));
+            Assert.Equal(raggedList.GetType(), raggedParsed.GetType());
+            Assert.Equal(raggedItems.Select(DescribeRagged), raggedParsed.Cast<RaggedTensor>().Select(DescribeRagged));
+            return;
+        }
+
         var items = entry.GetProperty("items").EnumerateArray().Select(TensorOf).ToArray();
 
         var list = Array.CreateInstance(Tensor.GetTensorClrType(Element(entry)), items.Length);
@@ -360,8 +379,11 @@ public partial class TensorConformanceFixtureTests
 
     // ---- region updates ("Region updates", "Composing once") ---------------------------------
 
+    // A shape of a ragged value writes a ragged dimension as "~" (docs/tensor-ragged.md, "Conformance").
     static int[] Numbers(JsonElement entry, string property)
-        => entry.GetProperty(property).EnumerateArray().Select(x => x.GetInt32()).ToArray();
+        => entry.GetProperty(property).EnumerateArray()
+            .Select(x => x.ValueKind == JsonValueKind.String && x.GetString() == "~" ? RaggedTensor.RaggedSize : x.GetInt32())
+            .ToArray();
 
     static TruIdentifier Dtype(JsonElement entry)
         => TensorJsonConverter.GetElement(entry.GetProperty("dtype").GetString())
@@ -375,6 +397,19 @@ public partial class TensorConformanceFixtureTests
         var shape = Numbers(entry, "shape");
         var offset = Numbers(entry, "offset");
         var size = Numbers(entry, "size");
+
+        // A region of a ragged value is a region of its values tensor; the offsets never change.
+        if (HasRaggedShape(entry))
+        {
+            var ragged = RaggedOf(Dtype(entry), shape, OffsetsOf(entry.GetProperty("offsets")), Bytes(entry, "whole"));
+            var offsets = DescribeRagged(ragged).Split(' ')[1];
+
+            Assert.Equal(entry.GetProperty("region").GetString(), Hex(ElementsOf(ragged.CopyRegion(offset, size))));
+            ragged.AssignRegion(new TensorRegion(offset, Tensor.FromBytes(Dtype(entry), size, Bytes(entry, "patch"))));
+            Assert.Equal(entry.GetProperty("after").GetString(), Hex(ElementsOf(ragged.Values)));
+            Assert.Equal(offsets, DescribeRagged(ragged).Split(' ')[1]);
+            return;
+        }
 
         var whole = Tensor.FromBytes(Dtype(entry), shape, Bytes(entry, "whole"));
 
@@ -410,6 +445,23 @@ public partial class TensorConformanceFixtureTests
         var offset = Numbers(entry, "offset");
         var size = Numbers(entry, "size");
 
+        if (HasRaggedShape(entry))
+        {
+            var offsets = OffsetsOf(entry.GetProperty("offsets"));
+            var valuesShape = RaggedTensor.CheckParts(RaggedTensor.DescriptorOf(Dtype(entry), shape), offsets);
+            var ragged = RaggedOf(Dtype(entry), shape, offsets,
+                new byte[Tensor.CountElements(valuesShape) * Tensor.GetElementSize(Dtype(entry))]);
+
+            Assert.Equal(
+                entry.GetProperty("message").GetString(),
+                Assert.Throws<ArgumentException>(() => ragged.CopyRegion(offset, size)).Message);
+            Assert.Equal(
+                entry.GetProperty("message").GetString(),
+                Assert.Throws<ArgumentException>(() => ragged.AssignRegion(
+                    new TensorRegion(offset, Tensor.FromBytes(Dtype(entry), size, new byte[Tensor.CountElements(size) * Tensor.GetElementSize(Dtype(entry))])))).Message.Split(" (Parameter")[0]);
+            return;
+        }
+
         var whole = Tensor.FromBytes(
             Dtype(entry), shape, new byte[Tensor.CountElements(shape) * Tensor.GetElementSize(Dtype(entry))]);
 
@@ -440,7 +492,10 @@ public partial class TensorConformanceFixtureTests
         var region = entry.GetProperty("offset").ValueKind != JsonValueKind.Null;
         var offset = region ? Numbers(entry, "offset") : null;
         var baseAge = region ? ulong.Parse(entry.GetProperty("base").GetString()!) : 0UL;
-        var tensor = Tensor.FromBytes(Dtype(entry), Numbers(entry, "shape"), Bytes(entry, "data"));
+        // A whole ragged value is a PropertyModified like a tensor (docs/tensor-ragged.md, "Notifications").
+        object tensor = HasRaggedShape(entry)
+            ? RaggedOfEntry(entry, "data")
+            : Tensor.FromBytes(Dtype(entry), Numbers(entry, "shape"), Bytes(entry, "data"));
         var expected = entry.GetProperty("packet").GetString();
 
         Assert.Equal(
@@ -486,10 +541,17 @@ public partial class TensorConformanceFixtureTests
             Assert.Equal(JsonValueKind.Null, entry.GetProperty("base").ValueKind);
         }
 
+        if (tensor is RaggedTensor ragged)
+        {
+            Assert.Equal(DescribeRagged(ragged), DescribeRagged(Assert.IsAssignableFrom<RaggedTensor>(arguments[^1])));
+            return;
+        }
+
+        var dense = (Tensor)tensor;
         var value = Assert.IsAssignableFrom<Tensor>(arguments[^1]);
-        Assert.Equal(tensor.ElementType, value.ElementType);
-        Assert.Equal(tensor.Shape, value.Shape);
-        Assert.Equal(Hex(ElementsOf(tensor)), Hex(ElementsOf(value)));
+        Assert.Equal(dense.ElementType, value.ElementType);
+        Assert.Equal(dense.Shape, value.Shape);
+        Assert.Equal(Hex(ElementsOf(dense)), Hex(ElementsOf(value)));
     }
 
     // ---- the journal ("Journaling region updates") -------------------------------------------
@@ -519,6 +581,9 @@ public partial class TensorConformanceFixtureTests
         if (value.TryGetProperty("tensor", out var tensor))
             return PlainTensor(tensor);
 
+        if (value.TryGetProperty("ragged", out var ragged))
+            return RaggedOfEntry(ragged, "data");
+
         if (value.TryGetProperty("region", out var region))
             return new TensorRegion(Numbers(region, "offset"), PlainTensor(region));
 
@@ -527,7 +592,11 @@ public partial class TensorConformanceFixtureTests
 
     static void AssertJournalValue(JsonElement expected, object actual)
     {
-        if (expected.TryGetProperty("tensor", out var tensor))
+        if (expected.TryGetProperty("ragged", out var ragged))
+            Assert.Equal(
+                DescribeRagged(RaggedOfEntry(ragged, "data")),
+                DescribeRagged(Assert.IsAssignableFrom<RaggedTensor>(actual)));
+        else if (expected.TryGetProperty("tensor", out var tensor))
         {
             var value = Assert.IsAssignableFrom<Tensor>(actual);
             Assert.Equal(Dtype(tensor), value.ElementType);
@@ -647,9 +716,11 @@ public partial class TensorConformanceFixtureTests
             };
 
             // The live tensor after the change goes with a region, as an instance passes it.
-            var whole = step.GetProperty("whole").ValueKind == JsonValueKind.Null
+            object? whole = step.GetProperty("whole").ValueKind == JsonValueKind.Null
                 ? null
-                : PlainTensor(step.GetProperty("whole"));
+                : HasRaggedShape(step.GetProperty("whole"))
+                    ? RaggedOfEntry(step.GetProperty("whole"), "data")
+                    : PlainTensor(step.GetProperty("whole"));
 
             Assert.True(buffer.AppendJournalEntry(
                 resource,
@@ -767,10 +838,22 @@ public partial class TensorConformanceFixtureTests
     public void Head(string name)
     {
         var entry = Entry("heads", name);
-        var head = new TensorHead(Dtype(entry), Numbers(entry, "shape"));
+        var head = HeadOf(entry);
 
         Assert.Equal(entry.GetProperty("byteLength").GetInt64(), head.ByteLength);
         Assert.Equal(entry.GetProperty("hex").GetString(), Hex(Codec.Compose(head, Warehouse.Default, null)));
+
+        // Read back where a head is valid; a ragged head only where ragged heads are.
+        var tdu = ParsedTdu.ParseSync(Bytes(entry, "hex"), 0, (uint)Bytes(entry, "hex").Length, Warehouse.Default);
+        Assert.True(TensorHead.TryRead(tdu, out var read, allowRagged: true, Warehouse.Default));
+        Assert.Equal(head.ToString(), read!.ToString());
+        Assert.Equal(head.ShapeArray, read.ShapeArray);
+        Assert.Equal(head.Ragged != null, !TensorHead.TryRead(tdu, out _, allowRagged: false));
+
+        if (head.Ragged != null)
+            Assert.Equal(
+                head.Ragged.Offsets.Select(l => string.Join(",", l)),
+                read.Ragged!.Offsets.Select(l => string.Join(",", l)));
     }
 
     public static IEnumerable<object[]> PlainHeadRejects()
@@ -929,6 +1012,41 @@ public partial class TensorConformanceFixtureTests
     public void RegionRead(string name)
     {
         var entry = Entry("regionReads", name);
+
+        // A region of a ragged property is one of its values tensor; `rows` names the rows
+        // GetRows reads with it (docs/tensor-ragged.md, "Rows").
+        if (HasRaggedShape(entry))
+        {
+            var ragged = RaggedOf(Dtype(entry), Numbers(entry, "shape"), OffsetsOf(entry.GetProperty("offsets")), Bytes(entry, "whole"));
+
+            if (entry.TryGetProperty("message", out var refusal))
+            {
+                // The node never sends this; a reader refuses it, the connection stays open.
+                var parsedReply = Parse(Bytes(entry, "reply"));
+                Assert.Equal(
+                    refusal.GetString(),
+                    Assert.Throws<CallValueException>(() => Leases.ReadRegionReply(parsedReply)).Message);
+                return;
+            }
+
+            if (entry.TryGetProperty("rows", out var rows))
+            {
+                var run = RaggedTensor.RowsRegion(
+                    ragged.ShapeArray, ragged.Offsets, rows.GetProperty("first").GetInt32(), rows.GetProperty("count").GetInt32());
+                Assert.Equal(Numbers(entry, "offset"), run.Offset);
+                Assert.Equal(Numbers(entry, "size"), run.Size);
+            }
+
+            Assert.Equal(
+                entry.GetProperty("region").GetString(),
+                Hex(ElementsOf(ragged.CopyRegion(Numbers(entry, "offset"), Numbers(entry, "size")))));
+
+            var (raggedAge, raggedSent) = Leases.ReadRegionReply(Parse(Bytes(entry, "reply")));
+            Assert.Equal(Revision(entry, "age"), raggedAge);
+            Assert.Equal(entry.GetProperty("region").GetString(), Hex(ElementsOf(raggedSent)));
+            return;
+        }
+
         var whole = Tensor.FromBytes(Dtype(entry), Numbers(entry, "shape"), Bytes(entry, "whole"));
         var region = whole.CopyRegion(Numbers(entry, "offset"), Numbers(entry, "size"));
 
@@ -949,6 +1067,13 @@ public partial class TensorConformanceFixtureTests
     {
         var entry = Entry("regionWrites", name);
         var element = Dtype(entry);
+
+        if (HasRaggedShape(entry))
+        {
+            RaggedRegionWrite(entry);
+            return;
+        }
+
         var whole = Tensor.FromBytes(element, Numbers(entry, "shape"), Bytes(entry, "whole"));
         var patch = Tensor.FromBytes(element, Numbers(entry, "size"), Bytes(entry, "patch"));
 
@@ -1060,7 +1185,18 @@ public partial class TensorConformanceFixtureTests
         throw new Xunit.Sdk.XunitException("The value was read.");
     }
 
-    static TensorHead HeadOf(JsonElement head) => new(Dtype(head), Numbers(head, "shape"));
+    // A head of the fixture: of a tensor, or, with `offsets`, of a ragged value, whose shape is the
+    // value's with "~" and whose head is that of its values tensor.
+    internal static TensorHead HeadOf(JsonElement head)
+    {
+        if (!HasRaggedShape(head))
+            return new(Dtype(head), Numbers(head, "shape"));
+
+        var shape = Numbers(head, "shape");
+        var offsets = OffsetsOf(head.GetProperty("offsets"));
+        var descriptor = RaggedTensor.DescriptorOf(Dtype(head), shape);
+        return new TensorHead(Dtype(head), RaggedTensor.CheckParts(descriptor, offsets), new RaggedHead(descriptor, offsets));
+    }
 
     // A value of the lease sections as a sender passes it.
     static object LeaseArgument(JsonElement value)
@@ -1106,7 +1242,8 @@ public partial class TensorConformanceFixtureTests
             Assert.Equal(lease.GetUInt32(), read.LeaseId);
             var head = expected.GetProperty("head");
             Assert.Equal(Dtype(head), read.Head.ElementType);
-            Assert.Equal(Numbers(head, "shape"), read.Head.Shape);
+            Assert.Equal(HeadOf(head).ShapeArray, read.Head.ShapeArray);
+            Assert.Equal(HeadOf(head).ToString(), read.Head.ToString());
         }
         else if (expected.TryGetProperty("record", out var record))
         {
@@ -1177,7 +1314,14 @@ public partial class TensorConformanceFixtureTests
             Assert.Equal(OptionalInt(head, "member"), lease.Member);
             Assert.Equal(head.GetProperty("returned").GetBoolean(), lease.Returned);
             Assert.Equal(Dtype(head), lease.Head.ElementType);
-            Assert.Equal(Numbers(head, "shape"), lease.Head.Shape);
+
+            // A ragged head is the head of its values tensor, with the offsets.
+            var expectedHead = HeadOf(head);
+            Assert.Equal(expectedHead.ShapeArray, lease.Head.ShapeArray);
+            Assert.Equal(expectedHead.ToString(), lease.Head.ToString());
+            Assert.Equal(
+                expectedHead.Ragged?.Offsets.Select(l => string.Join(",", l)),
+                lease.Head.Ragged?.Offsets.Select(l => string.Join(",", l)));
         }
     }
 
@@ -1462,8 +1606,11 @@ public partial class TensorConformanceFixtureTests
         if (entry.GetProperty("reply").ValueKind == JsonValueKind.Null)
             return;
 
-        var whole = Tensor.FromBytes(Dtype(entry), Numbers(entry, "shape"), Bytes(entry, "whole"));
-        var region = whole.CopyRegion(offset, size);
+        // A lease of a ragged value serves its values tensor, with age 0.
+        var region = HasRaggedShape(entry)
+            ? RaggedOf(Dtype(entry), Numbers(entry, "shape"), OffsetsOf(entry.GetProperty("offsets")), Bytes(entry, "whole"))
+                .CopyRegion(offset, size)
+            : Tensor.FromBytes(Dtype(entry), Numbers(entry, "shape"), Bytes(entry, "whole")).CopyRegion(offset, size);
         var reply = Packet((byte)(0x80 | 0x20 | (byte)EpPacketReply.Completed), callbackId,
             Leases.ComposeRegionReply(0, region));
         Assert.Equal(entry.GetProperty("reply").GetString(), Hex(reply));
@@ -1484,17 +1631,27 @@ public partial class TensorConformanceFixtureTests
         var entry = Entry("leaseChoices", name);
         var limits = entry.GetProperty("limits");
 
-        var leased = Leases.ChooseLeases(
-            entry.GetProperty("byteLengths").EnumerateArray().Select(x => x.GetInt64()).ToArray(),
-            new LeaseChoiceLimits
-            {
-                MaximumAllocationSize = limits.GetProperty("maximumAllocationSize").GetUInt64(),
-                MaximumPacketSize = limits.GetProperty("maximumPacketSize").GetUInt64(),
-                InlineTensorLimit = limits.GetProperty("inlineTensorLimit").GetInt64(),
-                AlreadyInline = limits.GetProperty("alreadyInline").GetInt64(),
-            });
+        var byteLengths = entry.GetProperty("byteLengths").EnumerateArray().Select(x => x.GetInt64()).ToArray();
+        var choiceLimits = new LeaseChoiceLimits
+        {
+            MaximumAllocationSize = limits.GetProperty("maximumAllocationSize").GetUInt64(),
+            MaximumPacketSize = limits.GetProperty("maximumPacketSize").GetUInt64(),
+            InlineTensorLimit = limits.GetProperty("inlineTensorLimit").GetInt64(),
+            AlreadyInline = limits.GetProperty("alreadyInline").GetInt64(),
+        };
 
-        Assert.Equal(entry.GetProperty("leased").EnumerateArray().Select(x => x.GetBoolean()), leased);
+        // A ragged item has its offset bytes (docs/tensor-ragged.md, "Leases"); rule 6 may refuse.
+        var offsetBytes = entry.TryGetProperty("offsetBytes", out var offsets)
+            ? offsets.EnumerateArray().Select(x => x.GetInt64()).ToArray()
+            : null;
+        var refused = entry.TryGetProperty("refused", out var refusedValue) && refusedValue.GetBoolean();
+
+        var plan = Leases.PlanLeases(byteLengths, offsetBytes, choiceLimits);
+        Assert.Equal(entry.GetProperty("leased").EnumerateArray().Select(x => x.GetBoolean()), plan.Leased);
+        Assert.Equal(refused, plan.Refused);
+
+        if (offsetBytes == null)
+            Assert.Equal(plan.Leased, Leases.ChooseLeases(byteLengths, choiceLimits));
     }
 
     // Where the vector leaves the text to each library, this one's own refusal is pinned, so a
