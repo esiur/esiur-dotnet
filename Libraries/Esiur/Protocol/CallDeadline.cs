@@ -129,8 +129,8 @@ internal sealed class ServedDeadline
     const int HasEnded = 2;
 
     readonly object sync = new object();
-    // Held while something is sent for the call before its end, and while the deadline ends it, so
-    // that what is sent before the end is sent before the answer.
+    // Held while something is sent for the call before its end, deadline or none, and while the
+    // deadline ends it, so that what is sent before the end is sent before the answer.
     readonly object sending = new object();
     readonly double arrivedAt;
     readonly Action<int> answer;
@@ -216,13 +216,20 @@ internal sealed class ServedDeadline
     }
 
     /// <summary>
-    /// What was sent for the call was its ending reply: its deadline does not answer it any more,
-    /// though it may have passed meanwhile. Within <see cref="SendPart"/>, so that it has not yet.
+    /// What is sent for the call is its ending reply: its deadline does not answer it any more,
+    /// though it may have passed meanwhile. Within <see cref="SendPart"/>, before the reply is sent;
+    /// false when the deadline has answered already.
     /// </summary>
-    internal void Answered()
+    internal bool Answered()
     {
-        if (set && Interlocked.CompareExchange(ref state, HasEnded, Open) == Open)
+        if (!set)
+            return true;
+
+        var was = Interlocked.CompareExchange(ref state, HasEnded, Open);
+        if (was == Open)
             Release();
+
+        return was != HasPassed;
     }
 
     /// <summary>The deadline: the call is answered, then everything that works for it is told.</summary>
@@ -249,17 +256,11 @@ internal sealed class ServedDeadline
     }
 
     /// <summary>
-    /// Sends an item, progress or a warning of the call; false, and nothing is sent, when its
-    /// deadline has answered it: nothing follows the ending reply.
+    /// Sends an item, progress or a warning of the call, one at a time; false, and nothing is
+    /// sent, when its deadline has answered it: nothing follows the ending reply.
     /// </summary>
     internal bool SendPart(Action send)
     {
-        if (!set)
-        {
-            send();
-            return true;
-        }
-
         lock (sending)
         {
             if (Passed)

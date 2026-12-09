@@ -637,6 +637,13 @@ partial class EpConnection
     /// execution error instead, and the result is false.
     /// </summary>
     bool SendReply(EpPacketReply action, uint callbackId, params object[] args)
+        => SendCallReply(null, action, callbackId, args);
+
+    /// <summary>
+    /// Sends a reply that is not the ending one of <paramref name="call"/>. A value the peer's
+    /// limits refuse ends the call, which is answered with that error unless it was already.
+    /// </summary>
+    bool SendCallReply(ServedCall call, EpPacketReply action, uint callbackId, object[] args)
     {
         if (Instance == null)
             return false;
@@ -676,6 +683,10 @@ partial class EpConnection
             && action != EpPacketReply.ExecutionError
             && action != EpPacketReply.Warning)
         {
+            // The call itself ends when its function returns.
+            if (call != null && !(call.TryAnswer() && call.Deadline.Answered()))
+                return false;
+
             SendError(
                 ErrorType.Exception,
                 callbackId,
@@ -870,15 +881,16 @@ partial class EpConnection
         SendReply(EpPacketReply.Warning, callbackId, level, message);
     }
 
+
+
     /// <summary>
-    /// Sends one item of a stream. An item the peer's limits refuse cannot be a head
-    /// (docs/tensor-arguments.md, "Events and stream items"): it is answered with Execution
-    /// <c>ParserLimitExceeded</c>, which ends the stream at the caller, and the result is false.
+    /// Sends a chunk of a call, or an item of its stream, within <see cref="ServedDeadline.SendPart"/>.
+    /// One the peer's limits refuse cannot be a head (docs/tensor-arguments.md, "Events and stream
+    /// items"): the call is answered with Execution <c>ParserLimitExceeded</c> and the result is
+    /// false. What the function sends or returns after it is dropped, a call having one ending reply.
     /// </summary>
-    internal bool SendChunk(uint callbackId, object chunk)
-    {
-        return SendReply(EpPacketReply.Chunk, callbackId, chunk);
-    }
+    internal bool SendCallChunk(uint callbackId, object chunk, ServedCall call)
+        => !call.IsAnswered && SendCallReply(call, EpPacketReply.Chunk, callbackId, new[] { chunk });
 
     /// <summary>
     /// The error a request fails with when the value of its reply cannot be read:
@@ -2569,7 +2581,7 @@ partial class EpConnection
                 return;
             }
 
-            var context = new InvocationContext(this, callback);
+            var context = new InvocationContext(this, callback) { Call = served };
             context.BindOperation(resource, function);
             context.BindDeadline(served.Deadline);
             try
@@ -2578,7 +2590,10 @@ partial class EpConnection
                 if (reply == null)
                 {
                     served.End();
-                    SendCallError(served.Deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+
+                    // A chunk the peer refused has answered the call already.
+                    if (served.TryAnswer())
+                        SendCallError(served.Deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
                     return;
                 }
 
@@ -2806,7 +2821,11 @@ partial class EpConnection
 
         object rt;
 
-        context?.BindOperation(target as IResource, ft);
+        if (context != null)
+        {
+            context.BindOperation(target as IResource, ft);
+            context.Call = served;
+        }
 
         try
         {
@@ -2818,7 +2837,10 @@ partial class EpConnection
             msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
 
             served.End();
-            SendCallError(served.Deadline, ErrorType.Exception, callback, code, msg);
+
+            // A chunk the peer refused has answered the call already.
+            if (served.TryAnswer())
+                SendCallError(served.Deadline, ErrorType.Exception, callback, code, msg);
             return;
         }
 
@@ -2965,21 +2987,33 @@ partial class EpConnection
     {
         if (ft.StreamMode != StreamMode.None)
         {
-            // A stream made after its deadline is never begun.
-            if (served.Deadline.Check())
-            {
-                served.End();
-                return;
-            }
-
             if (context == null)
             {
-                context = new InvocationContext(this, callback);
+                context = new InvocationContext(this, callback) { Call = served };
                 context.BindDeadline(served.Deadline);
             }
 
             context.BindOperation(target as IResource, ft);
-            context.InitializeStream(ft.StreamMode, ft.Pausable);
+
+            // A stream is never begun after its deadline, nor after a chunk that the function sent
+            // before it returned the stream and the peer refused: one that another thread still
+            // sends is waited for.
+            var begun = false;
+            if (!served.IsAnswered && !served.Deadline.Check())
+                served.Deadline.SendPart(() =>
+                {
+                    begun = !served.IsAnswered;
+                    if (begun)
+                        context.InitializeStream(ft.StreamMode, ft.Pausable);
+                });
+
+            if (!begun)
+            {
+                _ = TerminateQuietly(context);
+                served.End();
+                return;
+            }
+
             // The argument leases of a streamed call end with the stream.
             context.WhenEnded(served.End);
 
@@ -3032,8 +3066,9 @@ partial class EpConnection
             {
                 _ = context.TerminateAsync();
                 served.End();
-                SendCallError(served.Deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.NotSupported,
-                    $"Stream mode `{ft.StreamMode}` is not compatible with `{rt?.GetType()}`.");
+                if (served.TryAnswer())
+                    SendCallError(served.Deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.NotSupported,
+                        $"Stream mode `{ft.StreamMode}` is not compatible with `{rt?.GetType()}`.");
             }
         }
         else if (rt is Task)
@@ -3074,17 +3109,21 @@ partial class EpConnection
                 SendCallFailure(callback, ex, served);
             }).Progress((pt, pv, pm) =>
             {
-                served.Deadline.SendPart(() => SendProgress(callback, pv, pm));
+                served.Deadline.SendPart(() =>
+                {
+                    if (!served.IsAnswered)
+                        SendProgress(callback, pv, pm);
+                });
             }).Chunk(v =>
+            {
+                served.Deadline.SendPart(() => SendCallChunk(callback, v, served));
+            }).Warning((level, message) =>
             {
                 served.Deadline.SendPart(() =>
                 {
-                    if (!SendChunk(callback, v))
-                        served.Deadline.Answered();
+                    if (!served.IsAnswered)
+                        SendError(ErrorType.Warning, callback, level, message);
                 });
-            }).Warning((level, message) =>
-            {
-                served.Deadline.SendPart(() => SendError(ErrorType.Warning, callback, level, message));
             });
         }
         else

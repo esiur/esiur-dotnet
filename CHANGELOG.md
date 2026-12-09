@@ -146,6 +146,11 @@
 - **Streams.** A pull waiting on a stream that ends is answered `Completed`, and an error its source
   throws because it was stopped is not sent. A stream that fails before it starts leaves no
   unobserved task exception.
+- **`EpServer.MapCall` works.** It threw `NullReferenceException` for every handler. It now refuses,
+  with the reason, a server that is not in a warehouse yet and a delegate that is not a single
+  method.
+- A call that is not a stream has one ending reply when the peer's limits refuse a chunk it sends:
+  the `ParserLimitExceeded` error. What the function sends or returns afterwards is dropped.
 
 ## 4.0.0-preview.1
 

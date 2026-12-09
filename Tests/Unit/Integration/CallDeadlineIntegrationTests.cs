@@ -188,6 +188,32 @@ public partial class DeadlineModel
         yield return new SlowLayer();
     }
 
+    /// <summary>Sends an item above the tests' limits, slow to compose if asked, then waits for the gate.</summary>
+    [Export]
+    public async Task<int> Refused(bool slow, Tensor<float> x, InvocationContext context)
+    {
+        context.Chunk(slow ? new SlowLayer() : Counting(64, 64));
+        await Enter(context);
+        return 1;
+    }
+
+    /// <summary>A stream one of whose items, slow to compose, is sent by another thread before it starts.</summary>
+    [Export]
+    public IEnumerable<int> EarlyItem(InvocationContext context)
+    {
+        var sending = Task.Run(() => context.Chunk(new SlowLayer()));
+        Thread.Sleep(250);
+        return Enumerate();
+
+        IEnumerable<int> Enumerate()
+        {
+            Interlocked.Increment(ref calls);
+            yield return 1;
+            sending.Wait();
+            yield return 2;
+        }
+    }
+
     /// <summary>Sends an item of a call that does not stream.</summary>
     [Export]
     public AsyncReply<int> SlowChunk()
@@ -287,6 +313,20 @@ public partial class DeadlineModel
     }
 }
 
+/// <summary>A handler that sends an item and then has no such function.</summary>
+[Resource]
+public partial class NoFunctionModel : IDynamicResourceFunctionHandler
+{
+    [Export]
+    public int Any() => 1;
+
+    public AsyncReply InvokeResourceFunctionAsync(ushort index, object arguments, InvocationContext context)
+    {
+        context.Chunk(Counting(64, 64));
+        return null!;
+    }
+}
+
 // Call deadlines (docs/call-deadline.md) between a client and a node. Both sides watch a deadline,
 // so most tests make one of them ignore it, to see what the other does.
 [Collection("Integration")]
@@ -354,6 +394,7 @@ public class CallDeadlineIntegrationTests
                 QueueLimit = 1,
             });
             model = await warehouse.Put("sys/deadline", new DeadlineModel());
+            await warehouse.Put("sys/nofunction", new NoFunctionModel());
             model.Sibling = await warehouse.Put("sys/sibling", new DeadlineModel());
         }).WaitAsync(Patience);
 
@@ -789,6 +830,75 @@ public class CallDeadlineIntegrationTests
         await Task.Delay(100);
         Assert.Equal(new[] { EpPacketReply.ExecutionError },
             node.Replies()[CallbackOf(node.ClientSent)].Where(x => x != EpPacketReply.Stream));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(400, true)] // passes while the item is composed
+    [InlineData(1200, false)] // passes after it is refused
+    public async Task ACallWhoseItemWasRefused_IsAnsweredOnce_AndEndsWhenItsFunctionReturns(int? deadline, bool slow)
+    {
+        await using var node = await Start(nodeOnly: true);
+        node.Client.InlineTensorLimit = 1024;
+        node.Server.Session.RemoteHeaders.MaximumAllocationSize = 2000;
+        var gate = node.Hold();
+
+        var error = await Failure(node.Remote._Invoke(node.Index("Refused"), new object[] { slow, Big() },
+            new EpCallOptions { Deadline = deadline is int ms ? TimeSpan.FromMilliseconds(ms) : null }));
+        Assert.Equal(ErrorType.Exception, error.Type);
+        Assert.Equal(ExceptionCode.ParserLimitExceeded, error.Code);
+        await WaitUntil(() => node.Model.Calls == 1, "the function to go on");
+        await Task.Delay(slow || deadline == null ? 100 : 1500);
+
+        // The function may still use its tensor.
+        Assert.Equal(1, node.Server.LeaseTables.HeldCount);
+        Assert.Equal(16 * 1024, node.Server.LeaseTables.AdmittedArgumentLoad);
+        Assert.Equal(new[] { EpPacketReply.ExecutionError }, node.AllReplies());
+
+        gate.SetResult();
+        await WaitUntil(() => node.Server.LeaseTables.HeldCount == 0
+            && node.Server.LeaseTables.AdmittedArgumentLoad == 0, "the function to return");
+        await Task.Delay(100);
+        Assert.Equal(new[] { EpPacketReply.ExecutionError }, node.AllReplies());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(60_000)]
+    public async Task AnItemRefusedOnAnotherThreadAsItsStreamStarts_IsTheOnlyAnswer(int? deadline)
+    {
+        await using var node = await Start();
+        node.Server.Session.RemoteHeaders.MaximumAllocationSize = 2000;
+        var items = node.Remote._InvokeStream<int>(node.Index("EarlyItem"), Array.Empty<object>(),
+            new EpCallOptions { Deadline = deadline is int ms ? TimeSpan.FromMilliseconds(ms) : null }).GetAsyncEnumerator();
+
+        var error = await Assert.ThrowsAsync<AsyncException>(async () =>
+        {
+            while (await Next(items))
+            {
+            }
+        });
+        Assert.Equal(ExceptionCode.ParserLimitExceeded, error.Code);
+        await Task.Delay(300);
+        Assert.Equal(new[] { EpPacketReply.ExecutionError }, node.AllReplies());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(60_000)]
+    public async Task AnItemRefusedOfAFunctionThereIsNoneOf_IsTheOnlyAnswer(int? deadline)
+    {
+        await using var node = await Start();
+        var remote = (EpResource)await Task.Run(async () => await node.Client.Get("sys/nofunction")).WaitAsync(Patience);
+        node.Server.Session.RemoteHeaders.MaximumAllocationSize = 2000;
+        lock (node.NodeSent)
+            node.NodeSent.Clear();
+
+        var error = await Failure(remote._Invoke(remote.Instance.Definition.GetFunctionDefByName("Any").Index,
+            Array.Empty<object>(), new EpCallOptions { Deadline = deadline is int ms ? TimeSpan.FromMilliseconds(ms) : null }));
+        Assert.Equal(ExceptionCode.ParserLimitExceeded, error.Code);
+        await Task.Delay(100);
+        Assert.Equal(new[] { EpPacketReply.ExecutionError }, node.AllReplies());
     }
 
     [Fact]

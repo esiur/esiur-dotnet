@@ -167,6 +167,8 @@ public class FunctionDef : MemberDef
 
     public static FunctionDef MakeFunctionDef(Warehouse warehouse, Type type, MethodInfo mi, ushort index, string name, TypeDef schema)
     {
+        // A procedure (EpServer.MapCall) belongs to no exported type.
+        type ??= mi.DeclaringType;
 
         var genericRtType = mi.ReturnType.IsGenericType ? mi.ReturnType.GetGenericTypeDefinition() : null;
         var streamAttribute = mi.GetCustomAttribute<StreamAttribute>(true);

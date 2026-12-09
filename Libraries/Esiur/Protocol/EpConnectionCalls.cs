@@ -126,6 +126,7 @@ partial class EpConnection
     {
         readonly Action? end;
         int ended;
+        int answered;
 
         internal ServedCall(bool relay, object? session, ServedDeadline deadline, Action? end)
         {
@@ -148,6 +149,16 @@ partial class EpConnection
         internal readonly ServedDeadline Deadline;
 
         internal bool IsEnded => Volatile.Read(ref ended) == 1;
+
+        /// <summary>Whether the ending reply of the call was sent, or is being sent.</summary>
+        internal bool IsAnswered => Volatile.Read(ref answered) == 1;
+
+        /// <summary>
+        /// Takes the right to send the ending reply of the call: true once. The result of a
+        /// function and a chunk the peer's limits refuse both end a call, and it has one end. Who
+        /// takes it asks <see cref="Deadline"/> too, which answers the call on its own.
+        /// </summary>
+        internal bool TryAnswer() => Interlocked.Exchange(ref answered, 1) == 0;
 
         /// <summary>Ends the argument handles and the admission of the call, after its ending reply. Runs once.</summary>
         internal void End()
@@ -1667,11 +1678,12 @@ partial class EpConnection
     /// <c>Leased</c>, the leases registered before it is queued, and <c>Completed</c> otherwise. A
     /// result lease past this side's bounds is not created, and the answer is Execution
     /// <c>ParserLimitExceeded</c>. The call ends after the reply. A call whose session ended, or
-    /// whose deadline passed, is not answered here, and nothing of its result is leased.
+    /// that its deadline or a refused chunk answered, is not answered here, and nothing of its
+    /// result is leased.
     /// </summary>
     void SendCallResult(FunctionDef ft, uint callback, object? result, ServedCall call)
     {
-        if (!Answers(call))
+        if (!Answers(call) || !call.TryAnswer())
         {
             ReleaseForwarded(result, call);
             call.End();
@@ -1847,7 +1859,7 @@ partial class EpConnection
     /// </summary>
     void SendCallFailure(uint callback, Exception exception, ServedCall call)
     {
-        if (!Claims(call))
+        if (!Claims(call) || !call.TryAnswer())
         {
             call.End();
             return;

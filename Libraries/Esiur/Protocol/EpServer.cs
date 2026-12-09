@@ -441,8 +441,32 @@ public class EpServer : NetworkServer<EpConnection>, IResource
         public Delegate Delegate;
     }
 
+    /// <summary>
+    /// Registers the procedure <paramref name="call"/>, which clients run with
+    /// <see cref="EpConnection.Call(string, object[])"/>. The handler is called as a function of a
+    /// resource is: a last parameter of type <see cref="EpConnection"/> or
+    /// <see cref="InvocationContext"/> is supplied by the server.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The server is not in a warehouse yet.</exception>
+    /// <exception cref="ArgumentException">
+    /// The handler is not one method called with the delegate's own parameters: several handlers
+    /// in one delegate, an extension method taken from an instance, or a compiled expression.
+    /// </exception>
     public EpServer MapCall(string call, Delegate handler)
     {
+        if (handler == null)
+            throw new ArgumentNullException(nameof(handler));
+
+        if (Instance == null)
+            throw new InvalidOperationException(
+                $"Cannot map `{call}`: put the server in a warehouse first.");
+
+        // A call invokes handler.Method on handler.Target, which these delegates do not amount to.
+        if (handler.GetInvocationList().Length != 1 ||
+            handler.Method.GetParameters().Length != handler.GetType().GetMethod("Invoke").GetParameters().Length)
+            throw new ArgumentException(
+                $"Cannot map `{call}`: the handler must be a single method or lambda.", nameof(handler));
+
         var fd = FunctionDef.MakeFunctionDef(Instance.Warehouse, null, handler.Method, 0, call, null);
         Calls.Add(call, new CallInfo() { Delegate = handler, Definition = fd });
         return this;

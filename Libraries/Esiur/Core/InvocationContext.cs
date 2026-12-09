@@ -28,6 +28,9 @@ namespace Esiur.Core
         internal IResource Resource { get; private set; }
         internal FunctionDef Function { get; private set; }
 
+        /// <summary>The call the execution serves, which is answered once.</summary>
+        internal EpConnection.ServedCall Call { get; set; }
+
         internal volatile bool Ended;
 
         ServedDeadline _deadline;
@@ -63,6 +66,7 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
+
             // An item of a stream that the peer's limits refuse ends the stream: it was answered
             // with ParserLimitExceeded, and the code producing items is stopped here
             // (docs/tensor-arguments.md, "Events and stream items").
@@ -75,17 +79,12 @@ namespace Esiur.Core
 
         /// <summary>
         /// Sends an item, unless the deadline of the call has answered it: then false. One that the
-        /// peer's limits refuse answers the call, and the deadline does not any more.
+        /// peer's limits refuse answers the call, and nothing else does any more.
         /// </summary>
         internal bool SendItem(object value, out bool refused)
         {
             var sent = true;
-            var open = SendPart(() =>
-            {
-                sent = Connection.SendChunk(CallbackId, value);
-                if (!sent)
-                    _deadline?.Answered();
-            });
+            var open = SendPart(() => sent = Connection.SendCallChunk(CallbackId, value, Call));
 
             refused = !sent;
             return open;
@@ -105,7 +104,12 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
-            if (!SendPart(() => Connection.SendProgress(CallbackId, value, max)))
+            // Nothing once the caller has its ending reply: a chunk the peer's limits refused.
+            if (!SendPart(() =>
+                {
+                    if (Call?.IsAnswered != true)
+                        Connection.SendProgress(CallbackId, value, max);
+                }))
                 throw new Exception("Execution has ended.");
         }
 
@@ -114,7 +118,11 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
-            if (!SendPart(() => Connection.SendWarning(CallbackId, level, message)))
+            if (!SendPart(() =>
+                {
+                    if (Call?.IsAnswered != true)
+                        Connection.SendWarning(CallbackId, level, message);
+                }))
                 throw new Exception("Execution has ended.");
         }
 
@@ -154,9 +162,10 @@ namespace Esiur.Core
         }
 
         /// <summary>
-        /// Whether the end of the execution may answer its call; false once its deadline has.
+        /// Whether the end of the execution may answer its call; false once its deadline has, or an
+        /// item the peer's limits refused. True once.
         /// </summary>
-        internal bool TryEndCall() => _deadline?.TryEnd() ?? true;
+        internal bool TryEndCall() => (_deadline?.TryEnd() ?? true) && Call?.TryAnswer() != false;
 
         internal void InitializeStream(StreamMode streamMode, bool pausable)
         {
