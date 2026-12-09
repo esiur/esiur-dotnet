@@ -1129,7 +1129,7 @@ bytes (`journalReplies`), histories that each library appends to a `ResourceJour
 reads back, with what is retained and the state of every property at every revision
 (`journalScripts`), and queries a journal refuses, with the message (`journalRejects`). The
 `notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 593
-entries in these sections, and 1010 in the file with the sections of the later designs
+entries in these sections, and 1019 in the file with the sections of the later designs
 (`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md`, `tensor-arguments.md` and
 `tensor-quantized.md`).
 The stored form has no vectors of its own: it is the `hex` of each `tensors` entry, which both

@@ -767,6 +767,60 @@ public class QuantizedBoundaryIntegrationTests
         Assert.True(relay.Downstream.IsConnected);
     }
 
+    // ---- rule 0: integer fields sent as other types ---------------------------------------------
+
+    public static IEnumerable<object[]> FieldRecords()
+        => Fixture.GetProperty("quantizedFields").EnumerateArray()
+            .Select(x => new object[] { x.GetProperty("name").GetString()! });
+
+    [Theory]
+    [MemberData(nameof(FieldRecords))]
+    public async Task AnIntegerFieldOfAnotherType_IsJudgedByValueAtTheNode_DirectlyAndThroughARelay(string name)
+    {
+        var entry = Fixture.GetProperty("quantizedFields").EnumerateArray().Single(x => x.GetProperty("name").GetString() == name);
+        var message = entry.GetProperty("message").ValueKind == JsonValueKind.String
+            ? entry.GetProperty("message").GetString()
+            : null;
+        var record = Read(entry.GetProperty("hex").GetString()!);
+
+        await using var relay = await StartRelayAsync();
+        var q = relay.Origin;
+
+        if (message == null)
+        {
+            // Accepted: the node takes the record with its fields read by value, as it would with
+            // the declared types, and answers with it.
+            var echoed = Assert.IsType<QuantizedTensor>(await Await(q.Client.SendRequest(EpPacketRequest.InvokeFunction,
+                q.Remote.ResourceInstanceId, q.Function("Take"), new object[] { record }, null!)));
+            Assert.Null(QuantizedTensor.DescribeInvalid(echoed));
+            Assert.Equal(1, q.Node.Taken);
+            var received = Assert.IsType<QuantizedTensor>(q.Node.Received);
+            Assert.Equal(record.Dequantize().ToArray(), received.Dequantize().ToArray());
+            return;
+        }
+
+        // Sent unchecked as an argument, in either form: the node refuses it with rule 0's message.
+        AssertRefusal(await Failure(q.Client.SendRequest(EpPacketRequest.InvokeFunction,
+            q.Remote.ResourceInstanceId, q.Function("Take"), new object[] { record }, null!)), message);
+        AssertRefusal(await Failure(q.Client.SendRequest(EpPacketRequest.InvokeFunction,
+            q.Remote.ResourceInstanceId, q.Function("Take"), new Map<byte, object> { [0] = record }, null!)), message);
+
+        // The caller's own call refuses it before sending.
+        AssertRefusal(await Failure(q.Client.InvokeWith(q.Remote.ResourceInstanceId, q.Function("Take"),
+            new object[] { record }, new EpCallOptions())), message);
+
+        // Through a relay, which forwards it unchecked and as it was received: the origin's message
+        // comes back unchanged.
+        var upstreamSent = TensorCallIntegrationTests.Capture(relay.Upstream);
+        AssertRefusal(await Failure(relay.Downstream.SendRequest(EpPacketRequest.InvokeFunction,
+            relay.ViaRelay.ResourceInstanceId, relay.Function("Take"), new object[] { record }, null!)), message);
+        Assert.Equal(1, TensorCallIntegrationTests.Snapshot(upstreamSent).Count(packet => IsRequest(packet, EpPacketRequest.InvokeFunction)));
+
+        Assert.Equal(0, q.Node.Taken);
+        Assert.True(q.Client.IsConnected);
+        Assert.True(relay.Downstream.IsConnected);
+    }
+
     [Fact]
     public async Task ARelay_PassesOnAResultUnchecked_AndTheCallerRefusesIt()
     {

@@ -399,6 +399,74 @@ public partial class TensorConformanceFixtureTests
         }
     }
 
+    // ---- quantizedFields ---------------------------------------------------------------------------
+
+    // Records whose integer fields are sent as other types (rule 0): refused with the message, or
+    // the record of a quantized entry with the declared types.
+    [Theory]
+    [MemberData(nameof(Names), "quantizedFields")]
+    public async Task QuantizedFields(string name)
+    {
+        var entry = Entry("quantizedFields", name);
+        var hex = entry.GetProperty("hex").GetString()!;
+
+        // The parser never validates and keeps each field as the wire gave it.
+        var read = Assert.IsType<QuantizedTensor>(Parse(Bytes(entry, "hex")));
+        var fields = read.WireFields ?? WellKnownTypeDefs.QuantizedTensor.Properties
+            .Select(p => p.PropertyInfo.GetValue(read)).ToArray();
+        var leased = new LeasedRecord(WellKnownTypeDefs.QuantizedTensor, fields);
+
+        if (entry.GetProperty("message").ValueKind == JsonValueKind.String)
+        {
+            var message = entry.GetProperty("message").GetString()!;
+            Assert.Equal(JsonValueKind.Null, entry.GetProperty("dequantized").ValueKind);
+
+            Assert.Equal(message, Assert.Throws<QuantizedTensorException>(() => read.Validate()).Message);
+            Assert.Equal(message, QuantizedTensor.DescribeInvalid(read));
+            Assert.Equal(message, Assert.Throws<QuantizedTensorException>(() => read.Dequantize()).Message);
+            Assert.Equal(message, QuantizedTensor.RefusalOf(read)!.Message);
+
+            // The same fields in a leased record give the same message.
+            Assert.Equal(message, QuantizedTensor.DescribeInvalid(leased));
+            Assert.Equal(message, (await Assert.ThrowsAsync<QuantizedTensorException>(async () =>
+                await QuantizedTensor.FromLeased(leased))).Message);
+
+            // Composed again, as a relay forwards it, the record is written as it was received.
+            Assert.Equal(hex, Hex(Codec.Compose(read, Warehouse.Default, null!)));
+            Assert.Equal(hex, Hex(Codec.Compose(read, new Warehouse(), new EpConnection())));
+            return;
+        }
+
+        // Accepted: the record it would be with the declared types, which dequantizes the same.
+        read.Validate();
+        Assert.Null(QuantizedTensor.DescribeInvalid(read));
+        Assert.Null(QuantizedTensor.DescribeInvalid(leased));
+
+        var dequantized = entry.GetProperty("dequantized");
+        var real = read.Dequantize();
+        Assert.Equal(Numbers(dequantized, "shape"), real.Shape);
+        Assert.Equal(dequantized.GetProperty("data").GetString(), Hex(ElementsOf(real)));
+
+        var twin = Fixture.GetProperty("quantized").EnumerateArray()
+            .Single(x => x.GetProperty("hex").GetString() == Hex(Codec.Compose(read, Warehouse.Default, null!)));
+        Assert.Equal(dequantized.GetRawText(), twin.GetProperty("dequantized").GetRawText());
+        AssertQuantized(twin.GetProperty("fields"), read);
+    }
+
+    [Fact]
+    public void QuantizedFields_HasTheEntriesOfTheDocument()
+    {
+        var entries = Fixture.GetProperty("quantizedFields").EnumerateArray().ToArray();
+        Assert.Equal(new[]
+        {
+            "axis-uint16-300", "packing-uint16-300", "blocksize-int8-minus-1", "width-uint64-2pow32",
+            "blocksize-null", "width-null", "packing-null", "axis-int8-blocksize-uint64", "width-uint16",
+        }, entries.Select(x => x.GetProperty("name").GetString()));
+
+        foreach (var entry in entries)
+            Assert.Equal(new[] { "name", "hex", "message", "dequantized" }, entry.EnumerateObject().Select(x => x.Name));
+    }
+
     // ---- FromLeased against the K sections ----------------------------------------------------------
 
     // The quantized-values-leased packets, read under the handle API, made whole by FromLeased: the

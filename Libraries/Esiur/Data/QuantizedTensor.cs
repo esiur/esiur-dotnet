@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Numerics;
 using Esiur.Core;
 using Esiur.Data.Types;
 using Esiur.Protocol;
@@ -82,7 +83,8 @@ public sealed class QuantizedTensor : IRecord
     Tensor? zeroPoint;
 
     // The seven fields as a peer sent them, in the order of the definition, when one of them does
-    // not fit its property (an Axis of 300, a ZeroPoint that is a string, ...): the property then
+    // not fit its property (an Axis of 300, a BlockSize of Null, a ZeroPoint that is a string, ...):
+    // the property then
     // holds its default, and the rules, the composer and Dequantize read these values instead, so
     // the record is judged by what was sent. Setting any property drops them.
     object?[]? wire;
@@ -132,20 +134,22 @@ public sealed class QuantizedTensor : IRecord
         var record = new QuantizedTensor();
         var fits = true;
 
+        // An integer field fits when rule 0 passes it: an integer of any type, or an integral float,
+        // in range. Null fits only Axis; in the other three it is kept, and rule 0 refuses it.
         if (fields[0] != null)
         {
-            if (WholeNumber(fields[0], byte.MaxValue, out var a))
+            if (InRange(fields[0], byte.MaxValue, out var a))
                 record.axis = (byte)a;
             else
                 fits = false;
         }
 
-        if (WholeNumber(fields[1] ?? 0u, uint.MaxValue, out var b))
+        if (InRange(fields[1], uint.MaxValue, out var b))
             record.blockSize = (uint)b;
         else
             fits = false;
 
-        if (WholeNumber(fields[2] ?? (byte)0, byte.MaxValue, out var p))
+        if (InRange(fields[2], byte.MaxValue, out var p))
             record.packing = (byte)p;
         else
             fits = false;
@@ -160,7 +164,7 @@ public sealed class QuantizedTensor : IRecord
         else if (fields[4] != null)
             fits = false;
 
-        if (WholeNumber(fields[5] ?? 0u, uint.MaxValue, out var w))
+        if (InRange(fields[5], uint.MaxValue, out var w))
             record.width = (uint)w;
         else
             fits = false;
@@ -176,20 +180,138 @@ public sealed class QuantizedTensor : IRecord
         return record;
     }
 
-    // An integer of any CLR width, or a whole float, from 0 to max.
-    static bool WholeNumber(object? value, ulong max, out ulong result)
+    // An integer of any CLR width, Int128 and UInt128 included, or an integral float, from 0 to max.
+    static bool InRange(object? value, ulong max, out ulong result)
     {
         result = 0;
-        var number = Num.Of(value);
-        if (!number.IsNumber || number.Value < 0 || number.Value != Math.Floor(number.Value) || number.Value > max)
+        if (!IntegerOf(value, out var integer) || integer.Sign < 0 || integer > max)
             return false;
-        result = value is ulong u ? u : (ulong)number.Value;
+        result = (ulong)integer;
         return true;
     }
 
+    // The value of a field as an integer, whatever type a peer wrote it as: an integer type of any
+    // width, or a finite float whose value is an integer. False for anything else, Null included.
+    static bool IntegerOf(object? value, out BigInteger integer)
+    {
+        integer = BigInteger.Zero;
+        switch (value)
+        {
+            case sbyte x: integer = x; return true;
+            case byte x: integer = x; return true;
+            case short x: integer = x; return true;
+            case ushort x: integer = x; return true;
+            case int x: integer = x; return true;
+            case uint x: integer = x; return true;
+            case long x: integer = x; return true;
+            case ulong x: integer = x; return true;
+            case Int128 x: integer = ((BigInteger)unchecked((long)x.MSB) << 64) + x.LSB; return true;
+            case UInt128 x: integer = ((BigInteger)x.MSB << 64) + x.LSB; return true;
+            case BigInteger x: integer = x; return true;
+            case decimal x when x == decimal.Truncate(x): integer = new BigInteger(x); return true;
+            case float x: return Integral(x, out integer);
+            case double x: return Integral(x, out integer);
+            case Float16 x: return Integral(x, out integer);
+            case BFloat16 x: return Integral(x, out integer);
+            default: return false;
+        }
+    }
+
+    static bool Integral(double value, out BigInteger integer)
+    {
+        integer = BigInteger.Zero;
+        if (double.IsNaN(value) || double.IsInfinity(value) || value != Math.Floor(value))
+            return false;
+        integer = new BigInteger(value);
+        return true;
+    }
+
+    // The integer fields after rule 0, each in the range of its declared type.
+    readonly struct IntegerFields
+    {
+        public readonly byte? Axis;
+        public readonly uint BlockSize;
+        public readonly byte Packing;
+        public readonly uint Width;
+
+        public IntegerFields(byte? axis, uint blockSize, byte packing, uint width)
+        {
+            Axis = axis;
+            BlockSize = blockSize;
+            Packing = packing;
+            Width = width;
+        }
+    }
+
+    // Rule 0 for one field: an integer from 0 to max whatever type it came as, or Null where the
+    // field is nullable. The message names an integer out of range in decimal, Null as Null, and
+    // any other value by its text (which the fixture does not pin).
+    static string? IntegerField(string name, object? value, ulong max, bool nullable, out ulong? result)
+    {
+        result = null;
+        var range = (nullable ? "null or " : "") + "an integer from 0 to " + max.ToString(CultureInfo.InvariantCulture);
+
+        if (value == null)
+            return nullable ? null : Fail($"`{name}` must be {range}, not Null.");
+
+        if (IntegerOf(value, out var integer))
+        {
+            if (integer.Sign >= 0 && integer <= max)
+            {
+                result = (ulong)integer;
+                return null;
+            }
+
+            return Fail($"`{name}` must be {range}, not {integer.ToString(CultureInfo.InvariantCulture)}.");
+        }
+
+        return Fail($"`{name}` must be {range}, not {TextOf(value)}.");
+    }
+
+    // Rule 0 of "Validation": Axis, BlockSize, Packing and Width, in that order, by value.
+    static string? CheckIntegers(object?[] fields, out IntegerFields integers)
+    {
+        integers = default;
+
+        var message = IntegerField("Axis", fields[0], byte.MaxValue, true, out var axis);
+        if (message != null)
+            return message;
+        message = IntegerField("BlockSize", fields[1], uint.MaxValue, false, out var blockSize);
+        if (message != null)
+            return message;
+        message = IntegerField("Packing", fields[2], byte.MaxValue, false, out var packing);
+        if (message != null)
+            return message;
+        message = IntegerField("Width", fields[5], uint.MaxValue, false, out var width);
+        if (message != null)
+            return message;
+
+        integers = new IntegerFields(axis == null ? null : (byte)axis.Value, (uint)blockSize!.Value, (byte)packing!.Value,
+            (uint)width!.Value);
+        return null;
+    }
+
+    // A value that is neither an integer nor Null, as a rule-0 message names it: a string as
+    // itself, a boolean as true or false, a float in the form esiur-ts writes a number, anything
+    // else by the kind of value (Array, Map, ...).
+    static string TextOf(object value) => value switch
+    {
+        string x => x,
+        bool x => x ? "true" : "false",
+        float x => Format(x),
+        double x => Format(x),
+        Float16 x => Format(x),
+        BFloat16 x => Format(x),
+        decimal x => x.ToString(CultureInfo.InvariantCulture),
+        _ => NameOf(value),
+    };
+
     /// <summary>
     /// Checks the record by the rules of "Validation" (docs/tensor-quantized.md), in their order,
-    /// from the element types and shapes alone: no element is read. For a packing code this
+    /// from the element types and shapes alone: no element is read. Rule 0 comes first: <c>Axis</c>
+    /// (null or 0 to 255), <c>BlockSize</c> (0 to 4294967295), <c>Packing</c> (0 to 255) and
+    /// <c>Width</c> (0 to 4294967295) hold integers in range, of whatever type a peer sent them as
+    /// (the record's wire fields keep that type). For a packing code this
     /// library does not know, the check is reduced to rule 1, <c>Values</c> of <c>UInt8</c> with
     /// rank 1 or more, <c>Width</c> 0 only for an empty last dimension, and rule 3.
     /// </summary>
@@ -277,51 +399,6 @@ public sealed class QuantizedTensor : IRecord
         return Check(FieldsOf(record));
     }
 
-    /// <summary>
-    /// A number field as the rules read it, whatever TDU a peer wrote it as: an integer of any
-    /// width or a float is a number; Null is <see cref="IsNull"/>; anything else (a string, a
-    /// boolean, a list) is not a number and compares as NaN, as it does in esiur-ts.
-    /// </summary>
-    readonly struct Num
-    {
-        public readonly bool IsNull;
-        public readonly bool IsNumber;
-        public readonly double Value;
-        public readonly string Text;
-
-        Num(bool isNull, bool isNumber, double value, string text)
-        {
-            IsNull = isNull;
-            IsNumber = isNumber;
-            Value = value;
-            Text = text;
-        }
-
-        public static Num Of(object? value) => value switch
-        {
-            null => new Num(true, false, double.NaN, "null"),
-            sbyte x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            byte x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            short x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            ushort x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            int x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            uint x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            long x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            ulong x => Integer(x, x.ToString(CultureInfo.InvariantCulture)),
-            char x => Integer(x, ((int)x).ToString(CultureInfo.InvariantCulture)),
-            float x => Integer(x, Format(x)),
-            double x => Integer(x, Format(x)),
-            string x => new Num(false, false, double.NaN, x),
-            bool x => new Num(false, false, double.NaN, x ? "true" : "false"),
-            _ => new Num(false, false, double.NaN, NameOf(value)),
-        };
-
-        static Num Integer(double value, string text) => new Num(false, !double.IsNaN(value), value, text);
-
-        /// <summary>Whether the field is the number 0 (Null counts as 0 for the fields that default to it).</summary>
-        public bool IsZero => IsNull || (IsNumber && Value == 0);
-    }
-
     // A number as esiur-ts writes it in a message: whole numbers below 1e21 in full, others in the
     // shortest form that reads back, NaN and the infinities by name, and no negative zero.
     static string Format(double value)
@@ -401,20 +478,21 @@ public sealed class QuantizedTensor : IRecord
 
     static string Join(IEnumerable<double> sizes) => "[" + string.Join(",", sizes.Select(Format)) + "]";
 
-    // Whether a number names a dimension of a shape of this rank.
-    static bool IsDimension(Num number, int rank)
-        => number.IsNumber && number.Value >= 0 && number.Value < rank && number.Value == Math.Floor(number.Value);
-
     // The rules, over the seven fields in the order of the definition: Axis, BlockSize, Packing,
-    // Scale, Values, Width, ZeroPoint. A number field is read whatever TDU it came as, and the
-    // logical shape is kept in doubles, so a width or a block size past the range of an int is
-    // checked with its real value.
+    // Scale, Values, Width, ZeroPoint. Rule 0 reads the four integer fields whatever TDU they came
+    // as, and the logical shape is kept in doubles, so a width past the range of an int is checked
+    // with its real value.
     static string? Check(object?[] fields)
     {
-        var axis = Num.Of(fields[0]);
-        var blockSize = Num.Of(fields[1]);
-        var packing = Num.Of(fields[2]);
-        var width = Num.Of(fields[5]);
+        // Rule 0: the integer fields, whatever integer type they were decoded as.
+        var integers = CheckIntegers(fields, out var fieldsRead);
+        if (integers != null)
+            return integers;
+
+        var axis = fieldsRead.Axis;
+        var blockSize = fieldsRead.BlockSize;
+        var packing = fieldsRead.Packing;
+        var width = fieldsRead.Width;
 
         // Rule 1: the element of Values.
         var values = ShapeOf(fields[4], out var valuesOther);
@@ -424,37 +502,33 @@ public sealed class QuantizedTensor : IRecord
             return Fail($"`Values` must be a tensor of a quantized element type, not {values.Value.Element}.");
 
         // Rule 2: the packing and the width.
-        var code = packing.IsZero ? 0 : packing.IsNumber && packing.Value >= 1 && packing.Value <= QuantizedPacking.Float4E2M1
-            && packing.Value == Math.Floor(packing.Value) ? (int)packing.Value : -1;
-        var known = code >= 0;
-        var named = "packing " + (known ? QuantizedPacking.NameOf((byte)code) : packing.Text);
+        var known = QuantizedPacking.IsKnown(packing);
+        var named = "packing " + QuantizedPacking.NameOf(packing);
         var logical = values.Value.Shape.Select(x => (double)x).ToArray();
 
-        if (code != QuantizedPacking.None)
+        if (packing != QuantizedPacking.None)
         {
             if (values.Value.Element != TruIdentifier.UInt8 || values.Value.Shape.Length == 0)
                 return Fail($"`Values` with {named} must be a tensor of UInt8 of rank 1 or more, not {values.Value.Text}.");
 
             var last = values.Value.Shape[values.Value.Shape.Length - 1];
-            var widthValue = width.IsNull ? 0 : width.Value;
-            var widthText = width.IsNull ? "0" : width.Text;
 
             if (known)
             {
-                var bytes = Math.Ceiling(widthValue / 2);
+                var bytes = Math.Ceiling(width / 2.0);
                 if (last != bytes)
-                    return Fail($"`Values` with {named} and width {widthText} must have {Format(bytes)} in its last dimension, not {last}.");
+                    return Fail($"`Values` with {named} and width {width} must have {Format(bytes)} in its last dimension, not {last}.");
             }
-            else if (width.IsZero && last != 0)
+            else if (width == 0 && last != 0)
             {
                 return Fail($"`Width` 0 with {named} needs 0 in the last dimension of `Values`, not {last}.");
             }
 
-            logical[logical.Length - 1] = widthValue;
+            logical[logical.Length - 1] = width;
         }
-        else if (!width.IsZero)
+        else if (width != 0)
         {
-            return Fail($"`Width` must be 0 without a packing, not {width.Text}.");
+            return Fail($"`Width` must be 0 without a packing, not {width}.");
         }
 
         // Rule 3: a scale, and an axis inside the values.
@@ -468,8 +542,8 @@ public sealed class QuantizedTensor : IRecord
         if (scale.Value.Element != TruIdentifier.Float32)
             return Fail($"`Scale` must be a tensor of Float32, not {scale.Value.Text}.");
 
-        if (!axis.IsNull && axis.IsNumber && axis.Value >= logical.Length)
-            return Fail($"`Axis` {axis.Text} is outside values of rank {logical.Length}.");
+        if (axis != null && axis.Value >= logical.Length)
+            return Fail($"`Axis` {axis.Value} is outside values of rank {logical.Length}.");
 
         if (!known)
             return null;
@@ -479,44 +553,38 @@ public sealed class QuantizedTensor : IRecord
 
         if (scaleShape.Length == 0)
         {
-            if (!axis.IsNull || !blockSize.IsZero)
+            if (axis != null || blockSize != 0)
                 return Fail("`Scale` of rank 0 must have a null `Axis` and block size 0.");
         }
-        else if (axis.IsNull)
+        else if (axis == null)
         {
             return Fail($"`Scale` of rank {scaleShape.Length} needs an `Axis`.");
         }
-        else if (!IsDimension(axis, logical.Length))
+        else if (blockSize == 0)
         {
-            // A negative, fractional or non-numeric axis names no dimension.
-            return Fail($"`Axis` {axis.Text} is outside values of rank {logical.Length}.");
-        }
-        else if (blockSize.IsZero)
-        {
-            var along = logical[(int)axis.Value];
+            var along = logical[axis.Value];
             if (scaleShape.Length != 1 || scaleShape[0] != along)
-                return Fail($"`Scale` is {scale.Value.Text} and the values have {Format(along)} along axis {axis.Text}.");
+                return Fail($"`Scale` is {scale.Value.Text} and the values have {Format(along)} along axis {axis.Value}.");
         }
         else
         {
             var at = (int)axis.Value;
-            var size = blockSize.IsNumber ? blockSize.Value : double.NaN;
-            var needed = logical.Select((x, i) => i == at ? Math.Ceiling(x / size) : x).ToArray();
+            var needed = logical.Select((x, i) => i == at ? Math.Ceiling(x / blockSize) : x).ToArray();
 
             if (scaleShape.Length != needed.Length || scaleShape.Where((x, i) => x != needed[i]).Any())
-                return Fail($"`Scale` is {scale.Value.Text}; block size {blockSize.Text} on axis {axis.Text} of " +
+                return Fail($"`Scale` is {scale.Value.Text}; block size {blockSize} on axis {axis.Value} of " +
                             $"{Join(logical)} needs {Join(needed)}.");
         }
 
         // Rule 5: the zero point.
         var zeroPoint = ShapeOf(fields[6], out var zeroPointOther);
 
-        if (code == QuantizedPacking.Float4E2M1)
+        if (packing == QuantizedPacking.Float4E2M1)
             return zeroPoint == null && zeroPointOther == null
                 ? null
                 : Fail("`ZeroPoint` must be null with packing Float4E2M1.");
 
-        var element = code switch
+        var element = packing switch
         {
             QuantizedPacking.Int4 => TruIdentifier.Int8,
             QuantizedPacking.UInt4 => TruIdentifier.UInt8,
@@ -547,27 +615,23 @@ public sealed class QuantizedTensor : IRecord
         if (message != null)
             throw new QuantizedTensorException(message);
 
-        // The fields as the rules read them: what a peer sent when one did not fit its property.
-        var packingField = Num.Of(fields[2]);
-        if (!packingField.IsZero && !(packingField.IsNumber && packingField.Value == Math.Floor(packingField.Value)
-                                      && packingField.Value >= 1 && packingField.Value <= QuantizedPacking.Float4E2M1))
-            throw new NotSupportedException($"Packing {packingField.Text} is not known here.");
+        // The integer fields as rule 0 read them, from what a peer sent when one did not fit its property.
+        CheckIntegers(fields, out var integers);
+        var packing = integers.Packing;
+        if (!QuantizedPacking.IsKnown(packing))
+            throw new NotSupportedException($"Packing {packing} is not known here.");
 
-        var packing = packingField.IsZero ? QuantizedPacking.None : (byte)packingField.Value;
         var values = (Tensor)fields[4]!;
         var scale = (Tensor)fields[3]!;
         var zeroPoint = fields[6] as Tensor;
-
         var logical = values.Shape.ToArray();
         var width = 0;
         if (packing != QuantizedPacking.None)
         {
-            var widthField = Num.Of(fields[5]);
-            var widthValue = widthField.IsNull ? 0 : widthField.Value;
-            // A width the rules pass is whole unless a peer sent it as a fraction; it cannot be a size.
-            if (widthValue != Math.Floor(widthValue) || widthValue > int.MaxValue)
-                throw new NotSupportedException($"QuantizedTensor `Width` {widthField.Text} is not a size here.");
-            width = (int)widthValue;
+            // A width the rules pass may still be past the range of an int; it cannot be a size.
+            if (integers.Width > int.MaxValue)
+                throw new NotSupportedException($"QuantizedTensor `Width` {integers.Width} is not a size here.");
+            width = (int)integers.Width;
             logical[logical.Length - 1] = width;
         }
 
@@ -621,11 +685,9 @@ public sealed class QuantizedTensor : IRecord
             stride *= scaleShape[d];
         }
 
-        var axisField = Num.Of(fields[0]);
-        var axis = axisField.IsNull ? 0 : (int)axisField.Value;
-        // A double, so a block size past the range of an int (sent as UInt64) keeps its value.
-        var blockSizeField = Num.Of(fields[1]);
-        var blockSize = blockSizeField.IsZero ? 0.0 : blockSizeField.Value;
+        var axis = integers.Axis ?? 0;
+        // A double, so the block a value falls in is floor(i / BlockSize) for any UInt32 block size.
+        var blockSize = (double)integers.BlockSize;
 
         int ScaleIndex(int index)
         {
@@ -681,7 +743,8 @@ public sealed class QuantizedTensor : IRecord
         var zeroPoint = Load(record["ZeroPoint"], "ZeroPoint");
 
         // The numbers are kept as sent: one that does not fit its property (a packing code above
-        // 255, a block size past UInt32) stays in the record's wire fields, as from the parser.
+        // 255, a block size past UInt32, a Null width) stays in the record's wire fields, as from
+        // the parser, and rule 0 refuses it.
         return FromFields(new object?[]
         {
             record["Axis"], record["BlockSize"], record["Packing"], await scale, await values, record["Width"],

@@ -75,6 +75,7 @@ public partial class TensorConformanceFixtureTests
                      "reattach",
                      "leasedCalls", "leasedReplies", "leaseReads", "leaseChoices", "leaseRejects", "leaseScripts",
                      "float8Narrowing", "wellKnown", "quantized", "quantizedAccepts", "quantizedRejects",
+                     "quantizedFields",
                  })
             Assert.NotEmpty(Fixture.GetProperty(section).EnumerateArray());
     }

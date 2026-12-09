@@ -408,15 +408,16 @@ public class QuantizedTensorTests
     public static IEnumerable<object[]> MalformedFields() => new[]
     {
         new object[] { "88264601ffffffffffffff102c01080008008807490a000000000088084904010100000000080000",
-            "QuantizedTensor `Axis` 300 is outside values of rank 1." },
+            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 300." },
         new object[] { "88254601ffffffffffffff000800102c018807490a000000000088084904010100000000080000",
-            "QuantizedTensor `Values` with packing 300 must be a tensor of UInt8 of rank 1 or more, not Tensor<Int8>[1]." },
+            "QuantizedTensor `Packing` must be an integer from 0 to 255, not 300." },
         new object[] { "88254601ffffffffffffff09ff080008008807490a000000000088084904010100000000080000",
-            "QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0." },
+            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not -1." },
+        // A string is named by its text, which the fixture does not pin; esiur-ts gives the same.
         new object[] { "88264601ffffffffffffff490178080008008807490a000000000088084904010100000000080000",
-            "QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0." },
+            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not x." },
         new object[] { "882b4601ffffffffffffff0020000000000200000008008807490a000000000088084904010100000000080000",
-            "QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0." },
+            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not 8589934592." },
         new object[] { "88264601ffffffffffffff00080008008807490a0000000000880849040101000000000800490178",
             "QuantizedTensor `ZeroPoint` must be null or a tensor of Int8 with shape []." },
         new object[] { "88254601ffffffffffffff00080008008807490a00000000008808490401010000000008000905",
@@ -428,7 +429,7 @@ public class QuantizedTensorTests
         new object[] { "88254601ffffffffffffff00080008008807490a000000000088084904010100000000102c0100",
             "QuantizedTensor `Width` must be 0 without a packing, not 300." },
         new object[] { "88254601ffffffffffffff00080008008807490a00000000008808490401010000000049017800",
-            "QuantizedTensor `Width` must be 0 without a packing, not x." },
+            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not x." },
     };
 
     static QuantizedTensor ReadRecord(string hex)
@@ -485,23 +486,126 @@ public class QuantizedTensorTests
     [Fact]
     public async Task AValidRecordThePropertiesCannotHold_IsKeptAsSent()
     {
-        // Packing 300, a code this library does not know: valid by the reduced rules, so it is
-        // accepted, and only Dequantize refuses it, naming the code that was sent.
-        var unknown = ReadRecord("88284601ffffffffffffff000800102c018807490a000000000088094903010200000000000803490178");
+        // Packing 9, a code this library does not know, with a ZeroPoint that is a string: valid by
+        // the reduced rules, which skip rule 5, so it is accepted and kept as sent, and only
+        // Dequantize refuses it, naming the code.
+        const string hex = "88274601ffffffffffffff00080008098807490a000000000088094903010200000000000803490178";
+        var unknown = ReadRecord(hex);
+        Assert.NotNull(unknown.WireFields);
         Assert.Null(QuantizedTensor.DescribeInvalid(unknown));
-        Assert.Equal("Packing 300 is not known here.", Assert.Throws<NotSupportedException>(() => unknown.Dequantize()).Message);
-        Assert.Equal("88284601ffffffffffffff000800102c018807490a000000000088094903010200000000000803490178",
-            Hex(Codec.Compose(unknown, Warehouse.Default, null!)));
-
-        // A block size past UInt32, sent as UInt64: one block covers the axis.
-        var wide = ReadRecord("88304601ffffffffffffff08002000000000020000000800880b490a01010000000000803f88084904010100000005080000");
-        Assert.Null(QuantizedTensor.DescribeInvalid(wide));
-        Assert.Equal(new[] { 5f }, wide.Dequantize().ToArray());
+        Assert.Equal("Packing 9 is not known here.", Assert.Throws<NotSupportedException>(() => unknown.Dequantize()).Message);
+        Assert.Equal(hex, Hex(Codec.Compose(unknown, Warehouse.Default, null!)));
 
         // FromLeased keeps such a field too, rather than failing to convert it.
         var leased = new LeasedRecord(WellKnownTypeDefs.QuantizedTensor, unknown.WireFields!);
         var loaded = await QuantizedTensor.FromLeased(leased);
-        Assert.Equal("Packing 300 is not known here.", Assert.Throws<NotSupportedException>(() => loaded.Dequantize()).Message);
+        Assert.NotNull(loaded.WireFields);
+        Assert.Equal("Packing 9 is not known here.", Assert.Throws<NotSupportedException>(() => loaded.Dequantize()).Message);
+    }
+
+    // Rule 0 goes by value: an integer field of any integer type, Int128 and UInt128 included, or
+    // of a float with an integral value, passes when it is in range (docs/tensor-quantized.md,
+    // "Validation").
+    public static IEnumerable<object?[]> IntegerFieldValues() => new[]
+    {
+        new object?[] { (sbyte)1, null },
+        new object?[] { (short)1, null },
+        new object?[] { (ushort)1, null },
+        new object?[] { 1, null },
+        new object?[] { 1u, null },
+        new object?[] { 1L, null },
+        new object?[] { 1UL, null },
+        new object?[] { new Esiur.Data.Int128(1, 0), null },
+        new object?[] { new Esiur.Data.UInt128(1, 0), null },
+        new object?[] { 1f, null },
+        new object?[] { 1d, null },
+        new object?[] { (sbyte)-1, "not -1." },
+        new object?[] { 256, "not 256." },
+        new object?[] { new Esiur.Data.Int128(ulong.MaxValue, ulong.MaxValue), "not -1." },
+        new object?[] { new Esiur.Data.UInt128(0, 1), "not 18446744073709551616." },
+        new object?[] { new Esiur.Data.UInt128(ulong.MaxValue, ulong.MaxValue), "not 340282366920938463463374607431768211455." },
+        new object?[] { 1e20, "not 100000000000000000000." },
+        // Not integers: named by this library's text, which the fixture does not pin.
+        new object?[] { 1.5, "not 1.5." },
+        new object?[] { double.NaN, "not NaN." },
+        new object?[] { float.NegativeInfinity, "not -Infinity." },
+        new object?[] { true, "not true." },
+        new object?[] { "1", "not 1." },
+        new object?[] { new object[] { 1 }, "not Array." },
+    };
+
+    [Theory]
+    [MemberData(nameof(IntegerFieldValues))]
+    public void RuleZero_GoesByValue(object value, string? refusal)
+    {
+        // A per-axis record of Values [3] and Scale [3] along Axis 0: an accepted type carries 0 as
+        // Axis, a refused value is the Axis as it is.
+        object Axis(object v) => refusal == null ? Zero(v) : v;
+        var record = QuantizedTensor.FromFields(new object?[]
+        {
+            Axis(value), 0u, (byte)0, new Tensor<float>(new[] { 1f, 2f, 3f }, 3),
+            new Tensor<sbyte>(new sbyte[] { 1, 2, 3 }, 3), 0u, null,
+        });
+
+        Assert.Equal(refusal == null ? null : "QuantizedTensor `Axis` must be null or an integer from 0 to 255, " + refusal,
+            QuantizedTensor.DescribeInvalid(record));
+
+        if (refusal == null)
+        {
+            Assert.Equal((byte?)0, record.Axis);
+            Assert.Null(record.WireFields);
+            Assert.Equal(new[] { 1f, 4f, 9f }, record.Dequantize().ToArray());
+        }
+    }
+
+    // The value of the same type as v, holding 0.
+    static object Zero(object v) => v switch
+    {
+        Esiur.Data.Int128 => new Esiur.Data.Int128(0, 0),
+        Esiur.Data.UInt128 => new Esiur.Data.UInt128(0, 0),
+        _ => Convert.ChangeType(0, v.GetType(), System.Globalization.CultureInfo.InvariantCulture),
+    };
+
+    [Theory]
+    [InlineData(1, "BlockSize", "an integer from 0 to 4294967295")]
+    [InlineData(2, "Packing", "an integer from 0 to 255")]
+    [InlineData(5, "Width", "an integer from 0 to 4294967295")]
+    public void RuleZero_NamesNullInAFieldOtherThanAxis(int index, string name, string range)
+    {
+        var fields = new object?[]
+        {
+            null, 0u, (byte)0, new Tensor<float>(new[] { 2f }),
+            new Tensor<sbyte>(new sbyte[] { 3 }, 1), 0u, null,
+        };
+        Assert.Null(QuantizedTensor.DescribeInvalid(QuantizedTensor.FromFields(fields)));
+
+        fields[index] = null;
+        var record = QuantizedTensor.FromFields(fields);
+        var message = $"QuantizedTensor `{name}` must be {range}, not Null.";
+        Assert.NotNull(record.WireFields);
+        Assert.Equal(message, QuantizedTensor.DescribeInvalid(record));
+        Assert.Equal(message, QuantizedTensor.DescribeInvalid(new LeasedRecord(WellKnownTypeDefs.QuantizedTensor, fields)));
+    }
+
+    [Fact]
+    public void RuleZero_ChecksAxisBlockSizePackingWidthInThatOrder()
+    {
+        var fields = new object?[]
+        {
+            300, -1, 300, new Tensor<float>(new[] { 2f }), null, "x", null,
+        };
+        string? Describe() => QuantizedTensor.DescribeInvalid(QuantizedTensor.FromFields(fields));
+
+        Assert.Equal("QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 300.", Describe());
+        fields[0] = null;
+        Assert.Equal("QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not -1.", Describe());
+        fields[1] = 0u;
+        Assert.Equal("QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.", Describe());
+        fields[2] = (byte)0;
+        Assert.Equal("QuantizedTensor `Width` must be an integer from 0 to 4294967295, not x.", Describe());
+        fields[5] = 0u;
+        // Then rule 1.
+        Assert.Equal("QuantizedTensor `Values` must be a tensor of a quantized element type, not Null.", Describe());
     }
 
     [Fact]

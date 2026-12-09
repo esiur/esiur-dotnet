@@ -951,7 +951,7 @@ had 832 entries. `tensor-quantized.md` later added `quantized-values-leased` and
 `quantized-scale-and-values-leased` to `leasedCalls` and `leasedReplies` (25 and 8 entries), two FP8
 entries to `leaseReads` (17), and the value kinds `{"null":true}`, `{"uint8":n}` and
 `{"uint32":n}`; it also writes every K-section TypeDef id as a decimal string. The file now has
-1010 entries.
+1019 entries.
 
 Tests, in each library and across them (the esiur-ts interop .NET node, which needs a mode with
 small limits as the journal mode is a separate node; the Python and Go harnesses against esiur-ts

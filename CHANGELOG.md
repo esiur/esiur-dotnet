@@ -67,6 +67,10 @@
   peer.`), and so are `RemoteType64` with such an id and an id with no built-in definition.
   `RegisterDynamicTypeDef` refuses the range, and a local type named `Esiur.QuantizedTensor` is
   refused.
+- **Rule 0 of `QuantizedTensor` validation.** `Axis`, `BlockSize`, `Packing` and `Width` are
+  judged by value before the other rules: any integer type in its declared range passes, and
+  anything else is refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not
+  300.`` and the like. The fixture gains `quantizedFields` (9 entries, 1019 in all). `QuantizedTensor` keeps the fields as decoded, so a relay forwards them unchanged.
 - **Validation at the member boundary.** `QuantizedTensor.Validate()` checks the shapes and element
   types of the fields, never the elements, and throws `QuantizedTensorException` with the rule's
   message. It runs on a top-level record when a property is set, an event is emitted, a call is

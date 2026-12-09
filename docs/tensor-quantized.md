@@ -480,6 +480,27 @@ are the same in every library. A packing is named as in the table above (`Int4`,
 `Float4E2M1`), and an unknown one by its code (`packing 9`); a tensor is named by its descriptor as
 `TruTensor.ToString()` writes it.
 
+0. The four integer fields hold integers their declared types can hold, checked in the order
+   `Axis`, `BlockSize`, `Packing`, `Width`: `Axis` is `Null` or 0 to 255, `Packing` 0 to 255,
+   `BlockSize` and `Width` 0 to 4294967295.
+   ``QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 300.``
+   ``QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.``
+   ``QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not -1.``
+   ``QuantizedTensor `Width` must be an integer from 0 to 4294967295, not Null.``
+   A conforming writer sends these fields as their declared unsigned types ("`QuantizedTensor`"),
+   but the parser decodes whatever a field holds, so a peer can send another type. The rule goes
+   by value, not by type: a field of any integer type (`Int8` to `UInt64`, `Int128`, `UInt128`)
+   or of a floating type whose value is an integer passes when the value is in range, so
+   `BlockSize` sent as `UInt64` 4, or `Axis` as `Int8` 1, is the record it would be with the
+   declared types, and validates and dequantizes the same. (TypeScript reads `Float32` 4 and
+   `Int8` 4 as the same `number`; the other libraries follow it.) An out-of-range integer is
+   written in decimal; `Null` in a field other than `Axis` is named `Null`. A value that is
+   neither (a `Bool`, a string, a non-integral or non-finite float, a list) is named by its
+   library's text, which is not the same everywhere, and the fixture pins none. Every library
+   keeps the fields as they were decoded until the record is changed in code, so the rule sees
+   what was sent: .NET in the record's wire fields, Go likewise, TypeScript and Python in the
+   fields themselves. A record built in code with fields typed `byte` or `uint32` (.NET, Go)
+   always passes this rule.
 1. `Values` is a tensor of `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, `Float8E4M3` or
    `Float8E5M2`:
    ``QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32.``
@@ -1187,10 +1208,10 @@ constant. "Thirteen" becomes "fifteen" in `tensor-type.md` and `tensor-chunked-s
 it is a count; `tensor-bfloat16.md` ("A thirteenth tensor element type") and `ml-roadmap.md` ("a
 thirteenth row") state BFloat16's own position and stay.
 
-The regenerated file has 1010 entries: 593 in the sections of `tensor-type.md`, 318 in those of
-`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md` and `tensor-arguments.md`, and 99
-in the five sections of this design (`float8Narrowing` 51, `wellKnown` 5, `quantized` 16,
-`quantizedAccepts` 3, `quantizedRejects` 24). The element count the tests read is the number of
+The regenerated file has 1019 entries: 593 in the sections of `tensor-type.md`, 318 in those of
+`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md` and `tensor-arguments.md`, and 108
+in the six sections of this design (`float8Narrowing` 51, `wellKnown` 5, `quantized` 16,
+`quantizedAccepts` 3, `quantizedRejects` 24, `quantizedFields` 9). The element count the tests read is the number of
 distinct elements in `tensors`, 15, and each test also checks it against its own library's element
 types.
 
@@ -1324,6 +1345,15 @@ compare equal.
   same}, "returnValue":{…the same}, "reply":{"errorType":"Exception","code":0,"local":true},
   "attachReply":"attachFails", "notification":"dropped"}`, where `Exception` is the Execution
   error type and code 0 is `RuntimeException`.
+
+* `quantizedFields`: records whose integer fields are sent as other types (rule 0). An entry is
+  `{name, hex, message, dequantized}`: `message` is the refusal, with its `QuantizedTensor `
+  prefix, or `null` for a record that validates, whose `dequantized` (`{shape, data}`, as in
+  `quantized`) then equals that of the `quantized` entry with the declared types. The record of
+  each entry is decoded from `hex` and checked; its outcomes at the member boundary are those of
+  `quantizedRejects`. Entries: `axis-uint16-300`, `packing-uint16-300`, `blocksize-int8-minus-1`,
+  `width-uint64-2pow32`, `blocksize-null`, `width-null`, `packing-null`, and the accepted
+  `axis-int8-blocksize-uint64` (a blocked record) and `width-uint16` (a packed one).
 
 In the K sections: `quantized-values-leased` in `leasedCalls` and `leasedReplies` (the two packets
 under "Bytes"), with `records` empty since the definition is built in, and
