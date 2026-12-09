@@ -12,6 +12,14 @@ using System.Runtime.InteropServices;
 //
 // "raw copy" is the floor: one block copy into a new array, with no framing at all.
 
+//   dotnet run -c Release --project Tests/Serialization/Tensor -- compression <folder>
+// measures the codecs of docs/tensor-compression.md instead, on the files compression_data.py wrote.
+if (args is ["compression", var folder])
+{
+    CompressionBench.Run(folder);
+    return;
+}
+
 var warehouse = new Warehouse();
 
 // The 3.2 typed list counts elements against MaximumCollectionItems (65,536 by default) and

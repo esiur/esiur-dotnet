@@ -273,6 +273,9 @@ measurement recorded in the changelog; no regression in `tests/test_interop_tens
 
 ## F. Compression and sparse tensors (wire, medium)
 
+**Status: decided (2026-12-09), not part of 4.0.0**; the measurements of the gate, the decisions and
+the design for when it is built are in `tensor-compression.md`. Nothing has to be reserved.
+
 **Why.** Masks, activations and gradients compress well or are sparse; weights barely compress.
 `tensor-large.md`, open question 5, already names the place: a codec per chunk.
 
@@ -337,6 +340,8 @@ and read back; a process stopped between two chunk writes leaves a tensor of one
 in the old one-value form are still read; the status line of the design says implemented.
 
 ## I. Inference serving library (mostly no wire, medium)
+
+**Status:** step 1 is done. Step 3 is designed in `call-deadline.md`, accepted on 2026-12-09.
 
 **Step 1: inventory.** Record, per library, what exists: `TerminateExecution` and `PullStream`
 (request codes exist in all four enums; find which libraries cancel a running function and
@@ -495,15 +500,18 @@ Decided for B (2026-12-09): quantized values travel in a well-known record (ques
 Decided for C (2026-12-09): ragged values are a tensor form of their own, TRU `0x4A` (question 1
 for ragged); the ten decisions of `tensor-ragged.md` are accepted as recommended.
 
+Decided for F (2026-12-09): no compression in 4.0.0, no sparse form (question 1 for sparse), and no
+zstd (question 3 for zstd); see `tensor-compression.md`.
+
 Still open, and not the agent's to settle. Each has a recommendation; the agent writes the design
 on the recommendation, names the decision at the top of the document, and asks before it implements
 that part.
 
 1. **Container for ragged, quantized and sparse values**: a tensor form with its own TRU, or a
    well-known record. Recommended: a TRU for ragged, records for the other two (C, B, F). Decided
-   for ragged (a TRU, C) and quantized (a record, B), above; open for sparse (F).
+   for ragged (a TRU, C), quantized (a record, B) and sparse (neither, F), above.
 2. **QUIC names**: the ALPN value, the URL scheme and the default port.
-3. **New dependencies**: `quic-go`, `aioquic`, `ml_dtypes`, and zstd libraries if F wants them.
+3. **New dependencies**: `quic-go` and `aioquic`. `ml_dtypes` and zstd are decided, above.
    esiur-python has no required dependency today and esiur-go has one; all of these stay optional.
 4. **Whether K and L are in scope**, since neither was in the original list. K is scheduled in
    phase 1 because it changes the wire most; say so early if it is out.
