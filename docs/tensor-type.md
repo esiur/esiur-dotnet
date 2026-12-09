@@ -254,6 +254,78 @@ A ragged value (`tensor-ragged.md`, "Limits") is bounded the same way by its con
 offsets and its elements. Its head is not a few bytes: it carries the offsets, 4 bytes per row
 and 4 more for one ragged dimension, and a head whose offsets do not fit the peer's limits is not sent.
 
+## Several tensors in one call
+
+A function often takes a set of tensors, as a model takes `input_ids`, `attention_mask` and
+`pixel_values`. In order of preference:
+
+**Separate arguments**, when the contract fixes the names. Each argument declares its own element
+type and shape, and a call that breaks one is refused before the function runs.
+
+```csharp
+[Export]
+[return: TensorShape(-1, 2)]
+public Tensor<float> Infer(
+    [TensorShape(-1, -1)] Tensor<long> inputIds,
+    [TensorShape(-1, -1)] Tensor<long> attentionMask,
+    [TensorShape(-1, 3, -1, -1)] Tensor<float> pixelValues) => ...;
+```
+
+**A record**, when the set travels together: several functions take it, or a function returns it.
+Its fields declare their types in the same way. A Python or Go program has to register the record
+before it can read one, since neither builds records from a peer's type definitions yet; .NET and
+TypeScript do.
+
+```csharp
+[Export]
+public class ModelInputs : IRecord
+{
+    [TensorShape(-1, -1)] public Tensor<long> InputIds { get; set; }
+    [TensorShape(-1, -1)] public Tensor<long> AttentionMask { get; set; }
+    [TensorShape(-1, 3, -1, -1)] public Tensor<float> PixelValues { get; set; }
+}
+
+[Export] public Tensor<float> Infer(ModelInputs inputs) => ...;
+```
+
+**A `Map<String, Tensor>`**, only when the names are not known until the call, such as the adapter
+weights of a model the node did not choose. The declaration gives one tensor type for every value,
+so it says nothing about a particular name.
+
+```csharp
+[Export] public void LoadAdapter(Map<string, Tensor<float>> weights) => ...;
+```
+
+The form also decides how much one call can carry (`tensor-arguments.md`, "Where a head is valid"
+and "Sender: head or inline"):
+
+* **Head positions.** A tensor that is an argument or the result, a field of a record that is one,
+  or an element of a tuple that is one, can be leased: it travels as a head and the receiver reads
+  its elements in chunks. Such tensors are not bounded together by `MaximumPacketSize`. The sender
+  leases every tensor above the peer's `MaximumAllocationSize` (4 MiB by default), and then the
+  largest of the rest until what stays inline is at most half of the peer's `MaximumPacketSize`
+  (half of 8 MiB).
+* **No option is needed**, in any of the four libraries: the sender leases and the receiver loads
+  by itself, and the function and the caller see whole tensors. What bounds them is the receiver's
+  `MaximumArgumentLoad` and `MaximumResultLoad` (256 MiB of leased tensors each). The handle,
+  `TensorLease`, is for code that wants to read only a part.
+* **Every other position.** A value of a map, an item of a list and anything deeper, such as a
+  record inside a record, is not a head position. Those tensors are sent whole: each has to fit
+  `MaximumAllocationSize` and all of them share one packet, and a call that does not fit fails
+  with `ParserLimitExceeded`. A `QuantizedTensor` is a record, so its tensors are in head positions
+  when it is itself an argument or the result, and not when it is a field of another record.
+* **A tuple has to be a tuple.** An array in TypeScript, a list or plain tuple in Python and a
+  slice in Go travel as a list. Use `typedTuple`, `TypedTuple` and `data.TypedTuple`; in .NET, a
+  value tuple of 2 to 7 elements.
+
+**A batch is one tensor, not a list of them.** Give it a leading free dimension, `[*, 768]` for
+embeddings of 768. A list repeats a header for each item, cannot be leased and counts every item
+against `MaximumCollectionItems`; "Benchmark" has the cost. A batch of rows of different length is
+one ragged value (`tensor-ragged.md`).
+
+Each library has the first form as a runnable example, a node and a client that work with those of
+the other libraries: `Examples/Infer` in esiur-dotnet and `examples/infer` in the others.
+
 ## Mapping
 
 | Library | Tensor | Notes |
@@ -1160,9 +1232,24 @@ one connection.
   checks them on every run.
 
 One result to design around: a batch of 1,000 embeddings as one `Tensor[1000,768]` composes in
-0.25 ms with 2.9 MiB allocated, and as a list of 1,000 `Tensor[768]` in 1.8 ms with 21 MiB, because
-the list composer builds each element and then copies it into the list. Parsing is the same for
-both. A batch is one tensor, not a list of them.
+0.25 ms with 2.9 MiB allocated, and as a list of 1,000 `Tensor[768]` in 0.33 ms with 3.1 MiB (4.4 ms
+and 21 MiB before the composers wrote nested tensors straight into the final buffer). Parsing is the
+same for both. A batch is still one tensor, not a list of them: see "Several tensors in one call".
+
+**Several tensors in one value** (`input_ids` and `attention_mask`, `Int64[8,128]`, and
+`pixel_values`, `Float32[8,3,224,224]`: 4.6 MiB). A raw copy of the same bytes takes about 0.45 ms.
+
+| Form | Compose before | Alloc before | Compose | Alloc | vs raw copy |
+|---|---:|---:|---:|---:|---:|
+| a record | 1.95 ms | 18.5 MiB | 0.45 ms | 4.61 MiB | 1.0x |
+| a tuple | 2.4 ms | | 0.55 ms | | 1.0x |
+| `Map<String, Object>` | 2.9 ms | | 0.46 ms | | 1.0x |
+| three arguments of a call | 5.1 ms | 41.5 MiB | 0.47 ms | 4.61 MiB | 1.0x |
+| a record argument of a call | 6.4 ms | | 0.46 ms | | 1.0x |
+
+The target was 1.5x the raw copy. Small values stay above it, since the fixed cost of their
+descriptors outweighs the copy: a 9 KiB record takes 0.64 us, 2.4x the copy, and took 2.0 us.
+`dotnet run -c Release --project Tests/Serialization/Tensor -- several` runs this case alone.
 
 A batch of rows of different length is one ragged value, not a padded tensor. The token-batch case
 (`tensor-ragged.md`, "Benchmark") sends 32 sequences of 8,549 tokens as `Ragged<Int32>[32,~]` in

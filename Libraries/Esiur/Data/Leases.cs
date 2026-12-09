@@ -894,41 +894,6 @@ public static class Leases
     internal static Tdu ComposeComposite(LeasedComposite composite, Warehouse warehouse, EpConnection connection)
         => composite.Compose(warehouse, connection);
 
-    /// <summary>
-    /// The content of a dynamic container whose items are <paramref name="items"/>, composed: one
-    /// whose type is that of the item before it is written as <c>TypeContinuation</c>, any other in
-    /// full. A head is always written in full, and the item after it is not a continuation of it.
-    /// </summary>
-    static byte[] JoinItems(IReadOnlyList<Tdu> items)
-    {
-        var rt = new List<byte>();
-        Tdu? previous = null;
-
-        foreach (var tdu in items)
-        {
-            if (previous != null && !tdu.Head && tdu.MatchType(previous.Value))
-            {
-                var length = (uint)tdu.Composed.Length - tdu.ContentOffset;
-                rt.AddRange(new Tdu(TduIdentifier.TypeContinuation,
-                    tdu.Composed.Clip(tdu.ContentOffset, length), length, null, null).Composed);
-            }
-            else
-            {
-                rt.AddRange(tdu.Composed);
-            }
-
-            previous = tdu.Head ? null : tdu;
-        }
-
-        return rt.ToArray();
-    }
-
-    static Tdu ListTdu(IReadOnlyList<Tdu> items)
-    {
-        var content = JoinItems(items);
-        return new Tdu(TduIdentifier.List, content, (uint)content.Length, null, null);
-    }
-
     static void CheckComposedIds(uint[] leases, LeaseParity? senderParity)
     {
         if (senderParity == null)
@@ -955,19 +920,20 @@ public static class Leases
     {
         if (arguments is Map<byte, object> indexed)
             // TypedMap<UInt8, Dynamic>, the values being where a head may be.
-            return DataSerializer.TypedMapComposer(indexed, typeof(byte), typeof(object), warehouse, connection!);
+            return DataSerializer.ComposeTypedMap(indexed, typeof(byte), typeof(object), warehouse, connection!);
 
         if (arguments is IList<object> list)
         {
-            var items = new List<Tdu>(list.Count);
+            var items = new TduBuffer(source: list);
+            var count = 0;
 
             foreach (var argument in list)
             {
-                ParserGuard.EnsureRemoteCollectionCount(connection, items.Count + 1, 8);
-                items.Add(Codec.ComposeInternal(argument!, warehouse, connection!));
+                ParserGuard.EnsureRemoteCollectionCount(connection, ++count, 8);
+                items.AddItem(Codec.ComposeInternal(argument!, warehouse, connection!));
             }
 
-            return ListTdu(items);
+            return Tdu.Of(TduIdentifier.List, null, items, null);
         }
 
         throw new ArgumentException(LeaseErrors.ArgumentsToCompose, nameof(arguments));
@@ -990,19 +956,33 @@ public static class Leases
     /// <exception cref="RemoteParserLimitException">The peer's limits refuse what is inline.</exception>
     public static ComposedLeases ComposeCallRequest(object?[] target, object arguments, CallComposeOptions? options = null)
     {
+        var (value, leases) = ComposeCall(target, arguments, options);
+        return new ComposedLeases(value.ToArray(), leases);
+    }
+
+    /// <summary>The whole packet of a call request, its value written once into it.</summary>
+    internal static byte[] ComposeCallPacket(byte header, uint callbackId, object?[] target, object arguments, CallComposeOptions options)
+        => Codec.ToPacket(header, callbackId, ComposeCall(target, arguments, options).Value);
+
+    static (Tdu Value, uint[] Leases) ComposeCall(object?[] target, object arguments, CallComposeOptions? options)
+    {
         var warehouse = WarehouseOf(options);
         var connection = options?.Connection;
 
-        var items = target.Select(item => Codec.ComposeInternal(item!, warehouse, connection!)).ToList();
+        var items = new TduBuffer();
+
+        foreach (var item in target)
+            items.AddItem(Codec.ComposeInternal(item!, warehouse, connection!));
+
         var (composed, leases) = ComposeLeased(() => ComposeArguments(arguments, warehouse, connection));
         CheckComposedIds(leases, options?.SenderParity);
 
-        items.Add(composed);
-        items.Add(LeasesItem(leases, warehouse, connection));
+        items.AddItem(composed);
+        items.AddItem(LeasesItem(leases, warehouse, connection));
 
-        var value = ListTdu(items).Composed;
-        ParserGuard.EnsureRemotePacketSize(connection, (ulong)value.LongLength);
-        return new ComposedLeases(value, leases);
+        var value = Tdu.Of(TduIdentifier.List, null, items, null);
+        ParserGuard.EnsureRemotePacketSize(connection, (ulong)value.Length);
+        return (value, leases);
     }
 
     /// <summary>
@@ -1014,6 +994,16 @@ public static class Leases
     /// <c>Completed</c>), or holds one where a head may not be.</exception>
     public static ComposedLeases ComposeLeasedReply(object result, CallComposeOptions? options = null)
     {
+        var (value, leases) = ComposeLeasedValue(result, options);
+        return new ComposedLeases(value.ToArray(), leases);
+    }
+
+    /// <summary>The whole packet of a <c>Leased</c> reply, its value written once into it.</summary>
+    internal static byte[] ComposeLeasedPacket(byte header, uint callbackId, object result, CallComposeOptions options)
+        => Codec.ToPacket(header, callbackId, ComposeLeasedValue(result, options).Value);
+
+    static (Tdu Value, uint[] Leases) ComposeLeasedValue(object result, CallComposeOptions? options)
+    {
         var warehouse = WarehouseOf(options);
         var connection = options?.Connection;
 
@@ -1024,9 +1014,13 @@ public static class Leases
 
         CheckComposedIds(leases, options?.SenderParity);
 
-        var value = ListTdu(new[] { tdu, LeasesItem(leases, warehouse, connection) }).Composed;
-        ParserGuard.EnsureRemotePacketSize(connection, (ulong)value.LongLength);
-        return new ComposedLeases(value, leases);
+        var items = new TduBuffer();
+        items.AddItem(tdu);
+        items.AddItem(LeasesItem(leases, warehouse, connection));
+
+        var value = Tdu.Of(TduIdentifier.List, null, items, null);
+        ParserGuard.EnsureRemotePacketSize(connection, (ulong)value.Length);
+        return (value, leases);
     }
 
     // ---- which tensors are leased ----------------------------------------------------------

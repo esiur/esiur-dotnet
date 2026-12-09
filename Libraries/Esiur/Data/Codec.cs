@@ -23,6 +23,7 @@ SOFTWARE.
 */
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using Esiur.Core;
 using Esiur.Resource;
@@ -465,6 +466,23 @@ public static class Codec
 
     public delegate Tdu Composer(object value, Warehouse warehouse, EpConnection connection);
 
+    /// <summary>
+    /// A composer whose Tdu may be deferred, the elements of its tensors not yet copied. What
+    /// <see cref="Composers"/> holds is <see cref="ComposeSettled"/>, whose Tdu holds its bytes:
+    /// a composer of the application may call it.
+    /// </summary>
+    sealed class DeferringComposer
+    {
+        internal readonly Composer Compose;
+
+        internal DeferringComposer(Composer compose) => Compose = compose;
+
+        internal Tdu ComposeSettled(object value, Warehouse warehouse, EpConnection connection)
+            => Compose(value, warehouse, connection).Settled();
+    }
+
+    static Composer Settled(Composer compose) => new DeferringComposer(compose).ComposeSettled;
+
     public static Dictionary<Type, Composer> Composers = new Dictionary<Type, Composer>()
     {
         // Fixed
@@ -505,28 +523,28 @@ public static class Codec
         [typeof(ResourceLink)] = DataSerializer.ResourceLinkComposer,
         [typeof(Uuid)] = DataSerializer.UUIDComposer,
         // Special
-        [typeof(object[])] = DataSerializer.ListComposer,
-        [typeof(List<object>)] = DataSerializer.ListComposer,
-        [typeof(VarList<object>)] = DataSerializer.ListComposer,
-        [typeof(IResource[])] = DataSerializer.ResourceListComposer,
-        [typeof(IResource?[])] = DataSerializer.ResourceListComposer,
-        [typeof(List<IResource>)] = DataSerializer.ResourceListComposer,
-        [typeof(List<IResource?>)] = DataSerializer.ResourceListComposer,
-        [typeof(VarList<IResource>)] = DataSerializer.ResourceListComposer,
-        [typeof(VarList<IResource?>)] = DataSerializer.ResourceListComposer,
-        [typeof(IRecord[])] = DataSerializer.RecordListComposer,
-        [typeof(IRecord?[])] = DataSerializer.RecordListComposer,
-        [typeof(List<IRecord>)] = DataSerializer.RecordListComposer,
-        [typeof(List<IRecord?>)] = DataSerializer.RecordListComposer,
-        [typeof(VarList<IRecord>)] = DataSerializer.RecordListComposer,
-        [typeof(VarList<IRecord?>)] = DataSerializer.RecordListComposer,
-        [typeof(Map<object, object>)] = DataSerializer.MapComposer,
-        [typeof(Map<object?, object>)] = DataSerializer.MapComposer,
-        [typeof(Map<object, object?>)] = DataSerializer.MapComposer,
-        [typeof(Map<object?, object?>)] = DataSerializer.MapComposer,
-        [typeof(PropertyValue[])] = DataSerializer.PropertyValueArrayComposer,
+        [typeof(object[])] = Settled(DataSerializer.ComposeList),
+        [typeof(List<object>)] = Settled(DataSerializer.ComposeList),
+        [typeof(VarList<object>)] = Settled(DataSerializer.ComposeList),
+        [typeof(IResource[])] = Settled(DataSerializer.ComposeResourceList),
+        [typeof(IResource?[])] = Settled(DataSerializer.ComposeResourceList),
+        [typeof(List<IResource>)] = Settled(DataSerializer.ComposeResourceList),
+        [typeof(List<IResource?>)] = Settled(DataSerializer.ComposeResourceList),
+        [typeof(VarList<IResource>)] = Settled(DataSerializer.ComposeResourceList),
+        [typeof(VarList<IResource?>)] = Settled(DataSerializer.ComposeResourceList),
+        [typeof(IRecord[])] = Settled(DataSerializer.ComposeRecordList),
+        [typeof(IRecord?[])] = Settled(DataSerializer.ComposeRecordList),
+        [typeof(List<IRecord>)] = Settled(DataSerializer.ComposeRecordList),
+        [typeof(List<IRecord?>)] = Settled(DataSerializer.ComposeRecordList),
+        [typeof(VarList<IRecord>)] = Settled(DataSerializer.ComposeRecordList),
+        [typeof(VarList<IRecord?>)] = Settled(DataSerializer.ComposeRecordList),
+        [typeof(Map<object, object>)] = Settled(DataSerializer.ComposeMap),
+        [typeof(Map<object?, object>)] = Settled(DataSerializer.ComposeMap),
+        [typeof(Map<object, object?>)] = Settled(DataSerializer.ComposeMap),
+        [typeof(Map<object?, object?>)] = Settled(DataSerializer.ComposeMap),
+        [typeof(PropertyValue[])] = Settled(DataSerializer.ComposePropertyValueArray),
         // Sparse property delta for the reattach reply (index -> value/age/date).
-        [typeof(Map<ushort, PropertyValue>)] = DataSerializer.PropertyValueMapComposer
+        [typeof(Map<ushort, PropertyValue>)] = Settled(DataSerializer.ComposePropertyValueMap)
         // Typed
         // [typeof(bool[])] = (value, con) => DataSerializer.TypedListComposer((IEnumerable)value, typeof(bool), con),
         // [typeof(bool?[])] = (value, con) => (TransmissionDataUnitIdentifier.TypedList, new byte[] { (byte)value }),
@@ -570,7 +588,7 @@ public static class Codec
             var genericType = type.GetGenericTypeDefinition();
             if (genericType == typeof(PropertyContext<>))
             {
-                valueOrSource = ((IPropertyContext)valueOrSource).GetValue(connection);
+                return ComposeProduced(((IPropertyContext)valueOrSource).GetValue(connection), warehouse, connection);
             }
             else if (genericType == typeof(Func<>))
             {
@@ -584,26 +602,39 @@ public static class Codec
         }
 
         if (valueOrSource is IUserType)
-            valueOrSource = ((IUserType)valueOrSource).Get();
+            return ComposeProduced(valueOrSource, warehouse, connection);
 
-        if (valueOrSource == null)
+        return ComposePlain(valueOrSource, type, warehouse, connection);
+    }
+
+    /// <summary>
+    /// Composes a value that code gave when asked. It may be a buffer used again for the next one,
+    /// so the elements of its tensors are copied at once.
+    /// </summary>
+    static Tdu ComposeProduced(object value, Warehouse warehouse, EpConnection connection)
+    {
+        if (value is IUserType userType)
+            value = userType.Get();
+
+        if (value == null)
             return new Tdu(TduIdentifier.Null, null, 0, null, null);
 
+        return ComposePlain(value, value.GetType(), warehouse, connection).Settled();
+    }
 
-        type = valueOrSource.GetType();
-
-
+    static Tdu ComposePlain(object valueOrSource, Type type, Warehouse warehouse, EpConnection connection)
+    {
         if (valueOrSource is Tru)
         {
             return DataSerializer.TruComposer(valueOrSource, warehouse, connection);
         }
         else if (valueOrSource is Tensor)
         {
-            return DataSerializer.TensorComposer(valueOrSource, warehouse, connection);
+            return DataSerializer.ComposeTensor((Tensor)valueOrSource, connection);
         }
         else if (valueOrSource is RaggedTensor)
         {
-            return DataSerializer.RaggedComposer(valueOrSource, warehouse, connection);
+            return DataSerializer.ComposeRagged((RaggedTensor)valueOrSource, connection);
         }
         else if (valueOrSource is TensorHead tensorHead)
         {
@@ -617,15 +648,18 @@ public static class Codec
         {
             // T[,] and T[,,] travel as tensors. The elements are copied once on the way; a
             // member that is sent often is better declared as Tensor<T>.
-            return DataSerializer.TensorComposer(Tensor.FromArray((Array)valueOrSource), warehouse, connection);
+            return DataSerializer.ComposeTensor(Tensor.FromArray((Array)valueOrSource), connection);
         }
         else if (valueOrSource is Types.TypeDefInfo)
         {
             return DataSerializer.TypeDefComposer(valueOrSource, warehouse, connection);
         }
-        else if (Composers.ContainsKey(type))
+        else if (Composers.TryGetValue(type, out var composer))
         {
-            return Composers[type](valueOrSource, warehouse, connection);
+            // The containers of this library go into the value around them unwritten.
+            return composer.Target is DeferringComposer container
+                ? container.Compose(valueOrSource, warehouse, connection)
+                : composer(valueOrSource, warehouse, connection);
         }
         else
         {
@@ -635,11 +669,11 @@ public static class Codec
             }
             else if (Codec.ImplementsInterface(type, typeof(IRecord)))
             {
-                return DataSerializer.RecordComposer(valueOrSource, warehouse, connection);
+                return DataSerializer.ComposeRecord(valueOrSource, warehouse, connection);
             }
             else if (valueOrSource is IndexedStructure)
             {
-                return DataSerializer.StructureComposer(valueOrSource, warehouse, connection);
+                return DataSerializer.ComposeStructure(valueOrSource, warehouse, connection);
             }
             else if (type.IsGenericType)
             {
@@ -651,21 +685,21 @@ public static class Codec
                     var args = type.GetGenericArguments();
                     //if (Composers.ContainsKey(args[0]))
                     //{
-                    return DataSerializer.TypedListComposer((IEnumerable)valueOrSource, args[0], warehouse, connection);
+                    return DataSerializer.ComposeTypedList((IEnumerable)valueOrSource, args[0], warehouse, connection);
                     //}
                 }
                 else if (genericType == typeof(Map<,>))
                 {
                     var args = type.GetGenericArguments();
 
-                    return DataSerializer.TypedMapComposer(valueOrSource, args[0], args[1], warehouse, connection);
+                    return DataSerializer.ComposeTypedMap(valueOrSource, args[0], args[1], warehouse, connection);
 
                 }
                 else if (genericType == typeof(Dictionary<,>))
                 {
                     var args = type.GetGenericArguments();
 
-                    return DataSerializer.TypedDictionaryComposer(valueOrSource, args[0], args[1], warehouse, connection);
+                    return DataSerializer.ComposeTypedDictionary(valueOrSource, args[0], args[1], warehouse, connection);
 
                 }
 
@@ -677,7 +711,7 @@ public static class Codec
                       || genericType == typeof(ValueTuple<,,,,,,>)
                   )
                 {
-                    return DataSerializer.TupleComposer(valueOrSource, warehouse, connection);
+                    return DataSerializer.ComposeTuple(valueOrSource, warehouse, connection);
                 }
             }
             else if (type.IsArray)
@@ -686,7 +720,7 @@ public static class Codec
 
                 //if (Composers.ContainsKey(elementType))
                 //{
-                return DataSerializer.TypedListComposer((IEnumerable)valueOrSource, elementType, warehouse, connection);
+                return DataSerializer.ComposeTypedList((IEnumerable)valueOrSource, elementType, warehouse, connection);
 
                 //}
             }
@@ -719,8 +753,32 @@ public static class Codec
     public static byte[] Compose(object valueOrSource, Warehouse warehouse, EpConnection connection)
     {
         var tdu = ComposeInternal(valueOrSource, warehouse, connection);
-        ParserGuard.EnsureRemotePacketSize(connection, (ulong)tdu.Composed.LongLength);
-        return tdu.Composed;
+        // Refused before anything of its size is allocated.
+        ParserGuard.EnsureRemotePacketSize(connection, (ulong)tdu.Length);
+        return tdu.ToArray();
+    }
+
+    /// <summary>
+    /// A packet: its header, the callback id of a request or a reply, and a value as
+    /// <see cref="Compose"/> gives it, written once into the packet.
+    /// </summary>
+    internal static byte[] ComposePacket(byte header, uint? callbackId, object value, Warehouse warehouse, EpConnection connection)
+    {
+        var tdu = ComposeInternal(value, warehouse, connection);
+        ParserGuard.EnsureRemotePacketSize(connection, (ulong)tdu.Length);
+        return ToPacket(header, callbackId, tdu);
+    }
+
+    /// <summary>A packet around a composed value.</summary>
+    internal static byte[] ToPacket(byte header, uint? callbackId, in Tdu value)
+    {
+        var packet = value.ToArray(callbackId.HasValue ? 5 : 1);
+        packet[0] = header;
+
+        if (callbackId.HasValue)
+            BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(1), callbackId.Value);
+
+        return packet;
     }
 
     /// <summary>

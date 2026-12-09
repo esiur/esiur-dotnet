@@ -453,6 +453,9 @@ public class TensorLeaseIntegrationTests
         unsent.Value = 0;
         await Await(first);
         await Await(second);
+
+        // A reply can be awaited before its callbacks have run.
+        await WaitUntil(() => { lock (order) return order.Count == 2; }, "both callbacks");
         Assert.Equal(new[] { 1, 2 }, order);
     }
 

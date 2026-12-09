@@ -16,7 +16,32 @@ public struct Tdu
     public TduClass Class;
     //public ulong ContentLength;
 
-    public byte[] Composed;
+    // The whole TDU; while the content is deferred, the metadata alone.
+    byte[] composed;
+
+    // Content not written yet (TduContent), or null.
+    object? content;
+
+    /// <summary>
+    /// The bytes of the TDU. One that holds a large tensor is written when this is first read:
+    /// the composers hand it on unread, so that its elements are copied once, into the buffer
+    /// of the outermost value (<see cref="TduBuffer"/>).
+    /// </summary>
+    public byte[] Composed
+    {
+        get
+        {
+            if (content != null)
+                Settle();
+
+            return composed;
+        }
+        set
+        {
+            composed = value;
+            content = null;
+        }
+    }
     //public uint Offset;
 
     public Tru Metadata;
@@ -65,10 +90,141 @@ public struct Tdu
 
     }
 
+    /// <summary>The most bytes one array holds.</summary>
+    internal const int MaximumLength = 0x7FFFFFC7;
+
+    internal static Exception TooLarge()
+        => new ArgumentOutOfRangeException("value", "The value is too large for one TDU.");
+
+    /// <summary>Whether the content is still to be written.</summary>
+    internal readonly bool IsDeferred => content != null;
+
+    /// <summary>The content still to be written (<see cref="TduContent"/>), or null.</summary>
+    internal readonly object? Content => content;
+
+    /// <summary>The whole TDU; of a deferred one its metadata alone, which precedes its content.</summary>
+    internal readonly byte[] Prefix => composed;
+
+    /// <summary>Bytes of <see cref="Composed"/>, known without writing it.</summary>
+    internal readonly long Length
+        => content == null ? composed.LongLength : ContentOffset + TduContent.LengthOf(content);
+
+    /// <summary>
+    /// A TDU whose content (<see cref="TduContent"/>) is written later: with the value around it,
+    /// or when <see cref="Composed"/> is read.
+    /// </summary>
+    internal static Tdu Defer(TduIdentifier identifier, Tru? metadata, object content, EpConnection? connection)
+    {
+        var metadataData = ComposeMetadata(identifier, metadata, connection);
+        var contentLength = TduContent.LengthOf(content);
+        var offset = HeaderSize((ulong)(metadataData.Length + contentLength)) + metadataData.Length;
+
+        if (offset + contentLength > MaximumLength)
+            throw TooLarge();
+
+        return new Tdu
+        {
+            Identifier = identifier,
+            Class = (TduClass)((byte)identifier >> 6),
+            Metadata = metadata!,
+            composed = metadataData,
+            content = content,
+            ContentOffset = (uint)offset,
+        };
+    }
+
+    /// <summary>
+    /// The TDU of a container of <paramref name="items"/>: written at once, with one copy, unless
+    /// it holds content that is still to be written.
+    /// </summary>
+    internal static Tdu Of(TduIdentifier identifier, Tru? metadata, TduBuffer items, EpConnection? connection)
+    {
+        if (items.HasDeferred)
+            return Defer(identifier, metadata, items, connection);
+
+        var metadataData = ComposeMetadata(identifier, metadata, connection);
+        var length = metadataData.Length + items.Length;
+        var header = HeaderSize((ulong)length);
+
+        if (header + length > MaximumLength)
+            throw TooLarge();
+
+        var composed = new byte[header + (int)length];
+        WriteHeader(composed, 0, identifier, (ulong)length);
+        metadataData.CopyTo(composed, header);
+        items.Written.CopyTo(composed.AsSpan(header + metadataData.Length));
+
+        return new Tdu
+        {
+            Identifier = identifier,
+            Class = (TduClass)((byte)identifier >> 6),
+            Metadata = metadata!,
+            composed = composed,
+            ContentOffset = length == 0 ? 0 : (uint)(header + metadataData.Length),
+        };
+    }
+
+    static byte[] ComposeMetadata(TduIdentifier identifier, Tru? metadata, EpConnection? connection)
+    {
+        if (identifier != TduIdentifier.Typed)
+            return Array.Empty<byte>();
+
+        if (metadata == null)
+            throw new Exception("Metadata must be provided for types.");
+
+        ParserGuard.EnsureRemoteTypeMetadataDepth(connection, metadata);
+        return metadata.Compose(connection);
+    }
+
+    void Settle()
+    {
+        composed = ToArray();
+        content = null;
+    }
+
+    /// <summary>The same TDU with its content written, so that it refers to no tensor.</summary>
+    internal readonly Tdu Settled()
+    {
+        var tdu = this;
+
+        if (tdu.content != null)
+            tdu.Settle();
+
+        return tdu;
+    }
+
+    /// <summary>
+    /// The bytes of the TDU after <paramref name="room"/> bytes the caller fills. Without room and
+    /// without deferred content it is the array of <see cref="Composed"/> itself.
+    /// </summary>
+    internal readonly byte[] ToArray(int room = 0)
+    {
+        if (content == null && room == 0)
+            return composed;
+
+        if (room + Length > MaximumLength)
+            throw TooLarge();
+
+        var rt = new byte[room + (int)Length];
+
+        if (content == null)
+        {
+            Buffer.BlockCopy(composed, 0, rt, room, composed.Length);
+            return rt;
+        }
+
+        var contentLength = TduContent.LengthOf(content);
+        var position = room + WriteHeader(rt, room, Identifier, (ulong)(composed.Length + contentLength));
+        Buffer.BlockCopy(composed, 0, rt, position, composed.Length);
+        TduContent.Write(content, rt.AsSpan(position + composed.Length));
+
+        return rt;
+    }
+
     public Tdu(TduIdentifier identifier)
     {
         Identifier = identifier;
-        Composed = new byte[0];
+        composed = new byte[0];
     }
 
     public Tdu(TduIdentifier identifier,
@@ -83,9 +239,9 @@ public struct Tdu
         if (Class == TduClass.Fixed)
         {
             if (length == 0)
-                Composed = new byte[1] { (byte)identifier };
+                composed = new byte[1] { (byte)identifier };
             else
-                Composed = DC.Combine(new byte[] { (byte)Identifier }, 0, 1, data, 0, (uint)length);
+                composed = DC.Combine(new byte[] { (byte)Identifier }, 0, 1, data, 0, (uint)length);
         }
         else if (Class == TduClass.Dynamic
             || Class == TduClass.Extension
@@ -94,88 +250,88 @@ public struct Tdu
 
             if (length == 0)
             {
-                Composed = new byte[1] { (byte)Identifier };
+                composed = new byte[1] { (byte)Identifier };
             }
             else if (length <= 0xFF)
             {
-                Composed = new byte[2 + length];
-                Composed[0] = (byte)((byte)Identifier | 0x8);
-                Composed[1] = (byte)length;
+                composed = new byte[2 + length];
+                composed[0] = (byte)((byte)Identifier | 0x8);
+                composed[1] = (byte)length;
                 ContentOffset = 2;
-                Buffer.BlockCopy(data, 0, Composed, 2, (int)length);
+                Buffer.BlockCopy(data, 0, composed, 2, (int)length);
             }
             else if (length <= 0xFF_FF)
             {
-                Composed = new byte[3 + length];
-                Composed[0] = (byte)((byte)Identifier | 0x10);
-                Composed[1] = (byte)((length >> 8) & 0xFF);
-                Composed[2] = (byte)(length & 0xFF);
+                composed = new byte[3 + length];
+                composed[0] = (byte)((byte)Identifier | 0x10);
+                composed[1] = (byte)((length >> 8) & 0xFF);
+                composed[2] = (byte)(length & 0xFF);
                 ContentOffset = 3;
 
-                Buffer.BlockCopy(data, 0, Composed, 3, (int)length);
+                Buffer.BlockCopy(data, 0, composed, 3, (int)length);
             }
             else if (length <= 0xFF_FF_FF)
             {
-                Composed = new byte[4 + length];
-                Composed[0] = (byte)((byte)Identifier | 0x18);
-                Composed[1] = (byte)((length >> 16) & 0xFF);
-                Composed[2] = (byte)((length >> 8) & 0xFF);
-                Composed[3] = (byte)(length & 0xFF);
+                composed = new byte[4 + length];
+                composed[0] = (byte)((byte)Identifier | 0x18);
+                composed[1] = (byte)((length >> 16) & 0xFF);
+                composed[2] = (byte)((length >> 8) & 0xFF);
+                composed[3] = (byte)(length & 0xFF);
                 ContentOffset = 4;
 
-                Buffer.BlockCopy(data, 0, Composed, 4, (int)length);
+                Buffer.BlockCopy(data, 0, composed, 4, (int)length);
             }
             else if (length <= 0xFF_FF_FF_FF)
             {
-                Composed = new byte[5 + length];
-                Composed[0] = (byte)((byte)Identifier | 0x20);
-                Composed[1] = (byte)((length >> 24) & 0xFF);
-                Composed[2] = (byte)((length >> 16) & 0xFF);
-                Composed[3] = (byte)((length >> 8) & 0xFF);
-                Composed[4] = (byte)(length & 0xFF);
+                composed = new byte[5 + length];
+                composed[0] = (byte)((byte)Identifier | 0x20);
+                composed[1] = (byte)((length >> 24) & 0xFF);
+                composed[2] = (byte)((length >> 16) & 0xFF);
+                composed[3] = (byte)((length >> 8) & 0xFF);
+                composed[4] = (byte)(length & 0xFF);
                 ContentOffset = 5;
 
-                Buffer.BlockCopy(data, 0, Composed, 5, (int)length);
+                Buffer.BlockCopy(data, 0, composed, 5, (int)length);
             }
             else if (length <= 0xFF_FF_FF_FF_FF)
             {
-                Composed = new byte[6 + length];
-                Composed[0] = (byte)((byte)Identifier | 0x28);
-                Composed[1] = (byte)((length >> 32) & 0xFF);
-                Composed[2] = (byte)((length >> 24) & 0xFF);
-                Composed[3] = (byte)((length >> 16) & 0xFF);
-                Composed[4] = (byte)((length >> 8) & 0xFF);
-                Composed[5] = (byte)(length & 0xFF);
+                composed = new byte[6 + length];
+                composed[0] = (byte)((byte)Identifier | 0x28);
+                composed[1] = (byte)((length >> 32) & 0xFF);
+                composed[2] = (byte)((length >> 24) & 0xFF);
+                composed[3] = (byte)((length >> 16) & 0xFF);
+                composed[4] = (byte)((length >> 8) & 0xFF);
+                composed[5] = (byte)(length & 0xFF);
                 ContentOffset = 6;
 
-                Buffer.BlockCopy(data, 0, Composed, 6, (int)length);
+                Buffer.BlockCopy(data, 0, composed, 6, (int)length);
             }
             else if (length <= 0xFF_FF_FF_FF_FF_FF)
             {
-                Composed = new byte[7 + length];
-                Composed[0] = (byte)((byte)Identifier | 0x30);
-                Composed[1] = (byte)((length >> 40) & 0xFF);
-                Composed[2] = (byte)((length >> 32) & 0xFF);
-                Composed[3] = (byte)((length >> 24) & 0xFF);
-                Composed[4] = (byte)((length >> 16) & 0xFF);
-                Composed[5] = (byte)((length >> 8) & 0xFF);
-                Composed[6] = (byte)(length & 0xFF);
+                composed = new byte[7 + length];
+                composed[0] = (byte)((byte)Identifier | 0x30);
+                composed[1] = (byte)((length >> 40) & 0xFF);
+                composed[2] = (byte)((length >> 32) & 0xFF);
+                composed[3] = (byte)((length >> 24) & 0xFF);
+                composed[4] = (byte)((length >> 16) & 0xFF);
+                composed[5] = (byte)((length >> 8) & 0xFF);
+                composed[6] = (byte)(length & 0xFF);
                 ContentOffset = 7;
-                Buffer.BlockCopy(data, 0, Composed, 7, (int)length);
+                Buffer.BlockCopy(data, 0, composed, 7, (int)length);
             }
             else //if (len <= 0xFF_FF_FF_FF_FF_FF_FF)
             {
-                Composed = new byte[8 + length];
-                Composed[0] = (byte)((byte)Identifier | 0x38);
-                Composed[1] = (byte)((length >> 48) & 0xFF);
-                Composed[2] = (byte)((length >> 40) & 0xFF);
-                Composed[3] = (byte)((length >> 32) & 0xFF);
-                Composed[4] = (byte)((length >> 24) & 0xFF);
-                Composed[5] = (byte)((length >> 16) & 0xFF);
-                Composed[6] = (byte)((length >> 8) & 0xFF);
-                Composed[7] = (byte)(length & 0xFF);
+                composed = new byte[8 + length];
+                composed[0] = (byte)((byte)Identifier | 0x38);
+                composed[1] = (byte)((length >> 48) & 0xFF);
+                composed[2] = (byte)((length >> 40) & 0xFF);
+                composed[3] = (byte)((length >> 32) & 0xFF);
+                composed[4] = (byte)((length >> 24) & 0xFF);
+                composed[5] = (byte)((length >> 16) & 0xFF);
+                composed[6] = (byte)((length >> 8) & 0xFF);
+                composed[7] = (byte)(length & 0xFF);
                 ContentOffset = 8;
-                Buffer.BlockCopy(data, 0, Composed, 8, (int)length);
+                Buffer.BlockCopy(data, 0, composed, 8, (int)length);
             }
         }
         else if (Class == TduClass.Typed)
@@ -191,96 +347,96 @@ public struct Tdu
 
             if (len <= 0xFF)
             {
-                Composed = new byte[2 + len];
-                Composed[0] = (byte)((byte)Identifier | 0x8);
-                Composed[1] = (byte)len;
+                composed = new byte[2 + len];
+                composed[0] = (byte)((byte)Identifier | 0x8);
+                composed[1] = (byte)len;
                 ContentOffset = (uint)metadataData.Length + (uint)2;
 
-                Buffer.BlockCopy(metadataData, 0, Composed, 2, metadataData.Length);
-                Buffer.BlockCopy(data, 0, Composed, 2 + metadataData.Length, (int)length);
+                Buffer.BlockCopy(metadataData, 0, composed, 2, metadataData.Length);
+                Buffer.BlockCopy(data, 0, composed, 2 + metadataData.Length, (int)length);
             }
             else if (len <= 0xFF_FF)
             {
-                Composed = new byte[3 + len];
-                Composed[0] = (byte)((byte)identifier | 0x10);
-                Composed[1] = (byte)((len >> 8) & 0xFF);
-                Composed[2] = (byte)(len & 0xFF);
+                composed = new byte[3 + len];
+                composed[0] = (byte)((byte)identifier | 0x10);
+                composed[1] = (byte)((len >> 8) & 0xFF);
+                composed[2] = (byte)(len & 0xFF);
                 ContentOffset = (uint)metadataData.Length + (uint)3;
 
-                Buffer.BlockCopy(metadataData, 0, Composed, 3, metadataData.Length);
-                Buffer.BlockCopy(data, 0, Composed, 3 + metadataData.Length, (int)length);
+                Buffer.BlockCopy(metadataData, 0, composed, 3, metadataData.Length);
+                Buffer.BlockCopy(data, 0, composed, 3 + metadataData.Length, (int)length);
             }
             else if (len <= 0xFF_FF_FF)
             {
-                Composed = new byte[4 + len];
-                Composed[0] = (byte)((byte)identifier | 0x18);
-                Composed[1] = (byte)((len >> 16) & 0xFF);
-                Composed[2] = (byte)((len >> 8) & 0xFF);
-                Composed[3] = (byte)(len & 0xFF);
+                composed = new byte[4 + len];
+                composed[0] = (byte)((byte)identifier | 0x18);
+                composed[1] = (byte)((len >> 16) & 0xFF);
+                composed[2] = (byte)((len >> 8) & 0xFF);
+                composed[3] = (byte)(len & 0xFF);
                 ContentOffset = (uint)metadataData.Length + (uint)4;
 
-                Buffer.BlockCopy(metadataData, 0, Composed, 4, metadataData.Length);
-                Buffer.BlockCopy(data, 0, Composed, 4 + metadataData.Length, (int)length);
+                Buffer.BlockCopy(metadataData, 0, composed, 4, metadataData.Length);
+                Buffer.BlockCopy(data, 0, composed, 4 + metadataData.Length, (int)length);
 
             }
             else if (len <= 0xFF_FF_FF_FF)
             {
-                Composed = new byte[5 + len];
-                Composed[0] = (byte)((byte)identifier | 0x20);
-                Composed[1] = (byte)((len >> 24) & 0xFF);
-                Composed[2] = (byte)((len >> 16) & 0xFF);
-                Composed[3] = (byte)((len >> 8) & 0xFF);
-                Composed[4] = (byte)(len & 0xFF);
+                composed = new byte[5 + len];
+                composed[0] = (byte)((byte)identifier | 0x20);
+                composed[1] = (byte)((len >> 24) & 0xFF);
+                composed[2] = (byte)((len >> 16) & 0xFF);
+                composed[3] = (byte)((len >> 8) & 0xFF);
+                composed[4] = (byte)(len & 0xFF);
                 ContentOffset = (uint)metadataData.Length + (uint)5;
 
-                Buffer.BlockCopy(metadataData, 0, Composed, 5, metadataData.Length);
-                Buffer.BlockCopy(data, 0, Composed, 5 + metadataData.Length, (int)length);
+                Buffer.BlockCopy(metadataData, 0, composed, 5, metadataData.Length);
+                Buffer.BlockCopy(data, 0, composed, 5 + metadataData.Length, (int)length);
             }
             else if (len <= 0xFF_FF_FF_FF_FF)
             {
-                Composed = new byte[6 + len];
-                Composed[0] = (byte)((byte)identifier | 0x28);
-                Composed[1] = (byte)((len >> 32) & 0xFF);
-                Composed[2] = (byte)((len >> 24) & 0xFF);
-                Composed[3] = (byte)((len >> 16) & 0xFF);
-                Composed[4] = (byte)((len >> 8) & 0xFF);
-                Composed[5] = (byte)(len & 0xFF);
+                composed = new byte[6 + len];
+                composed[0] = (byte)((byte)identifier | 0x28);
+                composed[1] = (byte)((len >> 32) & 0xFF);
+                composed[2] = (byte)((len >> 24) & 0xFF);
+                composed[3] = (byte)((len >> 16) & 0xFF);
+                composed[4] = (byte)((len >> 8) & 0xFF);
+                composed[5] = (byte)(len & 0xFF);
                 ContentOffset = (uint)metadataData.Length + (uint)6;
 
-                Buffer.BlockCopy(metadataData, 0, Composed, 6, metadataData.Length);
-                Buffer.BlockCopy(data, 0, Composed, 6 + metadataData.Length, (int)length);
+                Buffer.BlockCopy(metadataData, 0, composed, 6, metadataData.Length);
+                Buffer.BlockCopy(data, 0, composed, 6 + metadataData.Length, (int)length);
             }
             else if (len <= 0xFF_FF_FF_FF_FF_FF)
             {
-                Composed = new byte[7 + len];
-                Composed[0] = (byte)((byte)identifier | 0x30);
-                Composed[1] = (byte)((len >> 40) & 0xFF);
-                Composed[2] = (byte)((len >> 32) & 0xFF);
-                Composed[3] = (byte)((len >> 24) & 0xFF);
-                Composed[4] = (byte)((len >> 16) & 0xFF);
-                Composed[5] = (byte)((len >> 8) & 0xFF);
-                Composed[6] = (byte)(len & 0xFF);
+                composed = new byte[7 + len];
+                composed[0] = (byte)((byte)identifier | 0x30);
+                composed[1] = (byte)((len >> 40) & 0xFF);
+                composed[2] = (byte)((len >> 32) & 0xFF);
+                composed[3] = (byte)((len >> 24) & 0xFF);
+                composed[4] = (byte)((len >> 16) & 0xFF);
+                composed[5] = (byte)((len >> 8) & 0xFF);
+                composed[6] = (byte)(len & 0xFF);
                 ContentOffset = (uint)metadataData.Length + (uint)7;
 
-                Buffer.BlockCopy(metadataData, 0, Composed, 7, metadataData.Length);
-                Buffer.BlockCopy(data, 0, Composed, 7 + metadataData.Length, (int)length);
+                Buffer.BlockCopy(metadataData, 0, composed, 7, metadataData.Length);
+                Buffer.BlockCopy(data, 0, composed, 7 + metadataData.Length, (int)length);
             }
             else //if (len <= 0xFF_FF_FF_FF_FF_FF_FF)
             {
-                Composed = new byte[8 + len];
-                Composed[0] = (byte)((byte)identifier | 0x38);
-                Composed[1] = (byte)((len >> 48) & 0xFF);
-                Composed[2] = (byte)((len >> 40) & 0xFF);
-                Composed[3] = (byte)((len >> 32) & 0xFF);
-                Composed[4] = (byte)((len >> 24) & 0xFF);
-                Composed[5] = (byte)((len >> 16) & 0xFF);
-                Composed[6] = (byte)((len >> 8) & 0xFF);
-                Composed[7] = (byte)(len & 0xFF);
+                composed = new byte[8 + len];
+                composed[0] = (byte)((byte)identifier | 0x38);
+                composed[1] = (byte)((len >> 48) & 0xFF);
+                composed[2] = (byte)((len >> 40) & 0xFF);
+                composed[3] = (byte)((len >> 32) & 0xFF);
+                composed[4] = (byte)((len >> 24) & 0xFF);
+                composed[5] = (byte)((len >> 16) & 0xFF);
+                composed[6] = (byte)((len >> 8) & 0xFF);
+                composed[7] = (byte)(len & 0xFF);
 
                 ContentOffset = (uint)metadataData.Length + (uint)8;
 
-                Buffer.BlockCopy(metadataData, 0, Composed, 8, metadataData.Length);
-                Buffer.BlockCopy(data, 0, Composed, 8 + metadataData.Length, (int)length);
+                Buffer.BlockCopy(metadataData, 0, composed, 8, metadataData.Length);
+                Buffer.BlockCopy(data, 0, composed, 8 + metadataData.Length, (int)length);
             }
         }
 
@@ -308,7 +464,7 @@ public struct Tdu
         while (lengthBytes < 7 && (length >> (8 * lengthBytes)) != 0)
             lengthBytes++;
 
-        if ((ulong)(1 + lengthBytes) + length > int.MaxValue)
+        if ((ulong)(1 + lengthBytes) + length > MaximumLength)
             throw new ArgumentOutOfRangeException(nameof(contentLength), "The value is too large for one TDU.");
 
         var composed = new byte[1 + lengthBytes + (int)length];
@@ -360,7 +516,7 @@ public struct Tdu
         return size;
     }
 
-    public bool MatchType(Tdu with)
+    public readonly bool MatchType(Tdu with)
     {
         if (Identifier != with.Identifier)
             return false;

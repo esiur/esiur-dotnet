@@ -22,6 +22,29 @@ public class PropertyDef : MemberDef
 
     public Tru ValueType { get; set; }
 
+    bool? storesValue;
+
+    /// <summary>
+    /// Whether reading the property gives a value the object holds, and not one its getter makes:
+    /// an automatic property, or one of a built-in record, that no derived type overrides.
+    /// </summary>
+    internal bool StoresValue => storesValue ??= GetterStores(PropertyInfo);
+
+    static bool GetterStores(PropertyInfo property)
+    {
+        var getter = property?.GetGetMethod(true);
+        var type = property?.DeclaringType;
+
+        if (getter == null || type == null)
+            return false;
+
+        // Reading it runs the getter of the object's own type, which may be another one.
+        if (getter.IsVirtual && !getter.IsFinal && !type.IsSealed)
+            return false;
+
+        return type.Assembly == typeof(PropertyDef).Assembly
+            || getter.IsDefined(typeof(CompilerGeneratedAttribute), false);
+    }
 
     /*
     public bool Serilize

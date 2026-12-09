@@ -433,19 +433,13 @@ partial class EpConnection
         }
         else if (args.Length == 1)
         {
-            var bl = new BinaryList();
-            bl.AddUInt8((byte)(0x60 | (byte)action))
-              .AddUInt32(callbackId)
-              .AddUInt8Array(Codec.Compose(args[0], this.Instance?.Warehouse ?? _serverWarehouse, this));
-            Send(bl.ToArray());
+            Send(Codec.ComposePacket((byte)(0x60 | (byte)action), callbackId, args[0],
+                this.Instance?.Warehouse ?? _serverWarehouse, this));
         }
         else
         {
-            var bl = new BinaryList();
-            bl.AddUInt8((byte)(0x60 | (byte)action))
-              .AddUInt32(callbackId)
-              .AddUInt8Array(Codec.Compose(args, this.Instance?.Warehouse ?? _serverWarehouse, this));
-            Send(bl.ToArray());
+            Send(Codec.ComposePacket((byte)(0x60 | (byte)action), callbackId, args,
+                this.Instance?.Warehouse ?? _serverWarehouse, this));
         }
     }
 
@@ -607,17 +601,13 @@ partial class EpConnection
         }
         else if (args.Length == 1)
         {
-            var bl = new BinaryList();
-            bl.AddUInt8((byte)(0x20 | (byte)action))
-              .AddUInt8Array(Codec.Compose(args[0], this.Instance?.Warehouse ?? _serverWarehouse, this));
-            Send(bl.ToArray());
+            Send(Codec.ComposePacket((byte)(0x20 | (byte)action), null, args[0],
+                this.Instance?.Warehouse ?? _serverWarehouse, this));
         }
         else
         {
-            var bl = new BinaryList();
-            bl.AddUInt8((byte)(0x20 | (byte)action))
-              .AddUInt8Array(Codec.Compose(args, this.Instance?.Warehouse ?? _serverWarehouse, this));
-            Send(bl.ToArray());
+            Send(Codec.ComposePacket((byte)(0x20 | (byte)action), null, args,
+                this.Instance?.Warehouse ?? _serverWarehouse, this));
         }
 
         // Counted once sent: a notification the peer's limits refuse is not, and an event is
@@ -665,19 +655,13 @@ partial class EpConnection
             }
             else if (args.Length == 1)
             {
-                var bl = new BinaryList();
-                bl.AddUInt8((byte)(0xA0 | (byte)action))
-                  .AddUInt32(callbackId)
-                  .AddUInt8Array(Codec.Compose(args[0], this.Instance?.Warehouse ?? _serverWarehouse, this));
-                Send(bl.ToArray());
+                Send(Codec.ComposePacket((byte)(0xA0 | (byte)action), callbackId, args[0],
+                    this.Instance?.Warehouse ?? _serverWarehouse, this));
             }
             else
             {
-                var bl = new BinaryList();
-                bl.AddUInt8((byte)(0xA0 | (byte)action))
-                  .AddUInt32(callbackId)
-                  .AddUInt8Array(Codec.Compose(args, this.Instance?.Warehouse ?? _serverWarehouse, this));
-                Send(bl.ToArray());
+                Send(Codec.ComposePacket((byte)(0xA0 | (byte)action), callbackId, args,
+                    this.Instance?.Warehouse ?? _serverWarehouse, this));
             }
         }
         catch (RemoteParserLimitException ex) when (

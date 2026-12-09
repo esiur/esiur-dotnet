@@ -123,6 +123,12 @@
   descriptor.``, the texts of the other three libraries. The fixture has 1146 entries.
 - **Breaking for 4.0 previews.** An earlier 4.0 preview misreads TRU `0x4A` as a composite and
   fails to parse a type definition or a value that holds a ragged tensor.
+- **Several tensors in one value.** A tensor inside a list, map, dictionary, record or tuple, or
+  passed as one of several arguments, is now copied once, straight into the packet. A record of
+  three tensors composes at the cost of one block copy, four times faster and with a quarter of
+  the memory; three tensor arguments ten times faster. The bytes sent are the same. `Tdu.Composed`
+  is now a property, so code compiled against it has to be rebuilt. `Examples/Infer` is a node and
+  a client for a function that takes three tensors.
 
 ## 4.0.0-preview.1
 

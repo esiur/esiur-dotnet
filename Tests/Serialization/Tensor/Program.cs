@@ -59,6 +59,13 @@ var codecs = new List<FloatCodec>
 
 TensorCodecs.Add(codecs, warehouse);
 
+// "several" alone runs the several-tensors cases.
+if (args.Contains("several"))
+{
+    SeveralBench.Run(warehouse);
+    return;
+}
+
 var workloads = new (string Name, int Count)[]
 {
     ("one embedding, 768", 768),
@@ -115,6 +122,7 @@ foreach (var (name, count) in workloads)
 
 TensorCodecs.RunExtra(warehouse);
 RaggedBench.Run(warehouse);
+SeveralBench.Run(warehouse);
 await RegionBench.RunAsync();
 
 /// <summary>A way to carry a block of Float32 values.</summary>
