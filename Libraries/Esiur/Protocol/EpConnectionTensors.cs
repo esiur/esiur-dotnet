@@ -250,6 +250,13 @@ partial class EpConnection
                     supportsDelay: true))
                 return;
 
+            // A property a client cannot set takes no part of it either.
+            if (pt.ReadOnly)
+            {
+                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ReadOnlyProperty);
+                return;
+            }
+
             if (elements == null)
             {
                 SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,

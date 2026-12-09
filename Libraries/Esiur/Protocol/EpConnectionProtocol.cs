@@ -3910,6 +3910,12 @@ partial class EpConnection
                     supportsDelay: true))
                 return;
 
+            // The definition decides, not the setter: local code may well have one.
+            if (pt.ReadOnly)
+            {
+                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ReadOnlyProperty);
+                return;
+            }
 
             // A tensor that the declared property type does not accept is answered with an
             // execution error naming the property (docs/tensor-type.md, "Shape validation").

@@ -154,6 +154,13 @@
 - **A changed definition keeps tensor state with its property.** When a resource's definition changes
   in place, the heads and loaded tensors of a proxy follow their properties to the new member
   indexes; they used to stay at the old ones. A load in flight when that happens fails.
+- **Security: a peer cannot write a read-only property.** A node took a write to a property marked
+  `[ReadOnly]` or `[Export(PropertyPermission.Read)]` that has a setter, and a region write to the
+  latter. It now answers both with `ReadOnlyProperty` (29), a relay included, after the permission
+  check. A resource property whose setter is less accessible than its getter (`private set`) or is
+  `init` is now read-only too, in its definition as well; export it with
+  `PropertyPermission.ReadWrite` to let peers write it. So is one that an override declares
+  read-only. Local code and stores set these properties as before.
 
 ## 4.0.0-preview.1
 
