@@ -123,6 +123,11 @@
   descriptor.``, the texts of the other three libraries. The fixture has 1146 entries.
 - **Breaking for 4.0 previews.** An earlier 4.0 preview misreads TRU `0x4A` as a composite and
   fails to parse a type definition or a value that holds a ragged tensor.
+- **`EpServer.MapCall` works.** It threw `NullReferenceException` for every handler. It now refuses,
+  with the reason, a server that is not in a warehouse yet and a delegate that is not a single
+  method.
+- A call that is not a stream has one ending reply when the peer's limits refuse a chunk it sends:
+  the `ParserLimitExceeded` error. What the function sends or returns afterwards is dropped.
 
 ## 4.0.0-preview.1
 

@@ -28,6 +28,9 @@ namespace Esiur.Core
         internal IResource Resource { get; private set; }
         internal FunctionDef Function { get; private set; }
 
+        /// <summary>The call the execution serves, or null when it is only a stream's.</summary>
+        internal EpConnection.ServedCall Call { get; set; }
+
         internal volatile bool Ended;
 
         /// <summary>
@@ -52,6 +55,12 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
+            if (StreamMode == StreamMode.None && Call != null)
+            {
+                Connection.SendCallChunk(CallbackId, value, Call);
+                return;
+            }
+
             // An item of a stream that the peer's limits refuse ends the stream: it was answered
             // with ParserLimitExceeded, and the code producing items is stopped here
             // (docs/tensor-arguments.md, "Events and stream items").
@@ -64,6 +73,10 @@ namespace Esiur.Core
             if (Ended)
                 throw new Exception("Execution has ended.");
 
+            // The caller has its ending reply: a chunk the peer's limits refused.
+            if (Call?.IsAnswered == true)
+                return;
+
             Connection.SendProgress(CallbackId, value, max);
         }
 
@@ -71,6 +84,9 @@ namespace Esiur.Core
         {
             if (Ended)
                 throw new Exception("Execution has ended.");
+
+            if (Call?.IsAnswered == true)
+                return;
 
             Connection.SendWarning(CallbackId, level, message);
         }

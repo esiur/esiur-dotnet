@@ -106,6 +106,7 @@ partial class EpConnection
     {
         readonly Action? end;
         int ended;
+        int answered;
 
         internal ServedCall(bool relay, object? session, Action? end)
         {
@@ -124,6 +125,15 @@ partial class EpConnection
         internal readonly object? Session;
 
         internal bool IsEnded => Volatile.Read(ref ended) == 1;
+
+        /// <summary>Whether the ending reply of the call was sent, or is being sent.</summary>
+        internal bool IsAnswered => Volatile.Read(ref answered) == 1;
+
+        /// <summary>
+        /// Takes the right to send the ending reply of the call: true once. The result of a
+        /// function and a chunk the peer's limits refuse both end a call, and it has one end.
+        /// </summary>
+        internal bool TryAnswer() => Interlocked.Exchange(ref answered, 1) == 0;
 
         /// <summary>Ends the argument handles and the admission of the call, after its ending reply. Runs once.</summary>
         internal void End()
@@ -1526,11 +1536,11 @@ partial class EpConnection
     /// <c>Leased</c>, the leases registered before it is queued, and <c>Completed</c> otherwise. A
     /// result lease past this side's bounds is not created, and the answer is Execution
     /// <c>ParserLimitExceeded</c>. The call ends after the reply. A call whose session ended is
-    /// not answered, and nothing of its result is leased.
+    /// not answered, and nothing of its result is leased; nor is one a refused chunk has ended.
     /// </summary>
     void SendCallResult(FunctionDef ft, uint callback, object? result, ServedCall call)
     {
-        if (!Answers(call))
+        if (!Answers(call) || !call.TryAnswer())
         {
             ReleaseForwarded(result, call);
             call.End();
@@ -1711,7 +1721,7 @@ partial class EpConnection
     /// </summary>
     void SendCallFailure(uint callback, Exception exception, ServedCall call)
     {
-        if (!Answers(call))
+        if (!Answers(call) || !call.TryAnswer())
         {
             call.End();
             return;

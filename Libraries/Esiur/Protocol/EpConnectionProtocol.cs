@@ -640,6 +640,13 @@ partial class EpConnection
     /// execution error instead, and the result is false.
     /// </summary>
     bool SendReply(EpPacketReply action, uint callbackId, params object[] args)
+        => SendCallReply(null, action, callbackId, args);
+
+    /// <summary>
+    /// Sends a reply that is not the ending one of <paramref name="call"/>. A value the peer's
+    /// limits refuse ends the call, which is answered with that error unless it was already.
+    /// </summary>
+    bool SendCallReply(ServedCall call, EpPacketReply action, uint callbackId, object[] args)
     {
         if (Instance == null)
             return false;
@@ -685,11 +692,15 @@ partial class EpConnection
             && action != EpPacketReply.ExecutionError
             && action != EpPacketReply.Warning)
         {
+            if (call != null && !call.TryAnswer())
+                return false;
+
             SendError(
                 ErrorType.Exception,
                 callbackId,
                 (ushort)ExceptionCode.ParserLimitExceeded,
                 ex.Message);
+            call?.End();
             return false;
         }
 
@@ -866,6 +877,17 @@ partial class EpConnection
     internal bool SendChunk(uint callbackId, object chunk)
     {
         return SendReply(EpPacketReply.Chunk, callbackId, chunk);
+    }
+
+    /// <summary>
+    /// Sends a chunk of a call that is not a stream. One the peer's limits refuse ends the call
+    /// with Execution <c>ParserLimitExceeded</c>: what the function sends or returns after it is
+    /// dropped, a call having one ending reply.
+    /// </summary>
+    internal void SendCallChunk(uint callbackId, object chunk, ServedCall call)
+    {
+        if (!call.IsAnswered)
+            SendCallReply(call, EpPacketReply.Chunk, callbackId, new[] { chunk });
     }
 
     /// <summary>
@@ -2501,7 +2523,7 @@ partial class EpConnection
     {
         ExecuteRateControlled(callback, managerDelay, () =>
         {
-            var context = new InvocationContext(this, callback);
+            var context = new InvocationContext(this, callback) { Call = served };
             context.BindOperation(resource, function);
             try
             {
@@ -2727,7 +2749,11 @@ partial class EpConnection
 
         object rt;
 
-        context?.BindOperation(target as IResource, ft);
+        if (context != null)
+        {
+            context.BindOperation(target as IResource, ft);
+            context.Call = served;
+        }
 
         try
         {
@@ -2739,7 +2765,10 @@ partial class EpConnection
             msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
 
             served.End();
-            SendError(ErrorType.Exception, callback, code, msg);
+
+            // A chunk the peer refused has answered the call already.
+            if (served.TryAnswer())
+                SendError(ErrorType.Exception, callback, code, msg);
             return;
         }
 
@@ -2890,6 +2919,13 @@ partial class EpConnection
             // The argument leases of a streamed call end with the stream.
             context.WhenEnded(served.End);
 
+            // The function sent a chunk before it returned its stream, and the peer refused it.
+            if (served.IsAnswered)
+            {
+                _ = context.TerminateAsync();
+                return;
+            }
+
             if (ft.StreamMode == StreamMode.Pull && context.SetAsyncEnumerable(rt))
             {
                 RegisterInvocation(callback, context);
@@ -2973,13 +3009,15 @@ partial class EpConnection
                 SendCallFailure(callback, ex, served);
             }).Progress((pt, pv, pm) =>
             {
-                SendProgress(callback, pv, pm);
+                if (!served.IsAnswered)
+                    SendProgress(callback, pv, pm);
             }).Chunk(v =>
             {
-                SendChunk(callback, v);
+                SendCallChunk(callback, v, served);
             }).Warning((level, message) =>
             {
-                SendError(ErrorType.Warning, callback, level, message);
+                if (!served.IsAnswered)
+                    SendError(ErrorType.Warning, callback, level, message);
             });
         }
         else
