@@ -365,15 +365,23 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     internal void RebindDefinition(TypeDefLayout previous)
     {
         var definition = Instance.Definition;
+        List<LoadWaiter> waiters;
 
-        var oldProperties = _properties;
-        if (oldProperties != null)
+        // One step for a chunk of a load that arrives meanwhile: the values and the tensor state
+        // are both of the old layout or both of the new.
+        lock (_tensorSync)
         {
-            var rebound = new object[definition.Properties.Length];
-            foreach (var property in definition.Properties)
-                if (previous.Properties.TryGetValue(property.Name, out var oldIndex) && oldIndex < oldProperties.Length)
-                    rebound[property.Index] = oldProperties[oldIndex];
-            _properties = rebound;
+            var oldProperties = _properties;
+            if (oldProperties != null)
+            {
+                var rebound = new object[definition.Properties.Length];
+                foreach (var property in definition.Properties)
+                    if (previous.Properties.TryGetValue(property.Name, out var oldIndex) && oldIndex < oldProperties.Length)
+                        rebound[property.Index] = oldProperties[oldIndex];
+                _properties = rebound;
+            }
+
+            waiters = RebindTensors_NoLock(definition, previous);
         }
 
         var oldEvents = _events;
@@ -386,25 +394,15 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
             _events = rebound;
         }
 
-        // The offsets counters follow their property; a read of rows in flight was computed for
-        // the old layout and is read again (docs/tensor-ragged.md, "Region updates and region writes").
-        lock (_tensorSync)
-        {
-            var oldCounters = new Dictionary<ushort, long>(_offsetsCounters);
-            _offsetsCounters.Clear();
-            foreach (var property in definition.Properties)
-                if (previous.Properties.TryGetValue(property.Name, out var oldIndex)
-                    && oldCounters.TryGetValue(oldIndex, out var counter))
-                    _offsetsCounters[property.Index] = counter;
-            _definitionChanges++;
-        }
-
         RemapKeys(_propertyListeners, previous.Properties, name => definition.GetPropertyDefByName(name)?.Index);
         RemapKeys(_eventListeners, previous.Events, name => definition.GetEventDefByName(name)?.Index);
         RemapKeys(_eventCursors, previous.Events, name => definition.GetEventDefByName(name)?.Index);
         Instance.RemapProperties(definition, previous);
 
         _needsFullReattach = true;
+
+        foreach (var waiter in waiters)
+            waiter.Reply.TriggerError(new InvalidOperationException("The definition of the resource changed."));
     }
 
     static void RemapKeys<T>(Dictionary<ushort, T> map, Dictionary<string, ushort> previous, Func<string, ushort?> newIndexOf)

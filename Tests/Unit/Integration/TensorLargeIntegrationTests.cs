@@ -1,5 +1,6 @@
 ﻿namespace Esiur.Tests.Unit.Integration;
 
+using System.Reflection;
 using System.Runtime.InteropServices;
 using Esiur.Core;
 using Esiur.Data;
@@ -556,5 +557,119 @@ public class TensorLargeIntegrationTests
         await WaitUntilAsync(() => InStep(remote, node, "Weights"), "a region after the reattach");
         Assert.Equal(node.Snapshot(), ((Tensor<float>)Value(remote, "Weights")!).ToArray());
         Assert.NotNull(node.Instance!.GetRegionLog(index));
+    }
+
+    // ---- a definition that changes (docs/typedef-sync.md, "Rebinding in place") -----------
+
+    static void EditProperties(TypeDef definition, Action<List<PropertyDef>> edit)
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var list = (List<PropertyDef>)typeof(TypeDef).GetField("_properties", hidden)!.GetValue(definition)!;
+        edit(list);
+        list.Sort((x, y) => x.Index.CompareTo(y.Index));
+        typeof(TypeDef).GetField("_signature", hidden)!.SetValue(definition, 0UL);
+    }
+
+    // As a build that declares the two properties in the other order.
+    static void SwapProperties(TypeDef definition, string a, string b)
+        => EditProperties(definition, list =>
+        {
+            var first = list.Single(x => x.Name == a);
+            var second = list.Single(x => x.Name == b);
+            (first.Index, second.Index) = (second.Index, first.Index);
+        });
+
+    static void Rebind(EpResource remote, Action<TypeDef> change)
+    {
+        var previous = TypeDefLayout.Of(remote.Instance.Definition);
+        change(remote.Instance.Definition);
+        remote.RebindDefinition(previous);
+    }
+
+    [Fact]
+    public async Task ARenumberedDefinition_KeepsAHeadWithItsProperty()
+    {
+        var (cluster, _, remote) = await StartAsync();
+        await using var __ = cluster;
+
+        var head = remote.GetTensorHead("Weights");
+        Assert.NotNull(head);
+
+        Rebind(remote, definition => SwapProperties(definition, "Weights", "Counter"));
+
+        Assert.Same(head, remote.GetTensorHead("Weights"));
+        Assert.Null(remote.GetTensorHead("Counter"));
+        Assert.Null(remote.GetTensorHead("Plain"));
+    }
+
+    [Fact]
+    public async Task ARemovedProperty_LeavesItsHeadToNoOther()
+    {
+        var (cluster, _, remote) = await StartAsync();
+        await using var __ = cluster;
+
+        Assert.NotNull(remote.GetTensorHead("Weights"));
+
+        // Another property takes the index of the removed one.
+        Rebind(remote, definition => EditProperties(definition,
+            list => list.Single(x => x.Name == "Weights").Name = "Biases"));
+
+        Assert.Null(remote.GetTensorHead("Biases"));
+        Assert.Null(remote.GetTensorHead("Plain"));
+        Assert.Null(remote.GetTensorHead("Counter"));
+        Assert.Equal(new[] { 2, 3 }, Assert.IsType<Tensor<float>>(Value(remote, "Plain")).Shape.ToArray());
+    }
+
+    [Fact]
+    public async Task ALoadInFlightWhenTheDefinitionChanges_FailsAndWritesNothing()
+    {
+        var (cluster, _, remote) = await StartAsync();
+        await using var __ = cluster;
+
+        var counter = Value(remote, "Counter");
+        var chunks = 0;
+
+        // The definition changes between the first chunk and the rest.
+        var error = await ErrorOf(() => remote.LoadTensor("Weights", (done, total) =>
+        {
+            Assert.True(done < total);
+            if (Interlocked.Increment(ref chunks) == 1)
+                Rebind(remote, definition => SwapProperties(definition, "Weights", "Counter"));
+        }));
+
+        Assert.Contains("definition", error.Message);
+
+        // A request answered after the chunks that were in flight: none of them was taken.
+        await Run(() => cluster.Connection.Get("sys/large"));
+        Assert.Equal(1, Volatile.Read(ref chunks));
+        Assert.NotNull(remote.GetTensorHead("Weights"));
+        Assert.Null(Value(remote, "Weights"));
+        Assert.Equal(counter, Value(remote, "Counter"));
+    }
+
+    [Fact]
+    public async Task ARenumberedDefinition_KeepsTheLoadedPropertyLoadedAfterAReconnect()
+    {
+        var (cluster, node, remote) = await StartAsync();
+        await using var _ = cluster;
+
+        cluster.Connection.AutoReconnect = true;
+        cluster.Connection.ReconnectInterval = 1;
+
+        node.FillRows(0, TensorLargeNode.Rows, 7);
+        await Run(() => remote.LoadTensor("Weights"));
+        var index = IndexOf(remote, "Weights");
+
+        // The node comes back as a build that numbers its properties differently.
+        Assert.Single(cluster.Server.Connections).Destroy();
+        await WaitUntilAsync(() => !cluster.Connection.IsConnected, "the connection to drop");
+        node.FillRows(3, 1, 9);
+        SwapProperties(node.Instance!.Definition, "Weights", "Counter");
+        await WaitUntilAsync(() => IndexOf(remote, "Weights") != index, "the new definition");
+
+        // The whole reattach brought a head, which is loaded because LoadTensor was called for it.
+        await WaitUntilAsync(() => remote.GetTensorHead("Weights") == null
+            && Value(remote, "Weights") is Tensor<float> held
+            && held.ToArray().SequenceEqual(node.Snapshot()), "the tensor to load again");
     }
 }

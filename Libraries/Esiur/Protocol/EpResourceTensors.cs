@@ -948,6 +948,49 @@ public partial class EpResource : IDynamicRegionResource
     }
 
     /// <summary>
+    /// The tensor state after the definition changed in place: what is held for a property
+    /// follows it by name, and what is held for one that is gone is dropped. A load is of the
+    /// layout it was started for, so it ends; a property kept loaded loads again with the head
+    /// the full reattach brings. Inside the lock; returns the callers the ended loads leave
+    /// waiting.
+    /// </summary>
+    List<LoadWaiter> RebindTensors_NoLock(TypeDef definition, TypeDefLayout previous)
+    {
+        var oldHeads = new Dictionary<ushort, TensorHead>(_heads);
+        var oldKept = new HashSet<ushort>(_keepLoaded);
+        var oldCounters = new Dictionary<ushort, long>(_offsetsCounters);
+        var waiters = new List<LoadWaiter>();
+
+        foreach (var list in _loadWaiters.Values)
+            waiters.AddRange(list);
+
+        _heads.Clear();
+        _keepLoaded.Clear();
+        _offsetsCounters.Clear();
+        _loads.Clear();
+        _loadWaiters.Clear();
+
+        // A read of rows in flight was computed for the old layout and is read again
+        // (docs/tensor-ragged.md, "Region updates and region writes").
+        _definitionChanges++;
+
+        foreach (var property in definition.Properties)
+        {
+            if (!previous.Properties.TryGetValue(property.Name, out var oldIndex))
+                continue;
+
+            if (oldHeads.TryGetValue(oldIndex, out var head))
+                _heads[property.Index] = head;
+            if (oldKept.Contains(oldIndex))
+                _keepLoaded.Add(property.Index);
+            if (oldCounters.TryGetValue(oldIndex, out var counter))
+                _offsetsCounters[property.Index] = counter;
+        }
+
+        return waiters;
+    }
+
+    /// <summary>
     /// Loads that were in flight on a connection that is gone are started again from the state
     /// the reattach left: their requests were lost with the connection.
     /// </summary>
