@@ -151,6 +151,9 @@
   method.
 - A call that is not a stream has one ending reply when the peer's limits refuse a chunk it sends:
   the `ParserLimitExceeded` error. What the function sends or returns afterwards is dropped.
+- **A changed definition keeps tensor state with its property.** When a resource's definition changes
+  in place, the heads and loaded tensors of a proxy follow their properties to the new member
+  indexes; they used to stay at the old ones. A load in flight when that happens fails.
 
 ## 4.0.0-preview.1
 
