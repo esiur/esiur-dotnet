@@ -106,6 +106,8 @@ public abstract class TensorLease : IDisposable
         TruIdentifier.Float64 => new TensorLease<double>(record),
         TruIdentifier.Float16 => new TensorLease<Float16>(record),
         TruIdentifier.BFloat16 => new TensorLease<BFloat16>(record),
+        TruIdentifier.Float8E4M3 => new TensorLease<Float8E4M3>(record),
+        TruIdentifier.Float8E5M2 => new TensorLease<Float8E5M2>(record),
         _ => throw new ArgumentException($"{record.Head.ElementType} is not a tensor element type."),
     };
 

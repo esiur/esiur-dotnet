@@ -1,6 +1,6 @@
 # Machine-learning roadmap: work plan
 
-Status: plan. Workstreams A and K are implemented; nothing else here is. Written for an agent that takes one
+Status: plan. Workstreams A, K and B are implemented; nothing else here is. Written for an agent that takes one
 workstream at a time.
 Each workstream that changes the wire starts with a design document of its own; this file says what
 that document has to settle, what to build, and how to know it is done.
@@ -147,6 +147,10 @@ between esiur-ts and .NET in both directions, and between esiur-ts and Python an
 interop tests.
 
 ## B. Quantized tensors: `Float8` elements and quantisation parameters (wire, medium)
+
+**Status: implemented** in all four libraries; the design is `tensor-quantized.md`. The
+owner accepted its ten decisions on 2026-12-09, which settles decision 1 for quantized values (a
+well-known record) and decision 3 for `ml_dtypes` (optional).
 
 **Why.** FP8 and int8 weights and KV-caches are standard for inference. Int8 elements travel today;
 what is missing is FP8 and a place for scale and zero point.
@@ -478,6 +482,9 @@ Decided: the wire may change. This is a continuation of the Esiur 4 wire break, 
 the baseline of protocol version 2 (rule 2).
 
 Decided: K is in scope (the K half of question 4 below). Whether L is in scope is still open.
+
+Decided for B (2026-12-09): quantized values travel in a well-known record (question 1 for B), and
+`ml_dtypes` stays an optional extra of esiur-python (question 3 for `ml_dtypes`).
 
 Still open, and not the agent's to settle. Each has a recommendation; the agent writes the design
 on the recommendation, names the decision at the top of the document, and asks before it implements

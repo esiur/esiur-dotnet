@@ -3814,6 +3814,13 @@ public partial class EpConnection : NetworkConnection, IStore
                         {
                             // skip this resource
                         }
+                        else if (QuantizedTensor.IsRefusal(ex))
+                        {
+                            // A record its reply held broke its own rules: this resource is not
+                            // restored, and the others still are (docs/tensor-quantized.md).
+                            Global.Log("EpConnection", LogType.Warning,
+                                $"Could not restore {r.ResourceLink}: {ex.Message}");
+                        }
                         else
                         {
                             Global.Log(ex);

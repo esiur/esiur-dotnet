@@ -60,7 +60,8 @@ Non-goals that each need their own design:
 
 * Tensors larger than one packet. The negotiated limits still apply (see "Limits").
 * Compression, quantisation parameters, sparse tensors, strides or views, complex numbers,
-  ragged shapes. (`bfloat16` was added later, in `tensor-bfloat16.md`.)
+  ragged shapes. (`bfloat16` was added later, in `tensor-bfloat16.md`, and the FP8 elements and a
+  record for quantisation parameters in `tensor-quantized.md`.)
 * Region writes from a client (`SetProperty` stays whole-value). A function on the resource is the
   place where an owner validates and merges a partial update.
 * Sending only the changed regions on reattach. Reattach sends the whole property. The region
@@ -92,16 +93,22 @@ Non-goals that each need their own design:
 | `Float64` | 0x0D | 8 | `double` | `Float64Array`    | `<f8`    |
 | `Float16` | 0x18 | 2 | `Float16` (new) | `Float16Array`, or `Uint16Array` of bit patterns | `<f2` |
 | `BFloat16` | 0x19 | 2 | `BFloat16` | `Uint16Array` of bit patterns | `ml_dtypes.bfloat16` |
+| `Float8E4M3` | 0x1A | 1 | `Float8E4M3` | `Uint8Array` of bit patterns | `ml_dtypes.float8_e4m3fn` |
+| `Float8E5M2` | 0x1B | 1 | `Float8E5M2` | `Uint8Array` of bit patterns | `ml_dtypes.float8_e5m2` |
 
 `BFloat16` is the upper half of a `Float32` bit pattern; it is specified in `tensor-bfloat16.md`.
+`Float8E4M3` and `Float8E5M2` are the OCP 8-bit floats E4M3 (no infinities) and E5M2; they are
+specified in `tensor-quantized.md`.
 `Char`, `DateTime`, `Decimal`, the 128-bit integers and every reference type are not element types.
 
 ## Type descriptor
 
-Two TRU identifiers are added here, and a third, `BFloat16 = 0x19`, in `tensor-bfloat16.md`.
+Two TRU identifiers are added here, a third, `BFloat16 = 0x19`, in `tensor-bfloat16.md`, and
+`Float8E4M3 = 0x1A` and `Float8E5M2 = 0x1B` in `tensor-quantized.md`.
 
 `Float16 = 0x18`. A primitive, valid only as a tensor element type in this version. A parser that
-meets it anywhere else rejects the descriptor. `BFloat16` follows the same rule. (The library targets `netstandard2.0`, which has no
+meets it anywhere else rejects the descriptor. `BFloat16`, `Float8E4M3` and `Float8E5M2` follow the
+same rule, so four types are tensor-only. (The library targets `netstandard2.0`, which has no
 `System.Half`, so .NET gets a small `Float16` struct with conversions.)
 
 `Tensor = 0x49`. The identifier sits in the composite range with one sub-type (bit 6 set, bits 3-5
@@ -804,6 +811,9 @@ type of a member (`RuntimeCaster` in .NET), and in the shape check at each bound
    element type, with the scalar conversion rules per item, so a dynamic client can pass a plain
    array. An item that is null or does not convert is an error that names its position. Raw data
    (`byte[]`) is not a list of numbers: it is accepted only as the `UInt8` tensor it already is.
+   For a declared `Float8E4M3` or `Float8E5M2` tensor each number is narrowed by the default
+   (non-saturating) rule of "Narrowing" in `tensor-quantized.md`, on the sender and on the
+   receiver: `[1, 465]` becomes `38 7F`, 465 being NaN in E4M3.
 3. A rank-1 tensor is accepted where a list of the same element type is declared. A list of
    another element type, a nullable one included, falls under rule 1.
 4. Nothing else converts: no change of rank, no flattening.
@@ -826,7 +836,8 @@ Some consequences, the same in both libraries:
 * A tensor given where a list is declared, and that rule 3 does not cover, is refused: another
   rank (`only a tensor of rank 1 converts to a list`) or another element type. A .NET client
   leaves that to the node; a TypeScript client refuses before sending.
-* There is no list of `Float16` or `BFloat16`, so rule 3 never applies to them.
+* There is no list of `Float16`, `BFloat16`, `Float8E4M3` or `Float8E5M2`, so rule 3 never applies
+  to them.
 * Inside a list, map, tuple or record, rules 1 to 3 apply to each item in TypeScript. In .NET they
   apply on receive to the items of a list and the fields of a record, which is where it converts
   at all. The declared shape of a nested tensor is not validated: a tensor of another shape
@@ -848,7 +859,9 @@ property would have been left out of the output without notice. A tensor is writ
 ```
 
 * `dtype` is one of `bool`, `uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `uint64`,
-  `int64`, `float16`, `bfloat16`, `float32`, `float64`.
+  `int64`, `float16`, `bfloat16`, `float32`, `float64`, `float8_e4m3fn`, `float8_e5m2`. The FP8
+  names are those of PyTorch and ml_dtypes; `float8_e4m3` (ml_dtypes' IEEE-like E4M3) and the FNUZ
+  names are not element types and are refused.
 * `shape` is the list of sizes, empty for rank 0.
 * `data` is the base64 (RFC 4648 section 4, padded) of the elements exactly as they travel:
   little-endian, row-major, a `Bool` as 0 or 1. Base64 is exact, where JSON numbers cannot express
@@ -861,7 +874,7 @@ property would have been left out of the output without notice. A tensor is writ
 A reader takes the members in any order and ignores others. It refuses:
 
 * a missing member, also when the target declares the element type and only `dtype` is missing;
-* a `dtype` that is not one of the thirteen names as spelled above, or that differs from the declared
+* a `dtype` that is not one of the fifteen names as spelled above, or that differs from the declared
   element type (rule 1 of casting);
 * more than 8 sizes, a size that is not an integer from 0 to 4294967294, and a shape whose element
   count does not fit (.NET stops at 2^31 - 1 elements per dimension, as for the binary form);
@@ -883,8 +896,9 @@ the element type; without one they are refused, since the numbers alone do not s
   types the range is the integers a JSON number carries exactly, up to 2^53 - 1 in magnitude;
   anything beyond needs the object form.
 * A float element is any finite number. It is read as a double and then rounded to the element
-  type once, to nearest even, so `Float16` and `BFloat16` do not pass through `Float32` on the way. It becomes
-  an infinity when it is out of range, and `-0` is negative zero.
+  type once, to nearest even, so `Float16`, `BFloat16` and the FP8 types do not pass through `Float32` on the way. It becomes
+  an infinity when it is out of range, or NaN for `Float8E4M3`, which has no infinity (the default
+  rule of `tensor-quantized.md`), and `-0` is negative zero.
 * A `Bool` element is `true`, `false` or a number, where zero is false.
 
 In .NET the form belongs to the type: `Tensor` and `Tensor<T>` carry `TensorJsonConverter`, so
@@ -1114,9 +1128,10 @@ compose to the same bytes and read back. The journal has three sections: reply p
 bytes (`journalReplies`), histories that each library appends to a `ResourceJournalBuffer` and then
 reads back, with what is retained and the state of every property at every revision
 (`journalScripts`), and queries a journal refuses, with the message (`journalRejects`). The
-`notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 532
-entries in these sections, and 832 in the file with the sections of the later designs
-(`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md` and `tensor-arguments.md`).
+`notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 593
+entries in these sections, and 1010 in the file with the sections of the later designs
+(`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md`, `tensor-arguments.md` and
+`tensor-quantized.md`).
 The stored form has no vectors of its own: it is the `hex` of each `tensors` entry, which both
 libraries compose with `Tensor.Compose` and read with `Tensor.Parse`, and both refuse
 the float lists, the lists of tensors and the `rejects` as stored tensors. The full set:

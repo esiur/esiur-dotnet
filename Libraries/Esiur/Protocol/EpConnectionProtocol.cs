@@ -900,6 +900,13 @@ partial class EpConnection
             return;
         }
 
+        // The result of a call is checked as it meets the caller (docs/tensor-quantized.md,
+        // "Validation"); a relay passes the upstream result on unchecked.
+        CallState callState;
+        lock (_callsLock)
+            _calls.TryGetValue(callbackId, out callState);
+        var checkRecord = callState != null && !callState.Options.Forward;
+
         // A call ends at its ending reply, and its argument leases with it; Completed returns none.
         EndCall(callbackId);
 
@@ -927,14 +934,25 @@ partial class EpConnection
             return;
         }
 
+        // A QuantizedTensor result that breaks a rule of its own fails the call here, with
+        // Execution RuntimeException and the rule's message.
+        void Deliver(object value)
+        {
+            var refused = checkRecord ? QuantizedTensor.RefusalOf(value) : null;
+            if (refused != null)
+                req.TriggerError(refused);
+            else
+                req.Trigger(value);
+        }
+
         if (pr is AsyncReply asyncReply)
         {
-            asyncReply.Then(req.Trigger)
+            asyncReply.Then(Deliver)
                       .Error(ex => req.TriggerError(DecodeFailure(ex)));
         }
         else
         {
-            req.Trigger(pr);
+            Deliver(pr);
         }
 
         //var pr = Codec.ParseAsync(dataType, this, null).Then(pr =>
@@ -1859,7 +1877,10 @@ partial class EpConnection
             // make sure the resource is a local type def.
             if (r.Instance.Definition is LocalTypeDef localTypeDef)
             {
-                var typeDefs = LocalTypeDef.GetDependencies(localTypeDef, Instance.Warehouse);
+                // A well-known definition needs no fetch and is left out (docs/tensor-quantized.md).
+                var typeDefs = LocalTypeDef.GetDependencies(localTypeDef, Instance.Warehouse)
+                    .Where(x => !WellKnownTypeDefs.IsWellKnown(x.Id))
+                    .ToArray();
                 // Send
                 // Cast reference-type arrays to object so C# does not expand
                 // them into SendReply's params object[] argument. The array is
@@ -1996,6 +2017,14 @@ partial class EpConnection
             foreach (var item in items)
             {
                 var entry = Codec.ParseIndexedType<TypeDefCacheEntry>(item);
+
+                // A well-known definition is never cached or synced: an entry for one is removed.
+                if (WellKnownTypeDefs.IsWellKnown(entry.Id))
+                {
+                    result.Removed.Add(entry.Id);
+                    continue;
+                }
+
                 var served = Instance.Warehouse.FindServedTypeDefByName(entry.Name);
 
                 if (served == null || !IsTypeDefViewAllowed(served))
@@ -2553,6 +2582,46 @@ partial class EpConnection
         }
 
         return Check(0, arguments);
+    }
+
+    /// <summary>
+    /// The top-level <c>QuantizedTensor</c> arguments of a call checked by their own rules
+    /// (docs/tensor-quantized.md, "Validation"), in any of the forms a call takes. A record nested
+    /// in another value is not checked.
+    /// </summary>
+    /// <returns>The refusal of the first argument that breaks a rule, or null.</returns>
+    internal static AsyncException QuantizedArgumentsRefusal(object arguments)
+    {
+        if (arguments is Map<byte, object> indexed)
+        {
+            foreach (var kv in indexed)
+                if (QuantizedTensor.RefusalOf(kv.Value) is AsyncException refused)
+                    return refused;
+
+            return null;
+        }
+
+        if (arguments is object[] array)
+        {
+            foreach (var value in array)
+                if (QuantizedTensor.RefusalOf(value) is AsyncException refused)
+                    return refused;
+
+            return null;
+        }
+
+        return QuantizedTensor.RefusalOf(arguments);
+    }
+
+    /// <summary>
+    /// Throws the rule's message for the first top-level <c>QuantizedTensor</c> argument that
+    /// breaks a rule of its own (docs/tensor-quantized.md, "Validation").
+    /// </summary>
+    /// <exception cref="QuantizedTensorException">The rule's message.</exception>
+    internal static void RefuseQuantizedArguments(object arguments)
+    {
+        if (QuantizedArgumentsRefusal(arguments) is AsyncException refused)
+            throw (QuantizedTensorException)refused.InnerException;
     }
 
     /// <summary>
@@ -3651,11 +3720,20 @@ partial class EpConnection
             bool RejectShape(object value)
             {
                 var mismatch = TruTensor.DescribeMismatch(pt.ValueType, value);
-                if (mismatch == null)
+                if (mismatch != null)
+                {
+                    SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
+                        $"Property `{pt.Name}` {mismatch}");
+                    return true;
+                }
+
+                // A QuantizedTensor written to the property is checked by its own rules
+                // (docs/tensor-quantized.md, "Validation").
+                var refused = QuantizedTensor.RefusalOf(value);
+                if (refused == null)
                     return false;
 
-                SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
-                    $"Property `{pt.Name}` {mismatch}");
+                SendError(refused.Type, callback, (ushort)refused.Code, refused.Message);
                 return true;
             }
 
@@ -3903,33 +3981,50 @@ partial class EpConnection
 
 
         SendRequest(EpPacketRequest.LinkTypeDefs, link)
-        .Then(async (result) =>
+        .Then(result =>
         {
-
-            var defs = new List<RemoteTypeDef>();
-
-            var typeDefinitions = result switch
-            {
-                byte[][] values => values,
-                object[] values => values.Cast<byte[]>().ToArray(),
-                _ => throw new InvalidCastException($"Expected an array of type definitions, received {result?.GetType().FullName ?? "null"}.")
-            };
-
-            foreach (var def in typeDefinitions)
-            {
-                var od = new RemoteTypeDef();
-                await RemoteTypeDef.Parse(od, _remoteDomain, def, this, null);
-                defs.Add(od);
-            }
-
-            reply.Trigger(defs.ToArray());
-
+            ReadLinkDefinitions(result)
+                .Then(defs => reply.Trigger(defs))
+                .Error(ex => reply.TriggerError(ex));
         }).Error((ex) =>
         {
             reply.TriggerError(ex);
         });
 
         return reply;
+    }
+
+    /// <summary>
+    /// The definitions of a <c>LinkTypeDefs</c> reply. A payload with a well-known id is skipped:
+    /// a peer's copy of a built-in definition is never taken (docs/tensor-quantized.md).
+    /// </summary>
+    internal async AsyncReply<RemoteTypeDef[]> ReadLinkDefinitions(object result)
+    {
+        var defs = new List<RemoteTypeDef>();
+
+        var typeDefinitions = result switch
+        {
+            byte[][] values => values,
+            object[] values => values.Cast<byte[]>().ToArray(),
+            _ => throw new InvalidCastException($"Expected an array of type definitions, received {result?.GetType().FullName ?? "null"}.")
+        };
+
+        foreach (var def in typeDefinitions)
+        {
+            var od = new RemoteTypeDef();
+            try
+            {
+                await RemoteTypeDef.Parse(od, _remoteDomain, def, this, null);
+            }
+            catch (WellKnownFromPeerException)
+            {
+                // A well-known definition is built in; a peer's copy is skipped.
+                continue;
+            }
+            defs.Add(od);
+        }
+
+        return defs.ToArray();
     }
 
     /// <summary>
@@ -4090,6 +4185,39 @@ partial class EpConnection
             (ushort)ExceptionCode.AttachmentLimitExceeded,
             message));
         return reply;
+    }
+
+    /// <summary>
+    /// The refusal of the first property value of an attach or reattach reply that is a
+    /// <c>QuantizedTensor</c> breaking its own rules (docs/tensor-quantized.md, "Validation"):
+    /// Execution <c>RuntimeException</c> with the rule's message; null when every value passes.
+    /// </summary>
+    static AsyncException RefuseQuantizedState(PropertyValue[] values)
+    {
+        if (values == null)
+            return null;
+
+        foreach (var value in values)
+            if (value != null && QuantizedTensor.RefusalOf(value.Value) is AsyncException refused)
+                return refused;
+
+        return null;
+    }
+
+    /// <summary>
+    /// Tells the node to detach a resource whose attach or reattach this side refused, so that
+    /// its notifications stop and do not start an attach of their own; nothing waits for it.
+    /// </summary>
+    void DetachRefused(uint id)
+    {
+        try
+        {
+            SendRequest(EpPacketRequest.DetachResource, id).Error(_ => { });
+        }
+        catch
+        {
+            // The connection is gone, and the node's attachment with it.
+        }
     }
 
     private void FailResourceAttachment(
@@ -4295,6 +4423,16 @@ partial class EpConnection
                             parsedReply.Then(results =>
                             {
                                 var pvs = results as PropertyValue[];
+
+                                // A record the reply holds that breaks its own rules fails the
+                                // attach of this resource (docs/tensor-quantized.md, "Validation").
+                                var refused = RefuseQuantizedState(pvs);
+                                if (refused != null)
+                                {
+                                    FailResourceAttachment(id, reply, refused);
+                                    DetachRefused(id);
+                                    return;
+                                }
 
                                 dr._Attach(pvs, cursor);
                                 // Progress signal: a resource has fully attached. Used by tests to
@@ -4502,6 +4640,15 @@ partial class EpConnection
                 : DataDeserializer.PropertyValueMapParserAsync(deltaData, 0, (uint)deltaData.Length, this, new uint[] { resolvedId }))
                 .Then(delta =>
                 {
+                    // A snapshot that holds a QuantizedTensor breaking a rule fails the whole
+                    // resynchronization: nothing of it is merged, and it is not asked for again
+                    // on its own (docs/tensor-quantized.md, "Validation").
+                    if (RefuseQuantizedState(delta?.Values.ToArray()) is AsyncException refused)
+                    {
+                        reply.TriggerError(refused);
+                        return;
+                    }
+
                     resource._Resynchronize(delta, remoteCursor);
                     if (whole)
                         resource._Resubscribe();
@@ -4604,6 +4751,25 @@ partial class EpConnection
                 : DataDeserializer.PropertyValueMapParserAsync(deltaData, 0, (uint)deltaData.Length, this, sequence))
                 .Then(delta =>
                 {
+                    // A record the delta holds that breaks its own rules fails the reattach of
+                    // this resource before the proxy takes anything of it: it keeps its identity
+                    // and cursor, is no longer attached here, and is not reattached on its own
+                    // (docs/tensor-quantized.md, "Validation"). The node is told to detach it, so
+                    // that its notifications do not start an attach of their own.
+                    var refused = RefuseQuantizedState(delta?.Values.ToArray());
+                    if (refused != null)
+                    {
+                        var attachedRef = _attachedResources[oldId];
+                        if (attachedRef != null && attachedRef.TryGetTarget(out var attached)
+                            && ReferenceEquals(attached, resource))
+                            _attachedResources.Remove(oldId);
+                        _suspendedResources.Remove(oldId);
+                        resource._RefuseReattach();
+                        DetachRefused(resolvedId);
+                        reply.TriggerError(refused);
+                        return;
+                    }
+
                     if (resolvedId != oldId)
                     {
                         // Re-key our own tracking to the id the server actually
@@ -4681,6 +4847,14 @@ partial class EpConnection
     public AsyncReply<RemoteTypeDef> FetchTypeDef(ulong id, ulong[] requestSequence)
     {
         //Console.WriteLine($"Fetching typedef {id} {Instance.Warehouse.GetHashCode()}");
+
+        // A well-known definition is built in and never fetched (docs/tensor-quantized.md).
+        if (WellKnownTypeDefs.IsWellKnown(id))
+        {
+            var refused = new AsyncReply<RemoteTypeDef>();
+            refused.TriggerError(WellKnownTypeDefs.FromPeerError(id));
+            return refused;
+        }
 
         RemoteTypeDef typeDef = _cachedTypeDefs[id];
 

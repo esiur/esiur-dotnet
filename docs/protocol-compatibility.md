@@ -46,7 +46,8 @@ and a journal query is answered with an error by a node that has no journal.
 ### Baseline
 
 Everything else in version 2 is baseline and needs no feature: tensors (with the `BFloat16`
-element of `tensor-bfloat16.md`), packed float lists, `PropertyRegionModified`, tensor heads,
+element of `tensor-bfloat16.md` and the `Float8E4M3` and `Float8E5M2` elements of
+`tensor-quantized.md`), the well-known definitions of `tensor-quantized.md`, packed float lists, `PropertyRegionModified`, tensor heads,
 `GetPropertyRegion`, `SetPropertyRegion`, the leased arguments and results of
 `tensor-arguments.md`, and the requests every library answers. A request outside the baseline that
 has no feature number is probed: the answer `NotSupported` or `NotImplemented` means the peer does
@@ -67,6 +68,22 @@ The leases of `tensor-arguments.md` put these items in the baseline:
 - **Notification `LeaseEnded` (0xC)**, `[Leases, Code]`: leases ended by their owner or released
   by their holder.
 - **Exception codes** 48 `LeaseNotFound` and 49 `TransferFailed`, both Management errors.
+
+`tensor-quantized.md` puts these items in the baseline:
+
+- **FP8 elements.** TRU `0x1A` `Float8E4M3` (OCP E4M3, JSON `float8_e4m3fn`) and `0x1B`
+  `Float8E5M2` (OCP E5M2, `float8_e5m2`), one byte each, valid only as the element of a tensor
+  like `Float16` and `BFloat16`.
+- **Well-known definitions.** TypeDef ids `0xFFFFFFFFFFFFFF00` to `0xFFFFFFFFFFFFFFFF` are
+  reserved for definitions every library builds in with the same id, name and members;
+  `0xFFFFFFFFFFFFFF01` is the record `Esiur.QuantizedTensor` and `0x…FF00` is unused. No id
+  counter reaches the range, and a registration in it, or of a local type with a well-known
+  name, is refused.
+- **The `LocalType64` rule.** A well-known definition is written as `LocalType64` and its id
+  (`46 01 FF FF FF FF FF FF FF`, `C6 …` when nullable), on a connection or not, and is never
+  fetched, cached per domain, synced or returned by `LinkTypeDefs`. `RemoteType64` with an id in
+  the range, and `LocalType64` with an id in it that the reader has no built-in for, are parse
+  errors. `TypeDefById` for a well-known id is answered with a fixed `TypeDefInfo`.
 
 ## What a peer does with what it does not know
 
@@ -137,9 +154,10 @@ Nothing here is implemented. The values are set aside so that later additions do
 
 | Range | For |
 |---|---|
-| TRU `0x1A`–`0x1F` | New numeric element types (complex, quantized). `0x19` is `BFloat16`, assigned by `tensor-bfloat16.md`. |
+| TRU `0x1C`–`0x1F` | New numeric element types (complex, quantized). `0x19` is `BFloat16`, assigned by `tensor-bfloat16.md`; `0x1A` and `0x1B` are `Float8E4M3` and `Float8E5M2`, assigned by `tensor-quantized.md`. |
 | TRU `0x4A`–`0x4F` | Other tensor forms (compressed content, sparse). |
 | Tensor element bit 7, rank 9–254 | Rejected by every library today; reserved for an extended descriptor. |
+| TypeDef ids `0xFFFFFFFFFFFFFF02`–`…FF` | Well-known definitions (C, F). A reader refuses one it has no built-in for. |
 
 `UInt128`, `Int128` and `Decimal` have identifiers and are not tensor elements today.
 
@@ -153,6 +171,8 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | `Reattach`, `ReattachRegions`, `Journal` | yes | yes | no | no |
 | `KeepAlive` (answers) | yes | yes | yes | yes |
 | `BFloat16` tensor elements (baseline) | yes | yes | yes | yes |
+| `Float8E4M3` and `Float8E5M2` tensor elements (baseline) | yes | yes | yes | yes |
+| Well-known `Esiur.QuantizedTensor` record and its validation at the member boundary (baseline) | yes | yes | yes | yes |
 | Leased arguments and results, `GetLeaseRegion`, `LeaseEnded` (baseline) | yes | yes | yes | yes |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |

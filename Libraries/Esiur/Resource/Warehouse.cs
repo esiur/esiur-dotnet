@@ -1329,6 +1329,13 @@ public class Warehouse
         if (typeDef == null)
             throw new ArgumentNullException(nameof(typeDef));
 
+        // The reserved range belongs to the well-known definitions (docs/tensor-quantized.md).
+        if (WellKnownTypeDefs.IsWellKnown(typeDef.Id))
+            throw WellKnownTypeDefs.ReservedIdError(typeDef.Id);
+
+        if (WellKnownTypeDefs.GetByName(typeDef.Name) != null)
+            throw WellKnownTypeDefs.ReservedNameError(typeDef.Name);
+
         lock (_typeDefsLock)
         {
             // A remote definition keeps the producer's id for wire lookups, but
@@ -1530,6 +1537,11 @@ public class Warehouse
             || baseType == typeof(IRecord))
             return null;
 
+        // A well-known definition is built in, the same instance in every warehouse.
+        var wellKnown = WellKnownTypeDefs.GetByType(baseType);
+        if (wellKnown != null)
+            return wellKnown;
+
         // Only resources, records and enums have type definitions; bail out for anything else.
         if (!Codec.ImplementsInterface(type, typeof(IResource))
             && !Codec.ImplementsInterface(type, typeof(IRecord))
@@ -1573,6 +1585,10 @@ public class Warehouse
     /// <returns>TypeDef.</returns>
     public TypeDef GetLocalTypeDefById(ulong typeId)
     {
+        // A well-known definition is built in; an id in the reserved range is never a warehouse's.
+        if (WellKnownTypeDefs.IsWellKnown(typeId))
+            return WellKnownTypeDefs.GetById(typeId);
+
         return _localTypeDefs[typeId];
     }
 

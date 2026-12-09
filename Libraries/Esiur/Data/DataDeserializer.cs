@@ -608,6 +608,11 @@ public static class DataDeserializer
     /// </summary>
     internal static IRecord CreateRecord(TypeDef recordTypeDef, object[] results)
     {
+        // The built-in record keeps a field that does not fit its property as it was sent, so the
+        // rules judge what the peer sent (docs/tensor-quantized.md, "Validation").
+        if (ReferenceEquals(recordTypeDef, WellKnownTypeDefs.QuantizedTensor))
+            return QuantizedTensor.FromFields(results);
+
         Type recordType = recordTypeDef is LocalTypeDef localTypeDef ? localTypeDef.DefinedType
                   : recordTypeDef is RemoteTypeDef remoteTypeDef ? remoteTypeDef.ProxyType : null;
 
@@ -714,6 +719,9 @@ public static class DataDeserializer
                 throw new Exception("Error while parsing structured data");
 
         }
+
+        if (ReferenceEquals(recordTypeDef, WellKnownTypeDefs.QuantizedTensor))
+            return QuantizedTensor.FromFields(list);
 
         if (recordTypeDef.DefinedType != null)
         {

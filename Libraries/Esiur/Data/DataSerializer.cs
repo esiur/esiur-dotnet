@@ -1101,9 +1101,14 @@ public static class DataSerializer
         }
 
 
-        foreach (var pt in typeDef.Properties)
+        // A built-in record that holds a field as a peer sent it (one that does not fit its
+        // property) is written with those fields, so a relay passes on what it was given.
+        var wire = (record as QuantizedTensor)?.WireFields;
+
+        for (var i = 0; i < typeDef.Properties.Length; i++)
         {
-            var propValue = pt.PropertyInfo.GetValue(record, null);
+            var pt = typeDef.Properties[i];
+            var propValue = wire != null ? wire[i] : pt.PropertyInfo.GetValue(record, null);
 
             var tdu = Codec.ComposeInternal(propValue, warehouse, connection);
             var tru = tdu.Head ? null : Tru.FromType(propValue?.GetType(), warehouse);

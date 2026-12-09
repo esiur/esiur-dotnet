@@ -84,6 +84,10 @@ public class RemoteTypeDef:TypeDef
                 if (parsed.Size != contentLength || parsed.Value is not TypeDefInfo info)
                     throw new Exception("Invalid TypeDefInfo payload.");
 
+                // A well-known definition is built in: nothing is taken from a peer's copy.
+                if (WellKnownTypeDefs.IsWellKnown(info.Id))
+                    throw WellKnownTypeDefs.FromPeerError(info.Id);
+
                 ApplyInfo(od, domain, data, offset, contentLength, info);
                 CompleteRegistration(od, connection);
                 return od;
@@ -110,6 +114,9 @@ public class RemoteTypeDef:TypeDef
 
         od._typeId = data.GetUInt64(offset, Endian.Little);
         offset += 8;
+
+        if (WellKnownTypeDefs.IsWellKnown(od._typeId))
+            throw WellKnownTypeDefs.FromPeerError(od._typeId);
         od._typeName = data.GetString(offset + 1, data[offset]);
         offset += (uint)data[offset] + 1;
 

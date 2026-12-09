@@ -227,6 +227,8 @@ internal static class TensorCaster
         TruIdentifier.Float64 => Build<double>(list, options),
         TruIdentifier.Float16 => Build<Float16>(list, options),
         TruIdentifier.BFloat16 => Build<BFloat16>(list, options),
+        TruIdentifier.Float8E4M3 => Build<Float8E4M3>(list, options),
+        TruIdentifier.Float8E5M2 => Build<Float8E5M2>(list, options),
         _ => throw new InvalidCastException($"{element} is not a tensor element type."),
     };
 
@@ -269,18 +271,30 @@ internal static class TensorCaster
 
     static object ConvertElement(object item, Type elementType, RuntimeCastOptions options)
     {
-        // Float16 and BFloat16 are not among the caster's numeric types: an item of either is
-        // widened to float first, and either target goes through the nearest wider type.
+        // Float16, BFloat16 and the FP8 types are not among the caster's numeric types: an item of
+        // one is widened to float first (exactly), and such a target goes through double. An FP8
+        // target is narrowed by the default rule of docs/tensor-quantized.md ("Narrowing"):
+        // rounded once from the double, an overflow becoming NaN (E4M3) or an infinity (E5M2).
         if (item is Float16 half)
             item = (float)half;
         else if (item is BFloat16 brain)
             item = (float)brain;
+        else if (item is Float8E4M3 e4m3)
+            item = (float)e4m3;
+        else if (item is Float8E5M2 e5m2)
+            item = (float)e5m2;
 
         if (elementType == typeof(Float16))
             return (Float16)(double)RuntimeCaster.Cast(item, typeof(double), options)!;
 
         if (elementType == typeof(BFloat16))
             return (BFloat16)(double)RuntimeCaster.Cast(item, typeof(double), options)!;
+
+        if (elementType == typeof(Float8E4M3))
+            return (Float8E4M3)(double)RuntimeCaster.Cast(item, typeof(double), options)!;
+
+        if (elementType == typeof(Float8E5M2))
+            return (Float8E5M2)(double)RuntimeCaster.Cast(item, typeof(double), options)!;
 
         return RuntimeCaster.Cast(item, elementType, options)!;
     }

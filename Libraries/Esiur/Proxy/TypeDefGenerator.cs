@@ -155,7 +155,10 @@ public static class TypeDefGenerator
 
         if (tru is TruTypeDef truTypeDef)
         {
-            name = truTypeDef.TypeDef.Name;// typeDefs.First(x => x.Id == tru.TypeDef.Value.Value).Name;
+            // A well-known definition is a class of this library, not a generated one.
+            name = truTypeDef.TypeDef is LocalTypeDef local && WellKnownTypeDefs.IsWellKnown(local.Id)
+                ? local.DefinedType.FullName
+                : truTypeDef.TypeDef.Name;// typeDefs.First(x => x.Id == tru.TypeDef.Value.Value).Name;
         }
         else if (tru is TruTensor truTensor)
         {
@@ -197,6 +200,8 @@ public static class TypeDefGenerator
                 TruIdentifier.Decimal => "decimal",
                 TruIdentifier.Float16 => "Float16",
                 TruIdentifier.BFloat16 => "BFloat16",
+                TruIdentifier.Float8E4M3 => "Float8E4M3",
+                TruIdentifier.Float8E5M2 => "Float8E5M2",
                 TruIdentifier.Float32 => "float",
                 TruIdentifier.Float64 => "double",
                 TruIdentifier.Int16 => "short",
@@ -234,6 +239,8 @@ public static class TypeDefGenerator
         TruIdentifier.Int64 => "long",
         TruIdentifier.Float16 => "Float16",
         TruIdentifier.BFloat16 => "BFloat16",
+        TruIdentifier.Float8E4M3 => "Float8E4M3",
+        TruIdentifier.Float8E5M2 => "Float8E5M2",
         TruIdentifier.Float32 => "float",
         TruIdentifier.Float64 => "double",
         _ => throw new NotSupportedException($"{element} is not a tensor element type."),

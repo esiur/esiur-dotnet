@@ -336,6 +336,16 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     }
 
     /// <summary>
+    /// A reattach reply held a <c>QuantizedTensor</c> that breaks its own rules
+    /// (docs/tensor-quantized.md, "Validation"): the proxy keeps the identity, values and cursor
+    /// it had, and a reattach the application asks for later transfers every property.
+    /// </summary>
+    internal void _RefuseReattach()
+    {
+        _needsFullReattach = true;
+    }
+
+    /// <summary>
     /// The cursor to reattach with. A cursor that no node generation matches makes the node
     /// answer with a full property snapshot, which a resource whose definition changed needs.
     /// </summary>
@@ -443,6 +453,17 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
                 return;
             _eventCursors[index] = cursor;
         }
+
+        // An occurrence whose QuantizedTensor breaks a rule of its own is dropped
+        // (docs/tensor-quantized.md, "Validation").
+        var refused = QuantizedTensor.RefusalOf(args);
+        if (refused != null)
+        {
+            Global.Log("EpResource:EventOccurred", LogType.Warning,
+                $"Dropped an occurrence of `{Instance.Definition.Name}`.`{et?.Name}`: {refused.Message}");
+            return;
+        }
+
         if (et != null)
             _EmitEventByName(et.Name, args);
         _events[index]?.Invoke(this, args);
@@ -488,6 +509,12 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         var mismatch = EpConnection.DescribeArgumentMismatch(ft, args);
         if (mismatch != null)
             throw new ArgumentException(mismatch);
+
+        // A QuantizedTensor argument that breaks a rule of its own is refused before anything
+        // is sent (docs/tensor-quantized.md, "Validation"). A relay forwards a record it passes
+        // through unchecked: the node that binds it checks it, and its message comes back.
+        if (!options.Forward)
+            EpConnection.RefuseQuantizedArguments(args);
 
         // A list given for a tensor, or a rank-1 tensor given for a list, is sent in the
         // declared form.
@@ -964,6 +991,17 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         if (!Instance.IsNewerPropertyRevision(index, cursor))
             return;
 
+        // A QuantizedTensor that breaks a rule of its own is dropped and the property keeps its
+        // value. Nothing is asked again: the node would send the same record
+        // (docs/tensor-quantized.md, "Validation").
+        var refused = QuantizedTensor.RefusalOf(value);
+        if (refused != null)
+        {
+            Global.Log("EpResource:PropertyModified", LogType.Warning,
+                $"Dropped an update of `{Instance.Definition.Name}`: property `{pt?.Name}`: {refused.Message}");
+            return;
+        }
+
         // The node validates before it sends, so this is a peer that broke its own declaration.
         // The update is dropped, the copy keeps its last valid value and revision, and the
         // node is asked for the whole state.
@@ -1150,7 +1188,9 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     /// <summary>
     /// Merges the whole state the node sent in answer to <see cref="RequestResynchronization"/>.
     /// A property this proxy already holds at a newer revision is kept, and so is the last valid
-    /// value of a property whose new value breaks its declaration.
+    /// value of a property whose new value breaks its declaration. A snapshot that holds a
+    /// <see cref="QuantizedTensor"/> breaking a rule never reaches here: the connection fails the
+    /// whole resynchronization instead.
     /// </summary>
     internal void _Resynchronize(Map<ushort, PropertyValue> state, ResourceCursor cursor)
     {
@@ -1427,6 +1467,10 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         var mismatch = TruTensor.DescribeMismatch(definition?.ValueType, value);
         if (mismatch != null)
             throw new ArgumentException($"Property `{definition.Name}` {mismatch}");
+
+        // A QuantizedTensor written to a remote property is checked before SetProperty is sent
+        // (docs/tensor-quantized.md, "Validation").
+        QuantizedTensor.Refuse(value);
 
         value = TensorCaster.ConformToDeclared(definition?.ValueType, value);
 

@@ -52,7 +52,8 @@ public abstract class Tensor
     /// <summary>The element types a tensor may have, with their size in bytes.</summary>
     public static int GetElementSize(TruIdentifier element) => element switch
     {
-        TruIdentifier.Bool or TruIdentifier.UInt8 or TruIdentifier.Int8 => 1,
+        TruIdentifier.Bool or TruIdentifier.UInt8 or TruIdentifier.Int8
+            or TruIdentifier.Float8E4M3 or TruIdentifier.Float8E5M2 => 1,
         TruIdentifier.UInt16 or TruIdentifier.Int16 or TruIdentifier.Float16 or TruIdentifier.BFloat16 => 2,
         TruIdentifier.UInt32 or TruIdentifier.Int32 or TruIdentifier.Float32 => 4,
         TruIdentifier.UInt64 or TruIdentifier.Int64 or TruIdentifier.Float64 => 8,
@@ -77,6 +78,8 @@ public abstract class Tensor
         TruIdentifier.Float64 => typeof(double),
         TruIdentifier.Float16 => typeof(Float16),
         TruIdentifier.BFloat16 => typeof(BFloat16),
+        TruIdentifier.Float8E4M3 => typeof(Float8E4M3),
+        TruIdentifier.Float8E5M2 => typeof(Float8E5M2),
         _ => null,
     };
 
@@ -99,6 +102,8 @@ public abstract class Tensor
         TruIdentifier.Float64 => typeof(Tensor<double>),
         TruIdentifier.Float16 => typeof(Tensor<Float16>),
         TruIdentifier.BFloat16 => typeof(Tensor<BFloat16>),
+        TruIdentifier.Float8E4M3 => typeof(Tensor<Float8E4M3>),
+        TruIdentifier.Float8E5M2 => typeof(Tensor<Float8E5M2>),
         _ => null,
     };
 
@@ -109,6 +114,8 @@ public abstract class Tensor
         if (type == typeof(double)) return TruIdentifier.Float64;
         if (type == typeof(Float16)) return TruIdentifier.Float16;
         if (type == typeof(BFloat16)) return TruIdentifier.BFloat16;
+        if (type == typeof(Float8E4M3)) return TruIdentifier.Float8E4M3;
+        if (type == typeof(Float8E5M2)) return TruIdentifier.Float8E5M2;
         if (type == typeof(byte)) return TruIdentifier.UInt8;
         if (type == typeof(sbyte)) return TruIdentifier.Int8;
         if (type == typeof(short)) return TruIdentifier.Int16;
@@ -140,6 +147,8 @@ public abstract class Tensor
         TruIdentifier.Float64 => Tensor<double>.FromBytes(shape, bytes),
         TruIdentifier.Float16 => Tensor<Float16>.FromBytes(shape, bytes),
         TruIdentifier.BFloat16 => Tensor<BFloat16>.FromBytes(shape, bytes),
+        TruIdentifier.Float8E4M3 => Tensor<Float8E4M3>.FromBytes(shape, bytes),
+        TruIdentifier.Float8E5M2 => Tensor<Float8E5M2>.FromBytes(shape, bytes),
         _ => throw new ArgumentException($"{element} is not a tensor element type.", nameof(element)),
     };
 
@@ -184,6 +193,8 @@ public abstract class Tensor
             TruIdentifier.Float64 => Tensor<double>.CopyFrom(array),
             TruIdentifier.Float16 => Tensor<Float16>.CopyFrom(array),
             TruIdentifier.BFloat16 => Tensor<BFloat16>.CopyFrom(array),
+            TruIdentifier.Float8E4M3 => Tensor<Float8E4M3>.CopyFrom(array),
+            TruIdentifier.Float8E5M2 => Tensor<Float8E5M2>.CopyFrom(array),
             _ => throw new ArgumentException(
                 $"{elementType?.FullName} cannot be a tensor element type.", nameof(array)),
         };
@@ -276,6 +287,8 @@ public abstract class Tensor
             TruIdentifier.Float64 => Tensor<double>.CopyRegionFrom(array, offset, size),
             TruIdentifier.Float16 => Tensor<Float16>.CopyRegionFrom(array, offset, size),
             TruIdentifier.BFloat16 => Tensor<BFloat16>.CopyRegionFrom(array, offset, size),
+            TruIdentifier.Float8E4M3 => Tensor<Float8E4M3>.CopyRegionFrom(array, offset, size),
+            TruIdentifier.Float8E5M2 => Tensor<Float8E5M2>.CopyRegionFrom(array, offset, size),
             _ => throw new ArgumentException(
                 $"{elementType?.FullName} cannot be a tensor element type.", nameof(array)),
         };
@@ -333,7 +346,8 @@ public abstract class Tensor
 
 /// <summary>
 /// A tensor whose elements are <typeparamref name="T"/>: one of <c>bool</c>, the 8, 16, 32 and
-/// 64-bit integers, <see cref="Float16"/>, <see cref="BFloat16"/>, <c>float</c> or <c>double</c>.
+/// 64-bit integers, <see cref="Float16"/>, <see cref="BFloat16"/>, <see cref="Float8E4M3"/>,
+/// <see cref="Float8E5M2"/>, <c>float</c> or <c>double</c>.
 /// </summary>
 [System.Text.Json.Serialization.JsonConverter(typeof(TensorJsonConverter))]
 public sealed class Tensor<T> : Tensor where T : unmanaged
@@ -506,7 +520,7 @@ public sealed class Tensor<T> : Tensor where T : unmanaged
     }
 
     // Both arrays hold T in host order, whatever their rank, so this is a block copy.
-    // Buffer.BlockCopy takes arrays of primitives only; Float16 and BFloat16 are structs and are pinned.
+    // Buffer.BlockCopy takes arrays of primitives only; Float16, BFloat16 and the FP8 types are structs and are pinned.
     static unsafe void CopyElements(Array source, int sourceOffset, Array destination, int destinationOffset, int count)
     {
         var byteCount = (long)count * elementSize;

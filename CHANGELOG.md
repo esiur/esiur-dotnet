@@ -42,6 +42,47 @@
   preview: a node of this release answers a call request without `Leases` with `ParseError`, and an
   earlier preview answers a leased argument with `ParseError`, fails a `Leased` reply with
   `NotSupported` and answers `GetLeaseRegion` with `NotSupported`.
+- **`Float8E4M3` and `Float8E5M2` tensor elements** (`docs/tensor-quantized.md`). Two new element
+  types, one byte each: TRU `0x1A` is OCP E4M3 (bias 7, no infinities, NaN only at `S.1111.111`,
+  largest finite 448; JSON `dtype` `float8_e4m3fn`) and `0x1B` is OCP E5M2 (the upper byte of a
+  binary16; `float8_e5m2`). `Esiur.Data.Float8E4M3` and `Float8E5M2` hold the bits: the explicit
+  casts from `float` and `double` round to nearest even, once, and do not saturate (an overflow or
+  an infinity becomes NaN in E4M3 and an infinity in E5M2), `FromSingle` and `FromDouble(value,
+  saturate)` clamp to the largest finite value instead, and the implicit casts to `float` and
+  `double` widen exactly. The bits travel unchanged and are never converted to another element
+  type. Like `Float16` and `BFloat16` they are valid only as tensor elements
+  (`TruIdentifier.IsTensorOnly`). The JSON nested-array reader and a list of numbers given for a
+  declared FP8 tensor narrow by the default rule, so `1000` reads as NaN in E4M3.
+- **The well-known record `Esiur.QuantizedTensor`.** TypeDef ids `0xFFFFFFFFFFFFFF00` to
+  `0xFFFFFFFFFFFFFFFF` are reserved for definitions built into every library, held in
+  `Esiur.Data.Types.WellKnownTypeDefs`; `Esiur.Data.QuantizedTensor` is `0xFFFFFFFFFFFFFF01`, a
+  record of the quantized values and their parameters: `Axis` (`byte?`), `BlockSize` (`uint`),
+  `Packing` (`byte`, the codes of `QuantizedPacking`: `Int4`, `UInt4`, `Float4E2M1`), `Scale`
+  (`Tensor<float>`), `Values` (a tensor of `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32` or an FP8
+  type), `Width` (`uint`) and `ZeroPoint` (`Tensor?`). It covers per-tensor, per-axis and blocked
+  quantization and 4-bit values packed two to a byte. It is written as `LocalType64` on a
+  connection too, is never fetched, cached per domain or synced, is left out of `LinkTypeDefs`,
+  and `TypeDefById` answers it with a fixed `TypeDefInfo`. A definition a peer sends for an id in
+  the range is refused (`TypeDef 18446744073709551361 is well-known and is never taken from a
+  peer.`), and so are `RemoteType64` with such an id and an id with no built-in definition.
+  `RegisterDynamicTypeDef` refuses the range, and a local type named `Esiur.QuantizedTensor` is
+  refused.
+- **Validation at the member boundary.** `QuantizedTensor.Validate()` checks the shapes and element
+  types of the fields, never the elements, and throws `QuantizedTensorException` with the rule's
+  message. It runs on a top-level record when a property is set, an event is emitted, a call is
+  composed or a proxy writes a property, all before anything is stored or sent; a return value that
+  fails is answered Execution `RuntimeException`. On receipt an argument or a written property is
+  answered the same, a reply fails locally and releases its leases, an attach fails, and a
+  `PropertyModified` or an event is dropped. Leased fields are checked from their heads before any
+  load. `Dequantize()` gives the `Tensor<float>` in one evaluation order (binary64, rounded once),
+  and `QuantizedTensor.FromLeased(LeasedRecord)` makes a record taken under the handle API whole.
+- The journal's byte bound counts the tensors inside a `QuantizedTensor`. `MongoDBStore` and
+  `EntityStore` refuse a resource with a property of that type when it is put into them
+  (``Property `Weights` of type Esiur.QuantizedTensor has no stored form.``). `TypeDefGenerator`
+  maps the record to `Esiur.Data.QuantizedTensor`, and the CLI's TypeScript generator imports it
+  from `esiur`.
+- **Breaking for 4.0 previews.** An earlier 4.0 preview rejects a tensor of `0x1A` or `0x1B` and
+  fails to resolve TypeDef `0xFFFFFFFFFFFFFF01`.
 
 ## 4.0.0-preview.1
 

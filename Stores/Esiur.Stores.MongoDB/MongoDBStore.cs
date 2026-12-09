@@ -336,6 +336,12 @@ public class MongoDBStore : IStore, IRegionStore
             if (resource == this)
                 return true;
 
+            // A well-known record has no stored form in this version (docs/tensor-quantized.md,
+            // "Properties, regions, the journal and storage"): refused before anything is written.
+            foreach (var pt in resource.Instance.Definition.Properties)
+                if (pt.ValueType is TruTypeDef { TypeDef: var valueTypeDef } && WellKnownTypeDefs.IsWellKnown(valueTypeDef))
+                    throw new NotSupportedException($"Property `{pt.Name}` of type {valueTypeDef.Name} has no stored form.");
+
             var attrs = resource.Instance.GetAttributes();
 
             foreach (var kv in resources)

@@ -107,6 +107,11 @@ namespace Esiur.Data
                     // this is remote in respect to the connection and the local typedef id is used.
                     WriteTypeReference(rt, isLocal: false, Nullable, remoteTypeDef.LocalTypeDefId);
             }
+            else if (TypeDef is LocalTypeDef wellKnown && WellKnownTypeDefs.IsWellKnown(wellKnown))
+            {
+                // A well-known definition means the same to every receiver: always LocalType64.
+                WriteTypeReference(rt, isLocal: true, Nullable, wellKnown.Id);
+            }
             else if (TypeDef is LocalTypeDef localTypeDef)
             {
                 if (connection == null)

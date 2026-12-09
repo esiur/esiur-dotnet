@@ -9,6 +9,7 @@ using Esiur.Data;
 using Esiur.Data.Types;
 using Esiur.Misc;
 using Esiur.Net.Packets;
+using Esiur.Resource;
 
 namespace Esiur.Protocol;
 
@@ -34,7 +35,9 @@ partial class EpConnection
         var warehouse = Instance?.Warehouse;
 
         var cached = warehouse?.GetCachedRemoteTypeDefs(_remoteDomain)
-                         .Where(definition => definition.Id != 0 && !string.IsNullOrEmpty(definition.Name))
+                         .Where(definition => definition.Id != 0 && !string.IsNullOrEmpty(definition.Name)
+                                              // A well-known id is never synced (docs/tensor-quantized.md).
+                                              && !WellKnownTypeDefs.IsWellKnown(definition.Id))
                          .ToList()
                      ?? new List<RemoteTypeDef>();
 
@@ -127,18 +130,40 @@ partial class EpConnection
         return reply;
     }
 
-    AsyncReply<bool> ApplyTypeDefSync(List<RemoteTypeDef> requested, TypeDefSyncInfo info)
+    internal AsyncReply<bool> ApplyTypeDefSync(List<RemoteTypeDef> requested, TypeDefSyncInfo info)
     {
         var warehouse = Instance.Warehouse;
         var result = new AsyncReply<bool>();
 
-        var removed = info.Removed ?? new List<ulong>();
-        var updates = info.Updated ?? new List<TypeDefUpdate>();
+        var removed = new List<ulong>(info.Removed ?? new List<ulong>());
+        var updates = new List<TypeDefUpdate>();
         var moves = new List<(ulong OldId, ulong NewId)>();
+
+        // A well-known definition is built in and never taken from a peer: a move or an update to
+        // or from an id in the reserved range is a removal, and its bytes are never parsed.
         foreach (var move in info.Moved ?? new List<TypeDefIdMove>())
-            moves.Add((move.OldId, move.NewId));
-        foreach (var update in updates)
-            moves.Add((update.OldId, update.NewId));
+        {
+            if (WellKnownTypeDefs.IsWellKnown(move.OldId) || WellKnownTypeDefs.IsWellKnown(move.NewId))
+                removed.Add(move.OldId);
+            else
+                moves.Add((move.OldId, move.NewId));
+        }
+
+        foreach (var update in info.Updated ?? new List<TypeDefUpdate>())
+        {
+            // The id inside the payload is read before anything is parsed: an update whose payload
+            // names a well-known id, an id other than its new one, or no readable id is dropped as
+            // a removal too (docs/typedef-sync.md: updated definitions come with their new ids).
+            if (WellKnownTypeDefs.IsWellKnown(update.OldId) || WellKnownTypeDefs.IsWellKnown(update.NewId)
+                || !TryReadTypeDefPayloadId(update.Definition, warehouse, out var payloadId)
+                || WellKnownTypeDefs.IsWellKnown(payloadId) || payloadId != update.NewId)
+                removed.Add(update.OldId);
+            else
+            {
+                updates.Add(update);
+                moves.Add((update.OldId, update.NewId));
+            }
+        }
 
         // The layouts of definitions that are about to change in place, captured before the change.
         var previousLayouts = new Dictionary<RemoteTypeDef, TypeDefLayout>();
@@ -188,6 +213,125 @@ partial class EpConnection
         bag.Seal();
         bag.Then(_ => Finished()).Error(ex => result.TriggerError(ex));
         return result;
+    }
+
+    /// <summary>
+    /// The TypeDef id a <c>TypeDefInfo</c> or legacy TypeDef payload carries, read without parsing
+    /// the rest of it: a whole parse can meet member types that name other remote definitions,
+    /// which only the asynchronous resolver can fetch. The <c>TypeDefInfo</c> id is field 1 of its
+    /// indexed map, so the map is walked only up to that field.
+    /// </summary>
+    internal static bool TryReadTypeDefPayloadId(byte[]? data, Warehouse? warehouse, out ulong id)
+    {
+        id = 0;
+
+        try
+        {
+            if (data == null || data.Length < 1)
+                return false;
+
+            if ((data[0] & 0xC7) != (byte)TduIdentifier.TypeDef)
+            {
+                // Legacy form: the kind byte, then the id, little-endian.
+                if (data.Length < 9)
+                    return false;
+                id = data.GetUInt64(1, Endian.Little);
+                return true;
+            }
+
+            var ends = (uint)data.Length;
+            var outer = PayloadTdu(data, 0, ends, warehouse);
+            var map = PayloadTdu(data, outer.PayloadOffset, outer.PayloadOffset + (uint)outer.PayloadLength, warehouse);
+            if (map.Metadata is not TruComposite composite || composite.Identifier != TruIdentifier.TypedMap
+                || composite.SubTypes.Length != 2)
+                return false;
+
+            var mapEnds = map.PayloadOffset + (uint)map.PayloadLength;
+            var keys = PayloadTdu(data, map.PayloadOffset, mapEnds, warehouse);
+            var values = PayloadTdu(data, keys.PayloadOffset + (uint)keys.PayloadLength, mapEnds, warehouse);
+
+            var indexes = new List<ulong>();
+            foreach (var key in Elements(keys, composite.SubTypes[0], warehouse))
+            {
+                var value = Codec.ParseSync(key, warehouse);
+                if (!IsWhole(value, out var index))
+                    return false;
+                indexes.Add(index);
+            }
+
+            var position = 0;
+            foreach (var element in Elements(values, composite.SubTypes[1], warehouse))
+            {
+                if (position >= indexes.Count)
+                    break;
+
+                if (indexes[position++] == 1)
+                    return IsWhole(Codec.ParseSync(element, warehouse), out id);
+            }
+
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+
+        static ParsedTdu PayloadTdu(byte[] data, uint offset, uint ends, Warehouse? warehouse)
+        {
+            var parsed = ParsedTdu.ParseSync(data, offset, ends, warehouse);
+            if (parsed.Class == TduClass.Invalid || parsed.TotalLength == 0)
+                throw new InvalidOperationException("The TypeDef payload holds an incomplete value.");
+            return parsed;
+        }
+
+        // The elements of an array TDU, with a continuation or a type of target resolved.
+        static IEnumerable<ParsedTdu> Elements(ParsedTdu array, Tru declared, Warehouse? warehouse)
+        {
+            var ends = array.PayloadOffset + (uint)array.PayloadLength;
+            var offset = array.PayloadOffset;
+            ParsedTdu? previous = null;
+
+            while (offset < ends)
+            {
+                var current = PayloadTdu(array.Data, offset, ends, warehouse);
+
+                if (current.Identifier == TduIdentifier.TypeContinuation && previous != null)
+                {
+                    current.Class = previous.Value.Class;
+                    current.Identifier = previous.Value.Identifier;
+                    current.Metadata = previous.Value.Metadata;
+                    current.Exponent = previous.Value.Exponent;
+                    current.Index = previous.Value.Index;
+                }
+                else if (current.Identifier == TduIdentifier.TypeOfTarget)
+                {
+                    current.Class = TduClass.Typed;
+                    current.Identifier = TduIdentifier.Typed;
+                    current.Metadata = declared;
+                    current.Index = (int)TduIdentifier.Typed & 0x7;
+                }
+
+                yield return current;
+                offset += (uint)current.TotalLength;
+                previous = current;
+            }
+        }
+
+        static bool IsWhole(object? value, out ulong result)
+        {
+            switch (value)
+            {
+                case byte x: result = x; return true;
+                case ushort x: result = x; return true;
+                case uint x: result = x; return true;
+                case ulong x: result = x; return true;
+                case sbyte x when x >= 0: result = (ulong)x; return true;
+                case short x when x >= 0: result = (ulong)x; return true;
+                case int x when x >= 0: result = (ulong)x; return true;
+                case long x when x >= 0: result = (ulong)x; return true;
+                default: result = 0; return false;
+            }
+        }
     }
 
     // Resources already attached (a reconnect keeps them) map their index-keyed state onto the

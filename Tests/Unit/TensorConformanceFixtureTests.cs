@@ -13,7 +13,7 @@ namespace Esiur.Tests.Unit;
 // implementation (esiur-ts/tools/gen-tensor-fixture.mjs). Every entry is checked in both
 // directions: this encoder must produce the same bytes, and this decoder must read them back
 // to the same value.
-public class TensorConformanceFixtureTests
+public partial class TensorConformanceFixtureTests
 {
     static readonly JsonElement Fixture = ReadFixture();
 
@@ -74,6 +74,7 @@ public class TensorConformanceFixtureTests
                      "heads", "headRejects", "chunkPlans", "regionLogs", "regionReads", "regionWrites",
                      "reattach",
                      "leasedCalls", "leasedReplies", "leaseReads", "leaseChoices", "leaseRejects", "leaseScripts",
+                     "float8Narrowing", "wellKnown", "quantized", "quantizedAccepts", "quantizedRejects",
                  })
             Assert.NotEmpty(Fixture.GetProperty(section).EnumerateArray());
     }
@@ -991,11 +992,18 @@ public class TensorConformanceFixtureTests
 
     static readonly Warehouse LeaseWarehouse = new();
 
-    static readonly Dictionary<int, Type> LeaseRecords = new[] { typeof(LeasedLayer), typeof(LeasedOuter) }
-        .ToDictionary(type => (int)LeaseWarehouse.GetLocalTypeDefByType(type).Id);
+    static readonly Dictionary<ulong, Type> LeaseRecords = new[] { typeof(LeasedLayer), typeof(LeasedOuter) }
+        .ToDictionary(type => LeaseWarehouse.GetLocalTypeDefByType(type).Id);
 
-    static TypeDef LeaseTypeDef(int typeDefId)
-        => LeaseWarehouse.GetLocalTypeDefByType(LeaseRecords[typeDefId]);
+    // TypeDef ids are decimal strings in the fixture: 18446744073709551361 is past a double.
+    static ulong TypeDefIdOf(JsonElement record) => ulong.Parse(record.GetProperty("typeDefId").GetString()!);
+
+    // An id in the reserved range is the built-in well-known definition, never one of the
+    // fixture's records or of the lease warehouse.
+    static TypeDef LeaseTypeDef(ulong typeDefId)
+        => WellKnownTypeDefs.IsWellKnown(typeDefId)
+            ? WellKnownTypeDefs.GetById(typeDefId)!
+            : LeaseWarehouse.GetLocalTypeDefByType(LeaseRecords[typeDefId]);
 
     // A connection that reads with the lease warehouse, as a node of it does.
     static EpConnection LeaseConnection()
@@ -1061,7 +1069,7 @@ public class TensorConformanceFixtureTests
 
         if (value.TryGetProperty("record", out var record))
             return new LeasedRecord(
-                LeaseTypeDef(record.GetProperty("typeDefId").GetInt32()),
+                LeaseTypeDef(TypeDefIdOf(record)),
                 record.GetProperty("fields").EnumerateArray().Select(LeaseArgument).ToArray());
 
         if (value.TryGetProperty("tuple", out var tuple))
@@ -1073,6 +1081,16 @@ public class TensorConformanceFixtureTests
 
         if (value.TryGetProperty("int32List", out var int32List))
             return int32List.EnumerateArray().Select(x => x.GetInt32()).ToList();
+
+        // The kinds of the record's other fields, each written as its declared TRU.
+        if (value.TryGetProperty("null", out _))
+            return null!;
+
+        if (value.TryGetProperty("uint8", out var uint8))
+            return uint8.GetByte();
+
+        if (value.TryGetProperty("uint32", out var uint32))
+            return uint32.GetUInt32();
 
         return JournalValue(value);
     }
@@ -1091,7 +1109,7 @@ public class TensorConformanceFixtureTests
         }
         else if (expected.TryGetProperty("record", out var record))
         {
-            var typeDef = LeaseTypeDef(record.GetProperty("typeDefId").GetInt32());
+            var typeDef = LeaseTypeDef(TypeDefIdOf(record));
             var fields = record.GetProperty("fields").EnumerateArray().ToArray();
             IReadOnlyList<object?> values = actual is LeasedRecord leased
                 ? leased.Values
@@ -1100,7 +1118,7 @@ public class TensorConformanceFixtureTests
             if (actual is LeasedRecord composite)
                 Assert.Same(typeDef, composite.TypeDef);
             else
-                Assert.IsType(LeaseRecords[record.GetProperty("typeDefId").GetInt32()], actual);
+                Assert.IsType(((LocalTypeDef)typeDef).DefinedType, actual);
 
             Assert.Equal(fields.Length, values.Count);
             for (var i = 0; i < fields.Length; i++)
@@ -1123,6 +1141,21 @@ public class TensorConformanceFixtureTests
             var values = Assert.IsAssignableFrom<System.Collections.IEnumerable>(actual);
             Assert.Equal(int32List.EnumerateArray().Select(x => x.GetInt32()).ToArray(),
                 values.Cast<object>().Select(x => Convert.ToInt32(x, System.Globalization.CultureInfo.InvariantCulture)).ToArray());
+        }
+        else if (expected.TryGetProperty("null", out _))
+        {
+            Assert.Null(actual);
+        }
+        else if (expected.TryGetProperty("uint8", out var uint8))
+        {
+            // A reader boxes a number at the width it was written; the kind is the declared TRU's.
+            Assert.NotNull(actual);
+            Assert.Equal(uint8.GetByte(), Convert.ToByte(actual, System.Globalization.CultureInfo.InvariantCulture));
+        }
+        else if (expected.TryGetProperty("uint32", out var uint32))
+        {
+            Assert.NotNull(actual);
+            Assert.Equal(uint32.GetUInt32(), Convert.ToUInt32(actual, System.Globalization.CultureInfo.InvariantCulture));
         }
         else
         {
@@ -1278,11 +1311,13 @@ public class TensorConformanceFixtureTests
 
         foreach (var record in records)
         {
-            var typeDefId = record.GetProperty("typeDefId").GetInt32();
+            var typeDefId = TypeDefIdOf(record);
+            // The records the vectors name are the fixture's own; a well-known one is never among them.
+            Assert.False(WellKnownTypeDefs.IsWellKnown(typeDefId));
             Assert.Equal(record.GetProperty("name").GetString(), LeaseRecords[typeDefId].Name);
 
             var typeDef = LeaseTypeDef(typeDefId);
-            Assert.Equal((ulong)typeDefId, typeDef.Id);
+            Assert.Equal(typeDefId, typeDef.Id);
             var fields = record.GetProperty("fields").EnumerateArray().ToArray();
             Assert.Equal(fields.Length, typeDef.Properties.Length);
 

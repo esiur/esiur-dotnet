@@ -132,6 +132,12 @@ public class EntityStore : IStore, IResourceJournalStore
         if (resource == this)
             return new AsyncReply<bool>(true);
 
+        // A well-known record has no stored form in this version (docs/tensor-quantized.md,
+        // "Properties, regions, the journal and storage"): refused before anything is kept.
+        foreach (var pt in resource.Instance.Definition.Properties)
+            if (pt.ValueType is TruTypeDef { TypeDef: var valueTypeDef } && WellKnownTypeDefs.IsWellKnown(valueTypeDef))
+                throw new NotSupportedException($"Property `{pt.Name}` of type {valueTypeDef.Name} has no stored form.");
+
         var type = ResourceProxy.GetBaseType(resource);
 
 

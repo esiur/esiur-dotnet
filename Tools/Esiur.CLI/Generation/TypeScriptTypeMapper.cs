@@ -1,4 +1,5 @@
 using Esiur.Data;
+using Esiur.Data.Types;
 
 namespace Esiur.CLI.Generation;
 
@@ -24,6 +25,9 @@ public static class TypeScriptTypeMapper
 
     static string MapCore(Tru type, IReadOnlyDictionary<ulong, string> names) => type switch
     {
+        // esiur-ts has the well-known record built in, as its QuantizedTensor class (exported
+        // from "esiur"); no interface is generated for it.
+        TruTypeDef { TypeDef.Id: WellKnownTypeDefs.QuantizedTensorId } => "QuantizedTensor",
         TruTypeDef { TypeDef: not null } reference =>
             names.TryGetValue(reference.TypeDef.Id, out var name) ? name : "unknown",
         TruTypeDef => "unknown",
@@ -58,6 +62,7 @@ public static class TypeScriptTypeMapper
             or TruIdentifier.UInt16 or TruIdentifier.Int16
             or TruIdentifier.UInt32 or TruIdentifier.Int32
             or TruIdentifier.Float16 or TruIdentifier.BFloat16
+            or TruIdentifier.Float8E4M3 or TruIdentifier.Float8E5M2
             or TruIdentifier.Float32 or TruIdentifier.Float64 => "number",
         // esiur-ts decodes 64-bit integers as `bigint` to avoid precision loss.
         TruIdentifier.Int64 or TruIdentifier.UInt64 => "bigint",
@@ -80,6 +85,16 @@ public static class TypeScriptTypeMapper
         null => false,
         TruPrimitive primitive => primitive.Identifier == TruIdentifier.Decimal,
         TruComposite composite => composite.SubTypes.Any(UsesDecimal128),
+        _ => false,
+    };
+
+    /// <summary>True when any type reachable from <paramref name="type"/> is the well-known
+    /// <c>Esiur.QuantizedTensor</c>, so the emitter knows whether to import it.</summary>
+    public static bool UsesQuantizedTensor(Tru? type) => type switch
+    {
+        null => false,
+        TruTypeDef { TypeDef.Id: WellKnownTypeDefs.QuantizedTensorId } => true,
+        TruComposite composite => composite.SubTypes.Any(UsesQuantizedTensor),
         _ => false,
     };
 

@@ -378,6 +378,11 @@ public sealed class ResourceJournalBuffer : IResourceJournalStore
     {
         Tensor tensor => tensor.ByteLength,
         TensorRegion region => region.Value.ByteLength,
+        // The tensors of a QuantizedTensor count toward the bound as a tensor value does
+        // (docs/tensor-quantized.md, "Properties, regions, the journal and storage").
+        QuantizedTensor quantized => (quantized.Scale?.ByteLength ?? 0)
+                                     + (quantized.Values?.ByteLength ?? 0)
+                                     + (quantized.ZeroPoint?.ByteLength ?? 0),
         _ => 0,
     };
 

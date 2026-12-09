@@ -37,6 +37,15 @@ namespace Esiur.Data
         /// <summary>bfloat16: the upper half of an IEEE-754 single. Valid only as a tensor element type.</summary>
         BFloat16 = 0x19,
 
+        /// <summary>
+        /// OCP E4M3 (<c>float8_e4m3fn</c>): bias 7, no infinities, NaN only at <c>S.1111.111</c>.
+        /// Valid only as a tensor element type.
+        /// </summary>
+        Float8E4M3 = 0x1A,
+
+        /// <summary>OCP E5M2 (<c>float8_e5m2</c>): the upper byte of a binary16. Valid only as a tensor element type.</summary>
+        Float8E5M2 = 0x1B,
+
         //Enum = 0x44,
         //TypedResource = 0x45, // Followed by UUID
         //TypedRecord = 0x46, // Followed by UUID
@@ -64,6 +73,24 @@ namespace Esiur.Data
         Tuple5 = 0x68,
         Tuple6 = 0x70,
         Tuple7 = 0x78
+    }
+
+    public static class TruIdentifierExtensions
+    {
+        extension(TruIdentifier)
+        {
+            /// <summary>
+            /// Whether an identifier is valid only as the element type of a tensor: <c>Float16</c>,
+            /// <c>BFloat16</c>, <c>Float8E4M3</c> and <c>Float8E5M2</c>. None of them is a value of
+            /// its own, the element of a typed list, the value of a typed map or a tuple item.
+            /// </summary>
+            public static bool IsTensorOnly(TruIdentifier identifier) => identifier switch
+            {
+                TruIdentifier.Float16 or TruIdentifier.BFloat16
+                    or TruIdentifier.Float8E4M3 or TruIdentifier.Float8E5M2 => true,
+                _ => false,
+            };
+        }
     }
 
 }

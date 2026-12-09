@@ -613,6 +613,10 @@ public class Instance
 		if (mismatch != null)
 			throw new ArgumentException($"Property `{pt.Name}` {mismatch}");
 
+		// A QuantizedTensor that breaks a rule of its own is refused the same way, whatever the
+		// property declares (docs/tensor-quantized.md, "Validation").
+		QuantizedTensor.Refuse(value);
+
 		IResource res;
 		if (this.resource.TryGetTarget(out res))
 		{
@@ -1008,6 +1012,10 @@ public class Instance
 
 	internal void EmitCustomResourceEvent(object issuer, Func<Session, bool> receivers, EventDef eventDef, object value)
 	{
+		// An event argument that is a QuantizedTensor breaking its own rules is refused before
+		// it is journaled or sent (docs/tensor-quantized.md, "Validation").
+		QuantizedTensor.Refuse(value);
+
 		IResource res;
 		if (this.resource.TryGetTarget(out res))
 		{
@@ -1066,6 +1074,8 @@ public class Instance
 		var mismatch = TruTensor.DescribeMismatch(eventDef.ArgumentType, value);
 		if (mismatch != null)
 			throw new ArgumentException($"Event `{eventDef.Name}` {mismatch}");
+
+		QuantizedTensor.Refuse(value);
 
 		lock (journalSync)
 		{

@@ -184,7 +184,7 @@ under a new sequence.
 id with one query in `_id` order. For each chunk number it takes the last chunk at or below `seq`
 and copies it into place. Then it checks what it can:
 
-* the manifest names a known version, a `dtype` of the thirteen names and a shape whose size does not
+* the manifest names a known version, a `dtype` of the fifteen names and a shape whose size does not
   overflow;
 * every chunk has the length its number implies;
 * no chunk number is beyond the shape.

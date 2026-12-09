@@ -278,6 +278,9 @@ public class LocalTypeDef:TypeDef
 
         DefinitionAttributeReader.Apply(type, this);
 
+        // A well-known definition's name means the same in every library; no local type takes it.
+        if (WellKnownTypeDefs.GetByName(_typeName) != null)
+            throw WellKnownTypeDefs.ReservedNameError(_typeName);
 
         warehouse.TryRegisterLocalTypeDef(this);
 
@@ -364,6 +367,37 @@ public class LocalTypeDef:TypeDef
                 Annotations.Add(ann.Key, ann.Value);
         }
 
+    }
+
+    /// <summary>
+    /// A definition with a fixed id, name, kind and fields, built by hand and registered nowhere:
+    /// the well-known definitions (<see cref="WellKnownTypeDefs"/>). <c>Version</c> is 1, and each
+    /// field is bound to the property of <paramref name="definedType"/> with its name, so the
+    /// record paths compose and create it as any local record.
+    /// </summary>
+    internal LocalTypeDef(ulong id, string name, TypeDefKind kind, Type definedType, (string Name, Tru Type)[] fields)
+    {
+        _typeId = id;
+        _typeName = name;
+        _typeDefKind = kind;
+        _version = 1;
+        _definedType = definedType;
+
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var property = definedType.GetProperty(fields[i].Name)
+                ?? throw new InvalidOperationException($"{definedType.FullName} has no property {fields[i].Name}.");
+
+            _properties.Add(new PropertyDef
+            {
+                Definition = this,
+                Name = fields[i].Name,
+                Index = (ushort)i,
+                ValueType = fields[i].Type,
+                PropertyInfo = property,
+                OrderingControl = OrderingControl.Strict,
+            });
+        }
     }
 
     //public override byte[] Compose(EpConnection connection)

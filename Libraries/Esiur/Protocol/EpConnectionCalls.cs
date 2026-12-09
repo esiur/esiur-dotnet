@@ -232,6 +232,15 @@ partial class EpConnection
                 GiveUpCall(callbackId);
         });
 
+        // A QuantizedTensor argument that breaks a rule of its own fails the call here, before
+        // anything is leased or sent; a relay forwards what it was given unchecked
+        // (docs/tensor-quantized.md, "Validation").
+        if (!call.Options.Forward && EpConnection.QuantizedArgumentsRefusal(call.Arguments) is AsyncException refused)
+        {
+            FailCall(callbackId, reply, state, refused);
+            return reply;
+        }
+
         var keys = call.Arguments is Map<byte, object> indexed ? indexed.Keys.ToArray() : null;
         var values = call.Arguments is Map<byte, object> map
             ? keys!.Select(key => (object?)map[key]).ToArray()
@@ -1015,8 +1024,20 @@ partial class EpConnection
             return;
         }
 
+        // A QuantizedTensor result is checked by its own rules from its heads' descriptors,
+        // before anything is read; one that fails releases the result's leases. A relay passes it
+        // on unchecked (docs/tensor-quantized.md, "Heads and leases").
+        var quantizedRefusal = state.Options.Forward ? null : QuantizedTensor.RefusalOf(read.Value);
+
         if (state.Options.Leased)
         {
+            if (quantizedRefusal != null)
+            {
+                LeaseTables.ReleaseHandles(handles);
+                req.TriggerError(quantizedRefusal);
+                return;
+            }
+
             req.Trigger(ReplaceLeaseRefs(read.Value, reference => values[reference], keepRecord: true));
             return;
         }
@@ -1049,6 +1070,15 @@ partial class EpConnection
                 req.TriggerError(refused);
                 return;
             }
+        }
+
+        // Then the record's own rules, as the node runs its step 3 before its step 4; then
+        // MaximumResultLoad, in the load below.
+        if (quantizedRefusal != null)
+        {
+            LeaseTables.ReleaseHandles(handles);
+            req.TriggerError(quantizedRefusal);
+            return;
         }
 
         var forwardedBytes = forwarded.Sum(entry => entry.Source.Head.ByteLength);
@@ -1216,8 +1246,18 @@ partial class EpConnection
         if (!LeaseTables.IsSession(session))
             return null;
 
+        // A QuantizedTensor argument is checked by its own rules (docs/tensor-quantized.md,
+        // "Validation"). A relay forwards it unchecked; the node that binds it checks it.
+        AsyncException? QuantizedRefusal() => relay ? null : EpConnection.QuantizedArgumentsRefusal(read.Arguments);
+
         if (read.Leases.Length == 0)
+        {
+            var refused = QuantizedRefusal();
+            if (refused != null)
+                return Answer(refused.Type, (ushort)refused.Code, refused.Message);
+
             return new BoundCall(read.Arguments, new ServedCall(relay, session, null));
+        }
 
         // Returns to owner: this side's own leases, used as they are; they are not idle while the call runs.
         var bound = new Dictionary<LeaseRef, object?>();
@@ -1272,6 +1312,15 @@ partial class EpConnection
                 releaseNamed();
                 return Answer(refused.Type, (ushort)refused.Code, refused.Message);
             }
+        }
+
+        // Then a QuantizedTensor's own rules, a field that is a head checked by its descriptor,
+        // so a record that fails loads nothing (docs/tensor-quantized.md, "Heads and leases").
+        var quantizedRefusal = QuantizedRefusal();
+        if (quantizedRefusal != null)
+        {
+            releaseNamed();
+            return Answer(quantizedRefusal.Type, (ushort)quantizedRefusal.Code, quantizedRefusal.Message);
         }
 
         var held = new List<(LeaseRef Ref, TensorLease Handle)>();
@@ -1465,6 +1514,17 @@ partial class EpConnection
             ReleaseForwarded(result, call);
             SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
                 $"Return value of `{ft.Name}` {mismatch}");
+            call.End();
+            return;
+        }
+
+        // A QuantizedTensor result that breaks a rule of its own is answered as a refused one
+        // is; a relay passes the upstream result on unchecked (docs/tensor-quantized.md,
+        // "Validation").
+        var refused = call.Relay ? null : QuantizedTensor.RefusalOf(result);
+        if (refused != null)
+        {
+            SendError(refused.Type, callback, (ushort)refused.Code, refused.Message);
             call.End();
             return;
         }

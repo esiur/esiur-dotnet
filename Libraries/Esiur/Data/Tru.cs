@@ -726,7 +726,7 @@ namespace Esiur.Data
                 return new ParseResult<TruTensor>(tensor, offset - oOffset);
             }
 
-            if (identifier == TruIdentifier.Float16 || identifier == TruIdentifier.BFloat16)
+            if (TruIdentifier.IsTensorOnly(identifier))
                 throw new ParserLimitException($"{identifier} is valid only as the element type of a tensor.");
 
             if ((header & 0x40) > 0)
@@ -785,6 +785,13 @@ namespace Esiur.Data
                     {
                         throw new Exception("Invalid identifier.");
                     }
+
+                    // A well-known definition is built in: resolved before the warehouse and
+                    // before any fetch (docs/tensor-quantized.md, "Well-known definitions").
+                    if (WellKnownTypeDefs.IsWellKnown(typeDefId))
+                        return new ParseResult<TruTypeDef>(
+                            new TruTypeDef(nullable, WellKnownTypeDefs.Resolve(typeDefId, isRemote)),
+                            offset - oOffset);
 
                     // try to get the typedef from the warehouse.
 
@@ -877,7 +884,7 @@ namespace Esiur.Data
                 return new ParseResult<TruTensor>(tensor, offset - oOffset);
             }
 
-            if (identifier == TruIdentifier.Float16 || identifier == TruIdentifier.BFloat16)
+            if (TruIdentifier.IsTensorOnly(identifier))
                 throw new ParserLimitException($"{identifier} is valid only as the element type of a tensor.");
 
             if ((header & 0x40) > 0)
@@ -936,6 +943,13 @@ namespace Esiur.Data
                     {
                         throw new Exception("Invalid identifier.");
                     }
+
+                    // A well-known definition is built in: resolved before the warehouse and
+                    // before any fetch (docs/tensor-quantized.md, "Well-known definitions").
+                    if (WellKnownTypeDefs.IsWellKnown(typeDefId))
+                        return new ParseResult<TruTypeDef>(
+                            new TruTypeDef(nullable, WellKnownTypeDefs.Resolve(typeDefId, isRemote)),
+                            offset - oOffset);
 
                     // try to get the typedef from the warehouse.
 
