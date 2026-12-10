@@ -43,7 +43,7 @@ public class QuantizedTensorIntegrationTests
 
     static QuantizedTensor PerChannel() => new()
     {
-        Axis = 0,
+        Blocks = QuantizedTensor.PerAxis(2, 0),
         Scale = new Tensor<float>(new[] { 0.5f, 0.25f }, 2),
         Values = new Tensor<sbyte>(new sbyte[] { 1, -2, 3, -4, 5, -6 }, 2, 3),
     };
@@ -102,7 +102,7 @@ public class QuantizedTensorIntegrationTests
         var index = remote.Instance.Definition.GetFunctionDefByName("Echo").Index;
         var result = Assert.IsType<QuantizedTensor>(await Await(remote._Invoke(index, new object[] { PerChannel() })));
 
-        Assert.Equal((byte?)0, result.Axis);
+        Assert.Equal(new uint[] { 1, 0 }, result.Blocks);
         Assert.Equal(new[] { 0.5f, 0.25f }, Assert.IsType<Tensor<float>>(result.Scale).ToArray());
         Assert.Equal(new sbyte[] { 1, -2, 3, -4, 5, -6 }, Assert.IsType<Tensor<sbyte>>(result.Values).ToArray());
         Assert.Equal(new[] { 0.5f, -1f, 1.5f, -1f, 1.25f, -1.5f }, result.Dequantize().ToArray());

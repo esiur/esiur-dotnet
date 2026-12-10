@@ -617,6 +617,9 @@ public static class Leases
         var offset = tdu.PayloadOffset;
         var ends = offset + (uint)tdu.PayloadLength;
 
+        // The integer fields of the built-in record are judged by the type they were sent as.
+        var quantized = ReferenceEquals(typeDef, WellKnownTypeDefs.QuantizedTensor);
+
         for (var i = 0; i < properties.Length; i++)
         {
             var current = await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection!);
@@ -632,12 +635,18 @@ public static class Leases
             }
             else
             {
+                var ownType = current.Identifier != TduIdentifier.TypeContinuation
+                    && current.Identifier != TduIdentifier.TypeOfTarget;
+
                 if (current.Identifier == TduIdentifier.TypeContinuation && previous != null)
                     TakeTypeOf(ref current, previous.Value);
                 else if (current.Identifier == TduIdentifier.TypeOfTarget)
                     TakeDeclared(ref current, properties[i].ValueType);
 
                 values[i] = await Settle(Codec.ParseAsync(current, connection!, options.RequestSequence!));
+
+                if (quantized && ownType)
+                    values[i] = QuantizedTensor.NoteField(i, values[i], tdu.Data, offset, current.TotalLength);
             }
 
             if (current.TotalLength == 0)

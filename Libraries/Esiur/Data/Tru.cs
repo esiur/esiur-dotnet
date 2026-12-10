@@ -857,7 +857,8 @@ namespace Esiur.Data
                     }
                     // @TODO: Need Tuples
 
-                    if (runtimeType != null && nullable)
+                    // An array or a map is a reference type and is nullable as it is, as in ParseAsync.
+                    if (runtimeType != null && runtimeType.IsValueType && nullable)
                     {
                         runtimeType = typeof(Nullable<>).MakeGenericType(runtimeType);
                     }

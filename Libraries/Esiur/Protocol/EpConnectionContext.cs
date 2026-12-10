@@ -80,7 +80,7 @@ public class EpConnectionContext : IResourceContext
     public int? MaximumPendingLeaseReads { get; set; }
 
     /// <summary>See <see cref="EpConnection.LeaseCopies"/>.</summary>
-    public bool? LeaseCopies { get; set; }
+    public LeaseCopies? LeaseCopies { get; set; }
 
     /// <summary>See <see cref="EpConnection.LeaseReadWindow"/>.</summary>
     public int? LeaseReadWindow { get; set; }

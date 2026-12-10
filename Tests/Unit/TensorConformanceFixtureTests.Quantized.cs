@@ -232,26 +232,33 @@ public partial class TensorConformanceFixtureTests
 
     // A ragged `Values` (docs/tensor-ragged.md, "Inside other values") fits no property of the
     // record: the record keeps its fields as they came, as a reader does.
+    // So does a ragged `Scale`, since the field is declared `Dynamic`.
     static QuantizedTensor QuantizedOf(JsonElement fields)
-        => HasRaggedShape(fields.GetProperty("Values"))
+        => HasRaggedShape(fields.GetProperty("Values")) || HasRaggedShape(fields.GetProperty("Scale"))
             ? QuantizedTensor.FromFields(new object?[]
             {
-                fields.GetProperty("Axis").ValueKind == JsonValueKind.Null ? null : fields.GetProperty("Axis").GetByte(),
-                fields.GetProperty("BlockSize").GetUInt32(),
+                BlocksOf(fields),
                 fields.GetProperty("Packing").GetByte(),
-                FieldTensor(fields.GetProperty("Scale")),
-                RaggedOfEntry(fields.GetProperty("Values"), "data"),
+                FieldValue(fields.GetProperty("Scale")),
+                FieldValue(fields.GetProperty("Values")),
                 fields.GetProperty("Width").GetUInt32(),
                 FieldTensor(fields.GetProperty("ZeroPoint")),
             })
             : TypedQuantizedOf(fields);
 
+    static uint[]? BlocksOf(JsonElement fields)
+        => fields.GetProperty("Blocks").ValueKind == JsonValueKind.Null
+            ? null
+            : fields.GetProperty("Blocks").EnumerateArray().Select(x => x.GetUInt32()).ToArray();
+
+    static object? FieldValue(JsonElement field)
+        => field.ValueKind != JsonValueKind.Null && HasRaggedShape(field) ? RaggedOfEntry(field, "data") : FieldTensor(field);
+
     static QuantizedTensor TypedQuantizedOf(JsonElement fields) => new()
     {
-        Axis = fields.GetProperty("Axis").ValueKind == JsonValueKind.Null ? null : fields.GetProperty("Axis").GetByte(),
-        BlockSize = fields.GetProperty("BlockSize").GetUInt32(),
+        Blocks = BlocksOf(fields),
         Packing = fields.GetProperty("Packing").GetByte(),
-        Scale = (Tensor<float>?)FieldTensor(fields.GetProperty("Scale")),
+        Scale = FieldTensor(fields.GetProperty("Scale")),
         Values = FieldTensor(fields.GetProperty("Values")),
         Width = fields.GetProperty("Width").GetUInt32(),
         ZeroPoint = FieldTensor(fields.GetProperty("ZeroPoint")),
@@ -270,14 +277,18 @@ public partial class TensorConformanceFixtureTests
 
     static void AssertQuantized(JsonElement fields, QuantizedTensor actual)
     {
-        Assert.Equal(fields.GetProperty("Axis").ValueKind == JsonValueKind.Null ? null : fields.GetProperty("Axis").GetByte(), actual.Axis);
-        Assert.Equal(fields.GetProperty("BlockSize").GetUInt32(), actual.BlockSize);
+        Assert.Equal(BlocksOf(fields), actual.Blocks);
         Assert.Equal(fields.GetProperty("Packing").GetByte(), actual.Packing);
-        AssertField(fields.GetProperty("Scale"), actual.Scale);
+        if (HasRaggedShape(fields.GetProperty("Scale")))
+            Assert.Equal(
+                DescribeRagged(RaggedOfEntry(fields.GetProperty("Scale"), "data")),
+                DescribeRagged(Assert.IsAssignableFrom<RaggedTensor>(actual.WireFields![2])));
+        else
+            AssertField(fields.GetProperty("Scale"), actual.Scale);
         if (HasRaggedShape(fields.GetProperty("Values")))
             Assert.Equal(
                 DescribeRagged(RaggedOfEntry(fields.GetProperty("Values"), "data")),
-                DescribeRagged(Assert.IsAssignableFrom<RaggedTensor>(actual.WireFields![4])));
+                DescribeRagged(Assert.IsAssignableFrom<RaggedTensor>(actual.WireFields![3])));
         else
             AssertField(fields.GetProperty("Values"), actual.Values);
         Assert.Equal(fields.GetProperty("Width").GetUInt32(), actual.Width);
@@ -482,8 +493,13 @@ public partial class TensorConformanceFixtureTests
         var entries = Fixture.GetProperty("quantizedFields").EnumerateArray().ToArray();
         Assert.Equal(new[]
         {
-            "axis-uint16-300", "packing-uint16-300", "blocksize-int8-minus-1", "width-uint64-2pow32",
-            "blocksize-null", "width-null", "packing-null", "axis-int8-blocksize-uint64", "width-uint16",
+            "packing-uint16-300", "width-uint64-2pow32", "width-int8-minus-1", "packing-null", "width-null",
+            "packing-float32", "packing-float32-300", "packing-float64-fraction", "width-float64",
+            "packing-decimal", "packing-bool", "width-bool", "width-string", "packing-and-width",
+            "width-and-blocks", "blocks-float32-list", "blocks-list", "blocks-uint8", "blocks-string",
+            "blocks-int32-list-negative", "blocks-uint64-list-2pow32", "values-uint8", "scale-string",
+            "width-uint16", "packing-int64-width-uint64", "blocks-typed", "blocks-uint8-list",
+            "blocks-int32-list", "blocks-uint64-list",
         }, entries.Select(x => x.GetProperty("name").GetString()));
 
         foreach (var entry in entries)
@@ -545,14 +561,18 @@ public partial class TensorConformanceFixtureTests
             : fields.GetProperty("record");
         var expected = record.GetProperty("fields").EnumerateArray().ToArray();
 
-        Assert.Equal(expected[0].TryGetProperty("null", out _) ? null : expected[0].GetProperty("uint8").GetByte(), whole.Axis);
-        Assert.Equal(expected[1].GetProperty("uint32").GetUInt32(), whole.BlockSize);
-        Assert.Equal(expected[2].GetProperty("uint8").GetByte(), whole.Packing);
-        Assert.Equal(expected[5].GetProperty("uint32").GetUInt32(), whole.Width);
+        Assert.Equal(6, expected.Length);
+        Assert.Equal(
+            expected[0].TryGetProperty("null", out _)
+                ? null
+                : expected[0].GetProperty("uint32List").EnumerateArray().Select(x => x.GetUInt32()).ToArray(),
+            whole.Blocks);
+        Assert.Equal(expected[1].GetProperty("uint8").GetByte(), whole.Packing);
+        Assert.Equal(expected[4].GetProperty("uint32").GetUInt32(), whole.Width);
 
         var tensors = new (JsonElement Expected, Tensor? Actual)[]
         {
-            (expected[3], whole.Scale), (expected[4], whole.Values), (expected[6], whole.ZeroPoint),
+            (expected[2], whole.Scale), (expected[3], whole.Values), (expected[5], whole.ZeroPoint),
         };
 
         foreach (var (field, actual) in tensors)
@@ -598,11 +618,13 @@ public partial class TensorConformanceFixtureTests
                      "QuantizedTensor `Values` with packing Int4 and width",
                      "QuantizedTensor `Width` must be 0 without a packing",
                      "QuantizedTensor `Scale` must not be null.",
-                     "QuantizedTensor `Axis` ",
-                     "QuantizedTensor `Scale` of rank 0 must have",
-                     "QuantizedTensor `Scale` of rank 1 needs an `Axis`.",
-                     "QuantizedTensor `Scale` is Tensor<Float32>[3] and the values",
-                     "QuantizedTensor `Scale` is Tensor<Float32>[4,1]; block size",
+                     "QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>[2].",
+                     "QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Ragged<Float32>[2,~].",
+                     "QuantizedTensor `Blocks` has 3 items and the values have rank 2.",
+                     "QuantizedTensor `Blocks` has 0 items and the values have rank 2.",
+                     "QuantizedTensor `Scale` is Tensor<Float32>[4,1]; blocks [1,4] of [4,6] need [4,2].",
+                     "QuantizedTensor `Scale` is Tensor<Float32>[3]; blocks null of [3] need [].",
+                     "QuantizedTensor `Scale` is Tensor<Float32>[2]; blocks [0,0] of [2,3] need [].",
                      "QuantizedTensor `ZeroPoint` must be null or a tensor of",
                      "QuantizedTensor `ZeroPoint` must be null with packing Float4E2M1.",
                      "QuantizedTensor `Values` with packing 9 must be",

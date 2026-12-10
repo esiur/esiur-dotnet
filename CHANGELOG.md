@@ -28,7 +28,7 @@
   elements. `[MaximumBytes]` on a parameter refuses a larger leased argument before any read.
 - **Settings**, on `EpConnection`: `MaximumArgumentLoad`, `MaximumResultLoad` and
   `MaximumLeasedBytes` (256 MiB each), `MaximumLeases` (1024), `LeaseIdleTimeout` (60 s),
-  `MaximumPendingLeaseReads` (64), `LeaseCopies` (false), `LeaseReadWindow` (4) and
+  `MaximumPendingLeaseReads` (64), `LeaseCopies` (`Results`), `LeaseReadWindow` (4) and
   `LeaseStallTimeout` (30 s); `WarehouseConfiguration.MaximumLeasedBytes` (0) bounds the process.
   0 is no bound, or never for a timeout. `InlineTensorLimit` moves from `EpServer` to
   `EpConnection`; a server's value is the default of its connections, and a client sets its own.
@@ -56,21 +56,39 @@
 - **The well-known record `Esiur.QuantizedTensor`.** TypeDef ids `0xFFFFFFFFFFFFFF00` to
   `0xFFFFFFFFFFFFFFFF` are reserved for definitions built into every library, held in
   `Esiur.Data.Types.WellKnownTypeDefs`; `Esiur.Data.QuantizedTensor` is `0xFFFFFFFFFFFFFF01`, a
-  record of the quantized values and their parameters: `Axis` (`byte?`), `BlockSize` (`uint`),
-  `Packing` (`byte`, the codes of `QuantizedPacking`: `Int4`, `UInt4`, `Float4E2M1`), `Scale`
-  (`Tensor<float>`), `Values` (a tensor of `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32` or an FP8
-  type), `Width` (`uint`) and `ZeroPoint` (`Tensor?`). It covers per-tensor, per-axis and blocked
-  quantization and 4-bit values packed two to a byte. It is written as `LocalType64` on a
+  record of the quantized values and their parameters: `Blocks` (`uint[]?`, one block size per
+  dimension), `Packing` (`byte`, the codes of `QuantizedPacking`: `Int4`, `UInt4`, `Float4E2M1`),
+  `Scale` (`Tensor`, of `Float16`, `BFloat16`, `Float32` or `Float64`), `Values` (a tensor of
+  `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32` or an FP8 type), `Width` (`uint`) and `ZeroPoint`
+  (`Tensor?`). It covers per-tensor, per-axis and blocked quantization, blocks along several
+  dimensions, and 4-bit values packed two to a byte. It is written as `LocalType64` on a
   connection too, is never fetched, cached per domain or synced, is left out of `LinkTypeDefs`,
   and `TypeDefById` answers it with a fixed `TypeDefInfo`. A definition a peer sends for an id in
   the range is refused (`TypeDef 18446744073709551361 is well-known and is never taken from a
   peer.`), and so are `RemoteType64` with such an id and an id with no built-in definition.
   `RegisterDynamicTypeDef` refuses the range, and a local type named `Esiur.QuantizedTensor` is
   refused.
-- **Rule 0 of `QuantizedTensor` validation.** `Axis`, `BlockSize`, `Packing` and `Width` are
-  judged by value before the other rules: any integer type in its declared range passes, and
-  anything else is refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not
-  300.`` and the like. The fixture gains `quantizedFields` (9 entries, 1019 in all). `QuantizedTensor` keeps the fields as decoded, so a relay forwards them unchanged.
+- **Rule 0 of `QuantizedTensor` validation.** `Blocks`, `Packing` and `Width` are judged before
+  the other rules, by the type they were sent as and then by value: any integer type in its
+  declared range passes (for `Blocks`, null or a typed list of an integer type with every item
+  from 0 to 4294967295), an integer out of range is refused with ``QuantizedTensor `Packing` must
+  be an integer from 0 to 255, not 300.`` and the like, and a float, a decimal, a `Bool` or a
+  string is refused whatever it holds (``QuantizedTensor `Packing` must be an integer from 0 to
+  255.``). The fixture has `quantizedFields` (29 entries). A field that is refused is kept with
+  the bytes it arrived in, so a relay forwards it unchanged.
+- **Pre-freeze changes to `QuantizedTensor` and `LeaseCopies`** (`docs/pre-freeze-changes.md`).
+  Both break earlier 4.0 previews and join the protocol version 2 baseline.
+  `Esiur.QuantizedTensor` has six fields in place of seven: `Blocks` (`TypedList<UInt32>?`)
+  replaces `Axis` and `BlockSize`, and `Scale` is declared `Dynamic`; the fixed `TypeDefInfo` and
+  the signature (`0x56C6E1DEAC0073F2`) changed with them. `Scale` keeps a dimension of the values
+  where `Blocks` is not 0, with `ceil(D / Blocks)` items along it. `QuantizedTensor.PerAxis(rank,
+  axis)` and `QuantizedTensor.Blocked(rank, axis, blockSize)` give the `Blocks` of the two forms
+  the old fields had; `Scale` is now typed `Tensor?`, so code that read `Scale.ToArray()` casts to
+  `Tensor<float>` first. `EpConnection.LeaseCopies` is the enum `LeaseCopies` (`None`, `Results`,
+  `All`) in place of a `bool`, and its default is `Results`: a tensor leased as a result is copied
+  when the lease is registered, so a lease is a snapshot and a holder reads the bytes the value
+  had when it was returned, whatever the owner writes afterwards. Argument leases are served by
+  reference unless `All`. `None` is the old `false` and `All` the old `true`.
 - **Validation at the member boundary.** `QuantizedTensor.Validate()` checks the shapes and element
   types of the fields, never the elements, and throws `QuantizedTensorException` with the rule's
   message. It runs on a top-level record when a property is set, an event is emitted, a call is

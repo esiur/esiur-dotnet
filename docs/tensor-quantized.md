@@ -3,12 +3,18 @@
 Status: implemented in all four libraries. Workstream B of `ml-roadmap.md`. Where this design was
 silent, the implementations settled the point, and the text below says how.
 
+Changed on 2026-12-10 by `pre-freeze-changes.md`: the record has six fields (`Blocks` replaces
+`Axis` and `BlockSize`), `Scale` is declared `Dynamic` and may be `Float16`, `BFloat16`, `Float32`
+or `Float64`, and rule 0 goes by wire type. The text below is the record as it now stands;
+decisions 3 and 8 say what they were. All four libraries have the change; esiur-ts produced the
+fixture.
+
 A wire change, and part of the baseline of protocol version 2 (see "Compatibility"). Applies to all
 four libraries.
 
 Names below are written in .NET style (`PascalCase`); TypeScript uses the same names in
 `camelCase` where they are members, Python in `snake_case`, Go in `PascalCase`. One exception: the
-fields of `QuantizedTensor` are named `Axis`, `BlockSize`, `Packing`, `Scale`, `Values`, `Width`
+fields of `QuantizedTensor` are named `Blocks`, `Packing`, `Scale`, `Values`, `Width`
 and `ZeroPoint` in every library, in its built-in definition, in its class and in its JSON form,
 because the TypeScript and Python record codecs read and set a field by its wire name
 (`bag[pt.name]`, `getattr(value, prop.name)`) and the names are part of the fixed `TypeDefInfo`.
@@ -22,8 +28,8 @@ not get from a peer. The FP8 element types (items 4 and 5, and item 10 for Pytho
 on items 1 to 3 and were built first; the record, the well-known definitions and the conversions
 followed. Item 6 (packing) and items 7 to 9 are about the record and depend on items 1 and 3.
 
-1. **Container for quantized values: a record** (roadmap decision 1). Scale, zero point, axis,
-   block size and packing travel in a well-known record, `QuantizedTensor`, beside the tensor of
+1. **Container for quantized values: a record** (roadmap decision 1). Scale, zero point, blocks
+   and packing travel in a well-known record, `QuantizedTensor`, beside the tensor of
    quantized values. The tensor descriptor is not changed. The alternatives, parameters in the
    descriptor (element bit 7) and annotations alone, are compared under "Choice of form". The
    descriptor form has one real advantage, an update of values and scale in one region and one
@@ -48,24 +54,20 @@ followed. Item 6 (packing) and items 7 to 9 are about the record and depend on i
 
    Recommended: the reserved range. Seven extra bytes per record value are nothing beside the
    tensor it carries. C and F use the same range if they choose records.
-3. **The fields: seven, in a fixed order.** `Axis`, `BlockSize`, `Packing`, `Scale`, `Values`,
-   `Width`, `ZeroPoint`. The roadmap names four; `BlockSize` (blocked quantization: ONNX
-   `QuantizeLinear` from opset 21, GPTQ and AWQ group-wise weights, the MX formats) and `Packing`
-   with `Width` (packed 4-bit values) are added now because a well-known definition is frozen at
-   4.0: a later form is a new definition with a new id, never a changed one. The order is the one
-   fixed by the table under "`QuantizedTensor`", which happens to be alphabetical; every library
-   builds the definition by hand in that order, and a later well-known definition fixes its own
-   order the same way, not by sorting. The narrower choice is the roadmap's four fields (`Axis`,
-   `Scale`, `Values`, `ZeroPoint`); blocked and packed values would then be a second well-known
-   record (see "Deferred, and why that is safe"), which is safe but certain, since group-wise
-   int4 is the dominant form of LLM weights. Recommended: seven fields.
-
-   `BlockSize` blocks along one axis. Two-dimensional blocks, the block-wise FP8 weight checkpoints
-   (`weight_block_size [128, 128]`, a scale of shape `[out/128, in/128]`), do not fit exactly: they
-   travel blocked along the input axis with each scale repeated 128 times along the output axis,
-   a scale of `[out, in/128]`, which is 1/32 of the FP8 value bytes instead of 1/4096. A second
-   block size would close that gap and is a field the definition cannot gain after 4.0. The design
-   leaves it to a later well-known record (open question 7); the owner decides it with this item.
+3. **The fields: six, in a fixed order.** `Blocks`, `Packing`, `Scale`, `Values`, `Width`,
+   `ZeroPoint`. Changed on 2026-12-10 by `pre-freeze-changes.md`; the decision of 2026-12-09 was
+   seven fields, with `Axis` (`UInt8?`) and `BlockSize` (`UInt32`) where `Blocks` is now. `Blocks`
+   has one block size per dimension, so one rule covers the three forms the seven fields had (per
+   tensor, per axis, blocked along one axis) and blocks in two or more dimensions, the block-wise
+   FP8 weight checkpoints (`weight_block_size [128, 128]`, a scale of shape `[out/128, in/128]`),
+   which the seven fields could only carry with each scale repeated 128 times. The roadmap names
+   four fields; blocks (ONNX `QuantizeLinear` from opset 21, GPTQ and AWQ group-wise weights, the
+   MX formats) and `Packing` with `Width` (packed 4-bit values) are in the record because a
+   well-known definition is frozen at 4.0: a later form is a new definition with a new id, never a
+   changed one. The order is the one fixed by the table under "`QuantizedTensor`", which happens
+   to be alphabetical; every library builds the definition by hand in that order, and a later
+   well-known definition fixes its own order the same way, not by sorting. The id stays
+   `0xFFFFFFFFFFFFFF01`: no release contains the seven-field definition.
 4. **Which E4M3.** `Float8E4M3 = 0x1A` is the E4M3 of the OCP 8-bit floating point specification:
    bias 7, no infinities, NaN only at `S.1111.111`, largest finite 448. PyTorch and ONNX call it
    `float8_e4m3fn` and `FLOAT8E4M3FN`; ml_dtypes also has a different, IEEE-like `float8_e4m3` with
@@ -101,11 +103,12 @@ followed. Item 6 (packing) and items 7 to 9 are about the record and depend on i
    of its own when it is set or sent and when it reaches a member ("Validation"). The alternative,
    an "any element" tensor declaration, is a codec change in four libraries and in `Accepts`; it is
    worth it only if C or F needs it too. Recommended: `Dynamic`.
-8. **`Scale` is `Float32` only.** ONNX and PyTorch scales of `Float16`, `BFloat16` and E8M0 widen
-   to `Float32` exactly, so no ONNX scale loses a bit. The scale's type is lost, though: in ONNX
-   the output of `DequantizeLinear` has the type of its scale, so `onnx_parameters()` takes a
-   `scale_dtype` argument to give the scale back as `float16` or `bfloat16` (see "Python").
-   PyTorch keeps scales as binary64, which is narrowed (open question 3). Recommended: `Float32`.
+8. **`Scale` is a tensor of `Float16`, `BFloat16`, `Float32` or `Float64`**, and the field is
+   declared `Dynamic`, as `Values` and `ZeroPoint` are. Changed on 2026-12-10 by
+   `pre-freeze-changes.md`; the decision of 2026-12-09 was `Float32` only, declared
+   `Tensor<Float32>`, which narrowed the binary64 scales of PyTorch and lost the type of an ONNX
+   `Float16` or `BFloat16` scale. A scale now keeps its type and its bits. All four widen to
+   binary64 exactly, so dequantization has one rule for them ("Dequantization").
 9. **No region of a record.** A property of type `QuantizedTensor` is loaded and notified whole,
    and has no region and no head; the stores refuse a resource that has one in this version (see "Properties,
    regions, the journal and storage"). A contract that needs regions, large values or persistence
@@ -143,7 +146,7 @@ Goals:
 * Conversions between FP8 and `Float32` and binary64 in each library, with one rounding rule.
 * One record that every library knows without asking a peer, holding the values and their
   parameters, in the forms ONNX `QuantizeLinear` and PyTorch use: per tensor, per axis and blocked,
-  with 4-bit values packed.
+  in one dimension or several, with 4-bit values packed.
 * A conversion in esiur-python between the record and PyTorch quantized tensors and ONNX
   `QuantizeLinear` / `DequantizeLinear` parameters, documented and tested.
 * A rule for where a library keeps definitions it did not get from a peer, which C and F follow.
@@ -329,12 +332,12 @@ or its equivalents, which in .NET would add `Namespace = "Esiur.Data"` from the 
 | `Id` (0x01) | `0xFFFFFFFFFFFFFF01` in the `TypeDefById` answer; 0 in the canonical form |
 | `Name` (0x02) | `Esiur.QuantizedTensor` |
 | `Kind` (0x04) | `Record` |
-| `Properties` (0x06) | the seven fields of the table under "`QuantizedTensor`", in its order |
+| `Properties` (0x06) | the six fields of the table under "`QuantizedTensor`", in its order |
 | `Functions`, `Events`, `Constants` (0x07–0x09) | empty lists |
 | `Signature` (0x0A) | the pinned signature, in the `TypeDefById` answer only |
 | `Namespace`, `Parent` and every documentation and annotation field (0x03, 0x05, 0x20–0x25) | absent |
 
-Each `PropertyDefInfo` has `Index` 0 to 6, `Name` the field name, `Flags` 0, `ValueType` the
+Each `PropertyDefInfo` has `Index` 0 to 5, `Name` the field name, `Flags` 0, `ValueType` the
 declared TRU of the table, `OrderingControl` 0 (`Strict`), `HistoryControl` 0, and every other
 member field, `DefaultValue` included, absent. The fixture pins two byte strings: the canonical
 form of `typedef-sync.md` (`Id` 0, no `Signature`), from which the signature is computed, and the
@@ -346,7 +349,9 @@ value 0, `Effects` (0x2C) is absent, and `Functions`, `Events` and `Constants` a
 .NET composer writes a nested structure as a plain `Map` (0x46) and would give other bytes and
 another signature, which is why no library composes it: each holds the two byte strings of the
 fixture's `wellKnown` entry as hex. The signature is that of `typedef-sync.md`, the first 8 bytes of
-the SHA-256 of the canonical form read little-endian: 145951724519672521 (`0x02068651F659CAC9`).
+the SHA-256 of the canonical form read little-endian: 6252933479135212530 (`0x56C6E1DEAC0073F2`).
+The two byte strings and the signature were generated again on 2026-12-10 for the six fields; the
+signature of the seven-field definition was 145951724519672521 (`0x02068651F659CAC9`).
 
 ### `QuantizedTensor`
 
@@ -354,24 +359,57 @@ Kind `Record`, name `Esiur.QuantizedTensor`, id `0xFFFFFFFFFFFFFF01`. Fields in 
 
 | # | Field | Declared TRU | Bytes | Meaning |
 |---|---|---|---|---|
-| 0 | `Axis` | `UInt8?` | `83` | The dimension of the logical shape the scale runs along. `Null` when the scale is per tensor. |
-| 1 | `BlockSize` | `UInt32` | `08` | Elements per block along `Axis` for blocked quantization; 0 when not blocked. |
-| 2 | `Packing` | `UInt8` | `03` | How `Values` is packed (table below); 0 when it is not. |
-| 3 | `Scale` | `Tensor<Float32>` (any rank) | `49 0A FF` | The scale. |
-| 4 | `Values` | `Dynamic` | `01` | The quantized values: a tensor. |
-| 5 | `Width` | `UInt32` | `08` | The logical size of the last dimension when `Packing` is not 0; 0 otherwise. |
-| 6 | `ZeroPoint` | `Dynamic` | `01` | A tensor of the shape of `Scale`, or `Null` for zero. |
+| 0 | `Blocks` | `TypedList<UInt32>?` | `C8 08` | One item per dimension of the logical shape: the elements one scale covers along that dimension, or 0 when one scale covers all of it. `Null` when the scale is per tensor. |
+| 1 | `Packing` | `UInt8` | `03` | How `Values` is packed (table below); 0 when it is not. |
+| 2 | `Scale` | `Dynamic` | `01` | The scale: a tensor of `Float16`, `BFloat16`, `Float32` or `Float64`, of any rank. |
+| 3 | `Values` | `Dynamic` | `01` | The quantized values: a tensor. |
+| 4 | `Width` | `UInt32` | `08` | The logical size of the last dimension when `Packing` is not 0; 0 otherwise. |
+| 5 | `ZeroPoint` | `Dynamic` | `01` | A tensor of the shape of `Scale`, or `Null` for zero. |
+
+`Blocks` has the form of the `Offset` and `Size` of a region request: a list of `UInt32`, one per
+dimension.
+
+**The shape of `Scale`** is one rule. Take the logical shape `D` and drop every dimension whose
+block is 0. Each dimension `d` that is left has the size `ceil(D[d] / Blocks[d])`. With `Blocks`
+`Null` every dimension is dropped, and `Scale` has rank 0.
+
+| Form | `Blocks` for values `[4, 6]` | `Scale` | With seven fields |
+|---|---|---|---|
+| Per tensor | `Null` | rank 0 | `Axis` `Null`, `BlockSize` 0 |
+| Per axis 0 | `[1, 0]` | `[4]` | `Axis` 0, `BlockSize` 0 |
+| Blocked by 4 along axis 1 | `[1, 4]` | `[4, 2]` | `Axis` 1, `BlockSize` 4 |
+| Blocks of 2 by 3 | `[2, 3]` | `[2, 2]` | not possible |
+
+The scale shapes of the three forms the seven fields had are unchanged. The last block along a
+dimension may be short: values `[5, 7]` with blocks `[2, 3]` have a scale of `[3, 3]`.
+
+* A list of zeros means what `Null` means, and its scale has rank 0. A writer sends `Null`: the
+  helpers of every library (`QuantizedTensor.perAxis` and `blocked` in TypeScript, the conversions
+  in Python) never produce a list of zeros. A library does not rewrite a record it was given: a
+  record with `Blocks` `[0, 0]` validates, dequantizes as per tensor, and is composed again as
+  `[0, 0]`, byte for byte, so a relay changes nothing.
+* An empty list is a list with no item, so by rule 3 it is valid only for values of rank 0, where
+  it means what `Null` means.
+* A block larger than its dimension is valid and gives one scale along it (size 1, not dropped):
+  values `[4, 6]` with blocks `[1, 8]` have a scale of `[4, 1]`.
 
 The value of a `QuantizedTensor` is a record TDU as for every record (`Typed`, the reference, the
-fields in order, no count, no names). `Scale` is declared with a free rank, so it is always written
-in its complete typed form; `Values` and `ZeroPoint` are `Dynamic` and complete too. None of the
-three is ever `TypeOfTarget`, so a reader needs nothing from the declaration to decode them.
-The four integer fields are written as their declared unsigned types, in the narrowest form that
-holds the value: `UInt8` `08 nn` for `Axis`, `Packing` and for `BlockSize` and `Width` below 256,
+fields in order, no count, no names). `Scale`, `Values` and `ZeroPoint` are `Dynamic`, so each is
+written in its complete typed form and never as `TypeOfTarget`: a reader needs nothing from the
+declaration to decode them.
+`Blocks` is `Null` (`00`) or follows the rule of every record field whose value has exactly its
+declared type: `TypeOfTarget` with one length byte, then the content of a `TypedList<UInt32>`, so
+`[1, 0]` is `C9 02 01 00` and `[1, 300]` is `C9 04 01 81 2C 01`. This is what the generic record
+composer of every library writes (`DeclaredTypeDescribes` in .NET, `canUseTypeOfTarget` in
+TypeScript); nothing is special to this record. A reader also takes the complete typed form
+(`88 04 48 08 01 04` for `[1, 4]`) and a typed list of any other integer type (rule 0).
+The two integer fields are written as their declared unsigned types, in the narrowest form that
+holds the value: `UInt8` `08 nn` for `Packing` and for `Width` below 256,
 as .NET writes `byte` and `uint` and Go `uint8` and `uint32`. TypeScript and Python numbers carry
 no width and compose as signed `Int8` (`09 00`) by default, so their record composer casts these
-four fields by the declared TRU (TypeScript's `UInt8` and `UInt32` wrappers, Python's
-`esiur.data.widths`); a field holds a plain `number` or `int`. In .NET, `Packing` is a `byte`, not
+two fields, and the items of `Blocks`, by the declared TRU (TypeScript's `UInt8` and `UInt32`
+wrappers and `TypedList`, Python's `esiur.data.widths`); a field holds a plain `number` or `int`,
+and `Blocks` a plain array or list of them. In .NET, `Packing` is a `byte`, not
 an enum: an enum would compose as `Typed`, a reference to a counted enum TypeDef and a constant
 index, and an undeclared code as `Null`. No enum TypeDef exists for packing in any library.
 
@@ -403,18 +441,25 @@ element at index `i` of the logical shape, with `j` the index of its scale:
 real[i] = (Values[i] - ZeroPoint[j]) × Scale[j]          ZeroPoint Null counts as 0
 ```
 
-* Per tensor: `Scale` has rank 0, `Axis` is `Null`, `BlockSize` is 0, and `j` is the only index.
-* Per axis: `Scale` has rank 1 and the logical size of dimension `Axis`, `BlockSize` is 0, and
-  `j = i[Axis]`.
-* Blocked: `Scale` has the logical rank and the logical shape except at `Axis`, where it is
-  `ceil(D / BlockSize)`; `j` is `i` with `i[Axis]` replaced by `floor(i[Axis] / BlockSize)`.
+`j` is `i` without the dimensions whose block is 0, and with `floor(i[d] / Blocks[d])` in each of
+the others. With `Blocks` `Null`, or all zeros, `j` is the only index of a rank-0 scale.
+
+* Per tensor: `Blocks` is `Null`, `Scale` has rank 0.
+* Per axis `a`: `Blocks` is 1 at `a` and 0 elsewhere, `Scale` has rank 1 and the logical size of
+  dimension `a`, and `j = i[a]`.
+* Blocked by `b` along `a`: `Blocks` is `b` at `a` and 1 elsewhere, `Scale` has the logical shape
+  except at `a`, where it is `ceil(D[a] / b)`, and `j` is `i` with `i[a]` replaced by
+  `floor(i[a] / b)`.
+* Blocks in several dimensions: `Blocks` `[2, 3]` for values `[4, 6]`, `Scale` `[2, 2]`, and
+  `j = [floor(i[0] / 2), floor(i[1] / 3)]`.
 
 This is the formula of ONNX `DequantizeLinear` (opset 21 on) and of PyTorch's affine quantizers.
 Every library evaluates it in one order, so for finite inputs the `Float32` bits are the same
 everywhere: the value
 and the zero point are widened to binary64 (exact for every element, FP8 included), subtracted
-(exact: at most 33 significant bits), multiplied by the scale widened to binary64 (one binary64
-rounding), and the product is rounded once to `Float32`, nearest even. Computing in `Float32`
+(exact: at most 33 significant bits), multiplied by the scale widened to binary64 (exact for
+`Float16`, `BFloat16`, `Float32` and `Float64`; one binary64 rounding), and the product is rounded
+once to `Float32`, nearest even. The result is `Float32` whatever the element of `Scale`. Computing in `Float32`
 throughout gives other bits for `Int32` values once `|v - z|` passes 2^24 (16777217 - 0, scale 3:
 50331648 in `Float32`, 50331652 by this rule), and is not conforming. ONNX computes in the scale's
 type and can differ in the same way. For FP8 values `ZeroPoint` is normally `Null`. `ZeroPoint` `Null` and explicit zeros mean the
@@ -453,7 +498,9 @@ binds it checks it.
   * a reply fails its request locally with Execution `RuntimeException` and the same message and,
     if it was `Leased`, its result leases are released. In caller step 4 the checks run in this
     order: each head against the declaration, then this validation, then `MaximumResultLoad`, as
-    the node runs its step 3 before its step 4;
+    the node runs its step 3 before its step 4. No field of the record declares a tensor since
+    2026-12-10, so a head in `Scale` of the wrong element is refused by rule 3 of this validation,
+    from the head's descriptor and before any read;
   * an attach or reattach reply fails the attach of that resource with the same message, and the
     proxy does not reattach on its own;
   * a `PropertyModified` is dropped and the property keeps its value; an event is dropped. Neither
@@ -480,27 +527,48 @@ are the same in every library. A packing is named as in the table above (`Int4`,
 `Float4E2M1`), and an unknown one by its code (`packing 9`); a tensor is named by its descriptor as
 `TruTensor.ToString()` writes it.
 
-0. The four integer fields hold integers their declared types can hold, checked in the order
-   `Axis`, `BlockSize`, `Packing`, `Width`: `Axis` is `Null` or 0 to 255, `Packing` 0 to 255,
-   `BlockSize` and `Width` 0 to 4294967295.
-   ``QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 300.``
+0. `Packing` and `Width` hold integers, and `Blocks` is `Null` or a list of integers, checked in
+   that order: `Packing` is 0 to 255, `Width` 0 to 4294967295, and each item of `Blocks` 0 to
+   4294967295. A field passes when it was sent as an integer type (`Int8` to `UInt64`, `Int128`,
+   `UInt128`, or for `Blocks` a typed list of one of them) and its value is in range. A float, a
+   decimal, a `Bool`, a string, any other value, and `Null` outside `Blocks`, do not.
    ``QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.``
-   ``QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not -1.``
-   ``QuantizedTensor `Width` must be an integer from 0 to 4294967295, not Null.``
-   A conforming writer sends these fields as their declared unsigned types ("`QuantizedTensor`"),
-   but the parser decodes whatever a field holds, so a peer can send another type. The rule goes
-   by value, not by type: a field of any integer type (`Int8` to `UInt64`, `Int128`, `UInt128`)
-   or of a floating type whose value is an integer passes when the value is in range, so
-   `BlockSize` sent as `UInt64` 4, or `Axis` as `Int8` 1, is the record it would be with the
-   declared types, and validates and dequantizes the same. (TypeScript reads `Float32` 4 and
-   `Int8` 4 as the same `number`; the other libraries follow it.) An out-of-range integer is
-   written in decimal; `Null` in a field other than `Axis` is named `Null`. A value that is
-   neither (a `Bool`, a string, a non-integral or non-finite float, a list) is named by its
-   library's text, which is not the same everywhere, and the fixture pins none. Every library
-   keeps the fields as they were decoded until the record is changed in code, so the rule sees
-   what was sent: .NET in the record's wire fields, Go likewise, TypeScript and Python in the
-   fields themselves. A record built in code with fields typed `byte` or `uint32` (.NET, Go)
-   always passes this rule.
+   ``QuantizedTensor `Packing` must be an integer from 0 to 255.``
+   ``QuantizedTensor `Width` must be an integer from 0 to 4294967295, not -1.``
+   ``QuantizedTensor `Width` must be an integer from 0 to 4294967295.``
+   ``QuantizedTensor `Blocks` must be null or a list of integers from 0 to 4294967295.``
+   Changed on 2026-12-10 by `pre-freeze-changes.md`: the rule of 2026-12-09 went by value, so a
+   `Float32` 4 passed, and named a value that was not an integer by each library's own text.
+   * The message with `, not N.` is for an integer type whose value is out of range, written in
+     decimal. The message with no tail is for everything else, so every library says the same
+     and the fixture pins it. The wire type is judged before the value: `Packing` sent as
+     `Float32` 300 gets the message with no tail, never `not 300`, and so does `Float32` 1, which
+     went through before. `Null` in `Packing` or `Width` gets the message with no tail (it was
+     `not Null.`).
+   * `Blocks` has one message for every failure: a value that is not a typed list of an integer
+     type (a `TypedList<Float32>`, a plain `List`, whatever its items, a single integer, a
+     string) and a typed list of integers with an item out of range (`TypedList<Int32>` `[-1, 1]`,
+     `TypedList<UInt64>` `[1, 4294967296]`). No item is named.
+   * A conforming writer sends the fields as their declared types ("`QuantizedTensor`"), but the
+     parser decodes whatever a field holds, so a peer can send another integer type. `Width` sent
+     as `UInt16` 3, `Packing` as `Int64` 1, or `Blocks` as `TypedList<UInt8>`, `TypedList<Int32>`
+     or `TypedList<UInt64>`, is the record it would be with the declared types, and validates and
+     dequantizes the same.
+   * Every library sees what was sent. .NET and Go keep the record's wire fields. The TypeScript
+     record parser notes, for a well-known record, each of these three fields that arrived as
+     anything but an integer type (for `Blocks`, anything but `Null` or a typed list of one), and
+     `validate` reads the note; Python tells `int` from `float` by type and refuses `bool` by
+     name. The note holds while the field holds the decoded value; a field set in code since is
+     judged by value.
+   * A record built in code is judged by value where the language has no type to judge: a
+     TypeScript `number` that is an integer in range passes, and one that is not gets the message
+     with no tail. Fields typed `byte` or `uint32` (.NET, Go) always pass.
+   * A relay composes a record it decoded as it was received: a field that passed is written in
+     its declared type, and a noted field is written again with the bytes it arrived in, so the
+     node that binds the record refuses it with the same message. Where a library cannot (in
+     TypeScript, a typed list of integers with an item out of range, and a number where a tensor
+     belongs in a `Dynamic` field, which keeps no width), what it writes is still refused with
+     the same message.
 1. `Values` is a tensor of `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, `Float8E4M3` or
    `Float8E5M2`:
    ``QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32.``
@@ -509,32 +577,36 @@ are the same in every library. A packing is named as in the table above (`Int4`,
    every library, and the fixture pins it:
    ``QuantizedTensor `Values` must be a tensor of a quantized element type, not Ragged<Int8>[2,~].``
    A ragged head there, or a lease handle of one, is named the same way, never as its values
-   tensor (`tensor-ragged.md`, "Inside other values"). Any other value that is not a tensor is
-   named by the name its library gives the value's type, so that text is not the same everywhere
-   and the fixture pins none.)
+   tensor (`tensor-ragged.md`, "Inside other values"). Any other value that is not a tensor, a
+   number or a string for instance, gets the message with no tail, the same in every library
+   since 2026-12-10, and the fixture pins it:
+   ``QuantizedTensor `Values` must be a tensor of a quantized element type.``)
 2. With a packing, `Values` is `UInt8` of rank 1 or more, and its last size is `ceil(Width / 2)`,
    so `Width` is 0 only for an empty packed tensor, whose last size is 0. Without a packing,
    `Width` is 0:
    ``QuantizedTensor `Values` with packing Int4 must be a tensor of UInt8 of rank 1 or more, not Tensor<Int8>[3].``
    ``QuantizedTensor `Values` with packing Int4 and width 7 must have 4 in its last dimension, not 3.``
    ``QuantizedTensor `Width` must be 0 without a packing, not 3.``
-3. `Scale` is not `Null`, and is a tensor of `Float32`. `Axis`, when present, is below the logical
-   rank:
+3. `Scale` is not `Null` and is a tensor of `Float16`, `BFloat16`, `Float32` or `Float64`. `Blocks`
+   is `Null` or has one item per dimension of the logical shape:
    ``QuantizedTensor `Scale` must not be null.``
-   ``QuantizedTensor `Scale` must be a tensor of Float32, not Tensor<Float64>[2].``
-   ``QuantizedTensor `Axis` 3 is outside values of rank 2.``
-   The second message is for a record built in code: a decoded record cannot hold another element,
-   since the field is declared `Tensor<Float32>`. A scale of another element is refused rather
-   than widened, and a scale that is not a tensor is named as in rule 1.
-4. The scale shape is one of the three forms of "Dequantization", chosen by its rank and
-   `BlockSize`: rank 0 needs `Axis` `Null` and `BlockSize` 0; otherwise `Axis` is present.
-   ``QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0.``
-   ``QuantizedTensor `Scale` of rank 1 needs an `Axis`.`` (with the scale's rank)
-   ``QuantizedTensor `Scale` is Tensor<Float32>[3] and the values have 4 along axis 0.``
-   ``QuantizedTensor `Scale` is Tensor<Float32>[4,1]; block size 4 on axis 1 of [4,6] needs [4,2].``
-   A scale of rank 2 or more with `BlockSize` 0 is taken as the per-axis form and gets the
-   per-axis message (it is never a per-axis scale, whose rank is 1); a rank-0 scale with `Axis`
-   set or `BlockSize` above 0 gets the rank-0 message.
+   ``QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>[2].``
+   ``QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Ragged<Float32>[2,~].``
+   ``QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64.``
+   ``QuantizedTensor `Blocks` has 3 items and the values have rank 2.``
+   The field is declared `Dynamic`, so a decoded record can hold anything here. A tensor of another
+   element, a ragged value, and a head or lease handle of either, are named by their descriptor;
+   any other value gets the message with no tail, as in rule 1. A scale of another element is
+   refused, never converted. The `Scale` checks come before the `Blocks` count. The count is
+   written `has N items` whatever N is, 0 and 1 included; an empty list for values of rank 2 is
+   ``QuantizedTensor `Blocks` has 0 items and the values have rank 2.``
+4. `Scale` has the shape of "The shape of `Scale`":
+   ``QuantizedTensor `Scale` is Tensor<Float32>[4,1]; blocks [1,4] of [4,6] need [4,2].``
+   ``QuantizedTensor `Scale` is Tensor<Float32>[3]; blocks null of [3] need [].``
+   One message for every form: the scale by its descriptor, `Blocks` as a list with no spaces or
+   `null` when it is `Null`, the logical shape (with `Width` as its last size under a packing),
+   and the shape the rule gives, `[]` for rank 0. A list of zeros is written as it is:
+   ``QuantizedTensor `Scale` is Tensor<Float32>[2]; blocks [0,0] of [2,3] need [].``
 5. `ZeroPoint` is `Null` or a tensor of the shape of `Scale`. Its element is that of `Values`;
    with packing `Int4` it is `Int8`, with `UInt4` it is `UInt8`, and with `Float4E2M1` it is
    `Null`:
@@ -546,8 +618,9 @@ unknown code the check is reduced to: rule 1; `Values` is `UInt8` of rank 1 or m
 first message, ``... with packing 9 must be a tensor of UInt8 of rank 1 or more, not
 Tensor<Int8>[3].``); `Width` is 0 only when the last size of `Values` is 0:
 ``QuantizedTensor `Width` 0 with packing 9 needs 0 in the last dimension of `Values`, not 3.``;
-and rule 3, with `Axis` below the rank of `Values`. The size of the last dimension otherwise, the
-scale shape and the `ZeroPoint` are not checked; the helpers refuse the record.
+and rule 3, with the rank of `Values` as the logical rank for the count of `Blocks`. Rule 0 is
+never reduced. The size of the last dimension otherwise, the
+scale shape (rule 4) and the `ZeroPoint` are not checked; the helpers refuse the record.
 
 ### Bytes
 
@@ -557,8 +630,7 @@ axis 0, no zero point:
 ```
 88 36                                   Typed, one length byte, 54 bytes follow
 46 01 FF FF FF FF FF FF FF              LocalType64 0xFFFFFFFFFFFFFF01, Esiur.QuantizedTensor
-08 00                                   Axis       0
-08 00                                   BlockSize  0
+C9 02 01 00                             Blocks     [1, 0]: TypeOfTarget, 2 bytes, TypedList<UInt32>
 08 00                                   Packing    0
 88 0F 49 0A 01 02 00 00 00              Scale      Tensor<Float32>[2]
       00 00 00 3F  00 00 80 3E                     0.5  0.25
@@ -573,10 +645,9 @@ axis 0, no zero point:
 Packed `Int4` of logical shape `[2, 3]`, rows 1, -2, 3 and -8, 7, 0, one scale of 0.125:
 
 ```
-88 2B                                   Typed, 43 bytes follow
+88 29                                   Typed, 41 bytes follow
 46 01 FF FF FF FF FF FF FF              Esiur.QuantizedTensor
-00                                      Axis       Null
-08 00                                   BlockSize  0
+00                                      Blocks     Null
 08 01                                   Packing    Int4
 88 07 49 0A 00  00 00 00 3E             Scale      Tensor<Float32> rank 0: 0.125
 88 0F 49 03 02 02 00 00 00 02 00 00 00  Values     Tensor<UInt8>[2,2]
@@ -588,10 +659,9 @@ Packed `Int4` of logical shape `[2, 3]`, rows 1, -2, 3 and -8, 7, 0, one scale o
 Per-tensor `Float8E4M3` values `[[1, -2], [0.5, 448]]` with scale 0.25:
 
 ```
-88 2B                                   Typed, 43 bytes follow
+88 29                                   Typed, 41 bytes follow
 46 01 FF FF FF FF FF FF FF              Esiur.QuantizedTensor
-00                                      Axis       Null
-08 00                                   BlockSize  0
+00                                      Blocks     Null
 08 00                                   Packing    0
 88 07 49 0A 00  00 00 80 3E             Scale      0.25
 88 0F 49 1A 02 02 00 00 00 02 00 00 00  Values     Tensor<Float8E4M3>[2,2]
@@ -610,13 +680,12 @@ function 0, whose one argument is a `QuantizedTensor` with `Values` a `Tensor<In
 
 ```
 60 05000000                             request 0x0, has value, callback id 5
-4a 34                                   List, 52 bytes
+4a 32                                   List, 50 bytes
    08 07                                ResourceId 7
    08 00                                Index 0
-   4a 29                                Arguments: List, 41 bytes
-      88 27 46 01ffffffffffffff         QuantizedTensor, 39 bytes
-         00                             Axis: Null
-         08 00                          BlockSize: 0
+   4a 27                                Arguments: List, 39 bytes
+      88 25 46 01ffffffffffffff         QuantizedTensor, 37 bytes
+         00                             Blocks: Null
          08 00                          Packing: 0
          88 07 49 0a 00 0000803e        Scale 0.25
          88 0b 49 04 02 00100000 00100000      Values: head Tensor<Int8>[4096,4096]
@@ -627,7 +696,7 @@ function 0, whose one argument is a `QuantizedTensor` with `Values` a `Tensor<In
 
 The same record as the value of a `Leased` reply (position 7), with `Values` (position 8) leased
 as 1, is
-`a3 05000000 4a 2e`, the 41 bytes of the record, and `88 03 48 08 01`.
+`a3 05000000 4a 2c`, the 39 bytes of the record, and `88 03 48 08 01`.
 
 ## Semantics
 
@@ -803,13 +872,14 @@ in .NET, `*ep.TensorLease[data.Float8E4M3]` in Go, as for `BFloat16`. The TypeSc
   saturation reads the object form or converts itself.
 * A `QuantizedTensor` serializes as any record does in .NET (`System.Text.Json`) and TypeScript
   (`JSON.stringify`), with the tensors in their object form; its member names are the wire names
-  (see the naming note at the top). The class has no public property other than the seven fields,
-  in .NET as elsewhere, so both write exactly the seven keys. Nothing more is specified: no
+  (see the naming note at the top). The class has no public property other than the six fields,
+  in .NET as elsewhere, so both write exactly the six keys, `Blocks` as an array of numbers or
+  `null`. Nothing more is specified: no
   reader is defined for the record, and the fixture pins no JSON text for it. For illustration, the
   first example under "Bytes":
 
 ```json
-{"Axis":0,"BlockSize":0,"Packing":0,"Scale":{"dtype":"float32","shape":[2],"data":"AAAAPwAAgD4="},"Values":{"dtype":"int8","shape":[2,3],"data":"Af4D/AX6"},"Width":0,"ZeroPoint":null}
+{"Blocks":[1,0],"Packing":0,"Scale":{"dtype":"float32","shape":[2],"data":"AAAAPwAAgD4="},"Values":{"dtype":"int8","shape":[2,3],"data":"Af4D/AX6"},"Width":0,"ZeroPoint":null}
 ```
 
 Python and Go have no JSON form; they check the narrowing against the `jsonNested` vectors and the
@@ -846,14 +916,17 @@ comment in each library.
 
 Each item below can be added later without changing anything this design puts on the wire.
 
+Two rows left this table on 2026-12-10, since the record now holds them (`pre-freeze-changes.md`):
+blocks in two or more dimensions, and `Float16`, `BFloat16` and `Float64` scales. The E8M0 row no
+longer needs a record.
+
 | Deferred | How it would be added | Why this design does not block it |
 |---|---|---|
 | Sub-byte element types (int4, int2, FP4, FP6) as tensor elements | an extended descriptor (element bit 7) with a content-length rule `ceil(bits × count / 8)` | Packed 4-bit values already travel through `Packing`; "content length = product of sizes" is unchanged. |
 | 2-bit, 6-bit and other packings | a new `Packing` code | Codes 4–255 are reserved; a code is not a change of the definition. |
-| MX with E8M0 scales stored as E8M0 | `0x1C` as `Float8E8M0` and a new well-known record | E8M0 widens to `Float32` exactly, so MXFP8 and MXFP4 (packing 3) fit `BlockSize` 32 today at four times the scale size. MXFP6 fits too with its elements widened exactly (E2M3 to `Float8E4M3`, E3M2 to `Float8E5M2`, 8/6 of their size); a packed 6-bit form is the deferred row above. |
-| NVFP4 two-level scales | a new well-known record with a second scale | The range has room; this record keeps its meaning. |
-| Two-dimensional blocks (block-wise FP8 weights, `[128, 128]`) | a new well-known record with a block size per axis, unless decision 3 adds the field before 4.0 (open question 7) | They travel today blocked along one axis with each scale repeated along the other, at 1/32 of the FP8 value bytes in scales instead of 1/4096. |
-| `Float16`, `BFloat16` or `Float64` scales | a new well-known record | `Float16` and `BFloat16` widen exactly; only `Float64` loses (open question 3). |
+| MX with E8M0 scales stored as E8M0 | `0x1C` as `Float8E8M0`, a new element type with its own feature | A new element is sent only to a peer that lists its feature, and such a peer accepts it in `Scale`, so it needs no new record. Until then E8M0 widens to `Float32` exactly, so MXFP8 and MXFP4 (packing 3) fit blocks of 32 along the last dimension at four times the scale size. MXFP6 fits too with its elements widened exactly (E2M3 to `Float8E4M3`, E3M2 to `Float8E5M2`, 8/6 of their size); a packed 6-bit form is the deferred row above. |
+| NVFP4 two-level scales | a new well-known record with a second scale | The range has room; this record keeps its meaning. Folded into one `Float64` scale the two are exact (4 significant bits times 24), at eight bytes a block. |
+
 | FNUZ and IEEE-like E4M3 | `0x1C`–`0x1F` | Each is a different byte meaning, so each would be its own identifier anyway. |
 | Parameters in the descriptor | element bit 7 or rank 9–254 | Nothing here uses them. |
 | A convention for static parameters in annotations | a later document | Annotations are already on the wire and in the signature; a convention adds no byte. |
@@ -929,7 +1002,7 @@ The E5M2 functions are named alike.
   `TruTypeDef.RuntimeType` and `Compose` handle only `LocalTypeDef` and `RemoteTypeDef`), and the
   only `LocalTypeDef` constructor reflects and calls `Warehouse.TryRegisterLocalTypeDef`, which
   takes the next counter id. So `LocalTypeDef` gains an internal constructor that takes the fixed
-  id, name, kind, `Version` 1, `DefinedType = typeof(QuantizedTensor)` and the seven `PropertyDef`s
+  id, name, kind, `Version` 1, `DefinedType = typeof(QuantizedTensor)` and the six `PropertyDef`s
   with explicit TRUs bound to their `PropertyInfo`, and registers nothing; a sealed subclass,
   `WellKnownTypeDef`, holds the fixed `TypeDefInfo` and the pinned signature and returns them from
   `Compose` and `Signature`. The table is the static class `WellKnownTypeDefs` (`IsWellKnown`,
@@ -943,12 +1016,34 @@ The E5M2 functions are named alike.
   (`LocalTypeDef.GetDependencies` resolves through `GetLocalTypeDefByType` and would otherwise
   return it); the client skips ids in the range before `RemoteTypeDef.Parse` in every definition
   reply, so none is cached per domain; `RegisterDynamicTypeDef` refuses the range.
-* `Data/QuantizedTensor.cs`: `class QuantizedTensor : IRecord` with the seven properties (`byte?
-  Axis`, `uint BlockSize`, `byte Packing`, `Tensor<float> Scale`, `Tensor Values`, `uint Width`,
-  `Tensor? ZeroPoint`), `Validate()`, `Dequantize()` to `Tensor<float>`, and
-  `FromLeased(LeasedRecord)`. The codes are constants of a static class `QuantizedPacking`
-  (`const byte Int4 = 1`, ...). The class has no public property besides the seven fields, so
-  `System.Text.Json` writes exactly the seven keys, and there is no packing enum. `Validate()` runs
+* `Data/QuantizedTensor.cs`: `class QuantizedTensor : IRecord` with the six properties, since
+  2026-12-10 (`uint[]? Blocks`, `byte Packing`, `Tensor? Scale`, `Tensor? Values`, `uint Width`,
+  `Tensor? ZeroPoint`), `Validate()`, `Dequantize()` to `Tensor<float>` from any of the four scale
+  elements, and `FromLeased(LeasedRecord)`. `Scale` is declared `Dynamic` in the definition and is
+  the base `Tensor` in C#: a `Tensor<float>`, `Tensor<Half>`, `Tensor<BFloat16>` or
+  `Tensor<double>`. `QuantizedTensor.PerAxis(rank, axis)` gives the `Blocks` of the per-axis form
+  (1 at `axis`, 0 elsewhere) and `QuantizedTensor.Blocked(rank, axis, blockSize)` those of blocks
+  along one axis (`blockSize` at `axis`, 1 elsewhere); both throw `ArgumentOutOfRangeException`
+  with the messages of TypeScript's `RangeError` (`Axis 3 is outside rank 2.`, `Block size 0 is
+  not from 1 to 4294967295.`). An all-zero `Blocks` is kept as it is, never rewritten to null. The
+  codes are constants of a static class `QuantizedPacking`
+  (`const byte Int4 = 1`, ...). The class has no public property besides the six fields, so
+  `System.Text.Json` writes exactly the six keys, and there is no packing enum.
+* Rule 0 by wire type: the decoder gives a `Float32` 4 as a `float`, so rule 0 goes by the CLR
+  type of the decoded field. `sbyte` to `ulong` and Esiur's `Int128` and `UInt128` are integer
+  types, judged by value; `float`, `double`, `decimal`, `bool`, `string` and everything else are
+  refused with the message without a tail. `Blocks` passes as null, or as an array or `List<T>`
+  of an integer type with every item from 0 to 4294967295 (the test is on the exact type: to the
+  runtime an `int[]` is a `uint[]` too). The composer of this library writes a float that holds
+  an integer as an integer, so the three record readers (`RecordParser`, `RecordParserAsync`,
+  `Leases.ReadRecord`) note, for the built-in record only, each of `Blocks`, `Packing` and `Width`
+  that arrived under its own type and is not an integer type (`QuantizedTensor.NoteField`): the
+  field is then a `WireField`, the decoded value with the bytes of its TDU. Rule 0 refuses a
+  `WireField`, and `ComposePlain` and `AddMember` write its bytes again, so a relay passes the
+  field on as it arrived and the node gives the same message. A record that fails keeps its fields
+  in `WireFields` (internal): those that pass in their declared types (`uint[]`, `byte`, `uint`),
+  the others as sent; `RecordComposer` and the lease positions of a call compose from them.
+  `Validate()` runs
   at the member boundary on a top-level value only, beside `TruTensor.DescribeMismatch` (which
   returns null for a record declaration): `Instance.EmitModification` and the event emit before
   storing or sending, argument composition, return values, and property apply; and on receipt in
@@ -979,10 +1074,11 @@ The E5M2 functions are named alike.
   for a valid element.
 * `src/resource/QuantizedTensor.ts`: the record class, whose fields are declared in the order of
   the table (TypeScript keeps declaration order) and named in `PascalCase` as on the wire
-  (`Axis`, `BlockSize`, ...), so `recordCompose`, `setProperty` and `JSON.stringify` all use the
+  (`Blocks`, `Packing`, ...), so `recordCompose`, `setProperty` and `JSON.stringify` all use the
   wire names. The built-in definition is named `Esiur.QuantizedTensor` by hand (the warehouse
   otherwise uses `ctor.name`), and `recordCompose` writes its integer fields through `UInt8` and
-  `UInt32` by their declared TRU; that cast applies to the built-in record only, so user records
+  `UInt32`, and a `Blocks` array of integers in range through `TypedList<UInt32>`, by their
+  declared TRU; that cast applies to the built-in record only, so user records
   keep their bytes. The built-in table is module-level (`src/data/wellKnown.ts`),
   because `EpConnection.warehouse` is optional: `recordCompose` (`resource/records.ts`) looks the
   value's class up in it before it calls `warehouse.getLocalTypeDefByType`, and the connection's
@@ -998,6 +1094,25 @@ The E5M2 functions are named alike.
   root has it for the CLI's generated `import type`. Validation runs at the member boundary, as the
   tensor shape check does, and `fromLeased(record)` takes a `QuantizedTensor` whose fields may be
   `TensorLease` handles.
+* The six fields, since 2026-12-10: `Blocks: readonly number[] | null` (default `null`),
+  `Packing: number` (0), `Scale: Tensor | TensorLease | null`, `Values`, `Width: number` (0) and
+  `ZeroPoint`, with `QuantizedTensorInit` taking each as optional. `QuantizedTensor.perAxis(rank,
+  axis)` gives the `Blocks` of the per-axis form (1 at `axis`, 0 elsewhere) and
+  `QuantizedTensor.blocked(rank, axis, blockSize)` those of blocks along one axis (`blockSize` at
+  `axis`, 1 elsewhere); both throw `RangeError` (`Axis 3 is outside rank 2.`, `Block size 0 is not
+  from 1 to 4294967295.`). A decoded `Blocks` is a plain array of numbers. `dequantize()` takes
+  any of the four scale elements and returns `Float32`.
+* Rule 0 by wire type: `recordParser` and `recordParserAsync` (`data/DataDeserializer.ts`) note,
+  for a well-known record only, each field declared an integer or a list of integers that did not
+  arrive as one, with the bytes of its TDU; `src/data/wellKnown.ts` keeps the notes in a
+  `WeakMap`, so the record has no extra property and `JSON.stringify` is unchanged
+  (`wireFieldNote(record, name)` returns the note while the field still holds the decoded value).
+  `validate()` refuses a noted field with the message with no tail before it looks at the value;
+  `recordCompose` writes a noted field with the bytes it arrived in, and the copy the lease code
+  makes of a record to put heads in it (`EpCallLeases.ts`) carries the notes over. Two limits: a
+  note survives a field set in code to the very value it decoded to (the check is identity of the
+  value), and a record built in code, `new QuantizedTensor({...decoded})` included, has no notes
+  and is judged by value.
 * `ResourceJournal.ts` `tensorBytesOf` counts the tensor fields of a `QuantizedTensor`.
 * `tools/gen-tensor-fixture.mjs`: `ELEMENTS` and every per-element table (`elements()`, `ARRAYS`,
   `SAMPLES`, `SPECIALS`, the dtype map, `FLOAT_FORMATS`, `NESTED`, `nestedElements`, the region
@@ -1024,14 +1139,39 @@ The E5M2 functions are named alike.
   `float8_e3m4`, `float8_e8m0fnu`, `int4`, `uint4`, `float4_e2m1fn`), as an element of a
   `Tensor`; the ONNX conversion below accepts the three 4-bit types. Without ml_dtypes an FP8
   tensor stays a `Tensor` and is never handed over as `uint8`, which would be sent back as `UInt8`.
-* `data/quantized.py`: `QuantizedTensor` (dataclass, seven fields named as on the wire, `Axis`,
-  `BlockSize`, ..., since `_compose_defined` reads `getattr(value, prop.name)` and `set_property`
+* `data/quantized.py`: `QuantizedTensor` (dataclass, six fields named as on the wire, `Blocks`,
+  `Packing`, ..., since `_compose_defined` reads `getattr(value, prop.name)` and `set_property`
   uses `setattr`), `validate()`, `dequantize()` (NumPy, computed in `float64` by the rule of
-  "Dequantization" and returned as `float32`), `from_leased(record)` (a `QuantizedTensor` whose
-  fields may be `TensorLease` handles), and the conversions below. `data/typed.py` gains
-  `t.quantized_tensor`, the `TruTypeDef` of the built-in, for hosted members.
-  `_compose_defined` writes the four integer fields through `esiur.data.widths` `UInt8` and
-  `UInt32` by their declared TRU.
+  "Dequantization" and returned as `float32`, for any of the four scale elements),
+  `from_leased(record)` (a `QuantizedTensor` whose fields may be `TensorLease` handles), and the
+  conversions below. `data/typed.py` gains `t.quantized_tensor`, the `TruTypeDef` of the
+  built-in, for hosted members.
+* The six fields, since 2026-12-10: `Blocks: list[int] | None` (default `None`), `Packing: int`
+  (0), `Scale`, `Values`, `Width: int` (0) and `ZeroPoint`. The static methods
+  `QuantizedTensor.per_axis(rank, axis)` and `QuantizedTensor.blocked(rank, axis, block_size)`
+  give the `Blocks` of the two common forms and raise `ValueError` (`Axis 3 is outside rank 2.`,
+  `Block size 0 is not from 1 to 4294967295.`). A decoded `Blocks` is a plain `list` of `int`. In
+  code it is a `list` or a `tuple`; an `ndarray` there is refused by rule 0. A list of zeros is
+  kept as it is, never turned into `None`.
+* `_compose_defined` (`data/codec.py`) writes `Packing` and `Width` through `esiur.data.widths`
+  `UInt8` and `UInt32`, and a `Blocks` list or tuple of integers in range as a
+  `TypedList<UInt32>`, by their declared TRU (`_declared_width`); that cast applies to the
+  built-in record only.
+* Rule 0 by wire type: `_parse_record` notes, for a well-known record only, each field declared
+  an integer or a list of integers that did not arrive as one, with the bytes of its TDU;
+  `data/wire_notes.py` keeps the notes in a `WeakKeyDictionary` keyed by the record, so the
+  dataclass has no extra field (`wire_field_note(record, name)` returns the note while the field
+  still holds the decoded object). `validate()` refuses a noted field with the message with no
+  tail before it looks at the value; `_compose_defined` writes a noted field with the bytes it
+  arrived in, and the copy the lease code makes of a record to put heads in it
+  (`net/call_leases.py`) carries the notes over. A record built in code has no notes and is
+  judged by value, as in TypeScript: an `int`, a NumPy integer or a `float` with an integral
+  value in range passes and is written as the declared type (so `Packing=4.0` is the integer 4),
+  a `bool` never passes, and neither does a `float` with a fraction, a `Decimal` or a string.
+  Two limits: the note is held by identity, so a field set in code to another object of the same
+  value is judged by value; and the general composer writes a Python `float` with an integral
+  value as an integer, so this library cannot itself send `Packing` as a `Float32` 4.0 (the
+  tests make those bytes by hand and take the others from the fixture).
 * The built-in table is a module-level table (`data/wellknown.py`), not an entry of any
   `TypeRegistry`, because connections default to `registry=None`. It is consulted with or without
   a registry by `_compose_tdu`'s `definition_of` (today called only when `_TYPES.get()` is set),
@@ -1045,23 +1185,26 @@ The E5M2 functions are named alike.
   `net/hosting.py` for `TypeDefById`, which answers with the fixed `TypeDefInfo` constant. The
   public `register_record` and `add` refuse the range.
 
-**PyTorch.** `QuantizedTensor.from_torch(q, strict=False)` and `.to_torch()`. torch is imported
+**PyTorch.** `QuantizedTensor.from_torch(q)` and `.to_torch()`. torch is imported
 when called. `to_torch()` accepts a record whose `Values` is `Int8`, `UInt8` or `Int32`, per
-tensor or per axis, with `BlockSize` 0 and no packing, and refuses every other with
+tensor (`Blocks` `Null` or all zeros) or per axis (one block of 1, the others 0; on rank 1 also
+`[1]`), with no packing, and refuses every other, any other `Blocks` included, with
 ``to_torch: PyTorch has no quantized tensor for this record.`` `.to_float8()` is the inverse of
 `from_float8`: for FP8 `Values` with `ZeroPoint` `Null` it returns the pair `(values, scale)` as
-`torch` tensors, and refuses every other record with ``to_float8: the record holds no FP8
-values.``
+`torch` tensors, the scale in its own type and shape (the caller passes `blocks=record.Blocks`
+to `from_float8` to get the record back), and refuses every other record with ``to_float8: the
+record holds no FP8 values.`` `from_torch` has no `strict` parameter since 2026-12-10: it
+guarded only the narrowing of the scale to `Float32`, which no longer happens.
 
 | PyTorch | `QuantizedTensor` |
 |---|---|
-| `qscheme` per tensor (affine or symmetric) | `Scale` rank 0, `Axis` `Null` |
-| `qscheme` per channel (affine, symmetric) | `Scale` rank 1, `Axis = q_per_channel_axis()` |
+| `qscheme` per tensor (affine or symmetric) | `Scale` rank 0, `Blocks` `Null` |
+| `qscheme` per channel (affine, symmetric) | `Scale` rank 1, `Blocks` 1 at `q_per_channel_axis()` and 0 elsewhere |
 | `PER_CHANNEL_AFFINE_FLOAT_QPARAMS` | refused: the zero point is a float |
 | `int_repr()` of `qint8`, `quint8`, `qint32` | `Values` `Int8`, `UInt8`, `Int32` |
-| `q_scale()`, `q_per_channel_scales()` (binary64) | `Scale` `Float32`, rounded to nearest even, which can change a scale in its last bits; documented as lossy. `strict=True` refuses a scale that does not round-trip through `Float32`. `to_torch` widens exactly |
+| `q_scale()`, `q_per_channel_scales()` (binary64) | `Scale` `Float64`, with every bit PyTorch holds. `to_torch` widens a scale of another element exactly, so a record made from `Float32` scales comes back from PyTorch with a `Float64` scale of the same values |
 | `q_zero_point()`, `q_per_channel_zero_points()` (int64) | `ZeroPoint` of the `Values` element; a value outside its range is refused; all zeros become `Null` |
-| `torch.float8_e4m3fn`, `torch.float8_e5m2` tensor and a separate scale (the scaled-matmul convention: the real value is the element times the scale) | `from_float8(values, scale, axis=None, block_size=0)`, which also takes the 1-D blocked form (per-token-group scales); `ZeroPoint` `Null`. PyTorch has no quantized FP8 tensor type, so this is a pair, not a `qscheme`. A 2-D block scale is expanded by the caller (decision 3) |
+| `torch.float8_e4m3fn`, `torch.float8_e5m2` tensor and a separate scale (the scaled-matmul convention: the real value is the element times the scale) | `from_float8(values, scale, axis=None, block_size=0, blocks=None)`: `axis` and `block_size` state the per-axis form and blocks along one axis (per-token-group scales), and `blocks` gives `Blocks` itself, for blocks in two or more dimensions (it is given without the other two). The scale keeps its type when it is `float16`, `bfloat16`, `float32` or `float64`; a Python number is a `Float64`. `ZeroPoint` `Null`. PyTorch has no quantized FP8 tensor type, so this is a pair, not a `qscheme` |
 | `quint4x2`, `float4_e2m1fn_x2` | refused in this version (open question 5) |
 | `torch.float8_e4m3fnuz`, `float8_e5m2fnuz` | refused by name |
 
@@ -1070,7 +1213,7 @@ FP8 tensors without quantization go to and from PyTorch through bytes, documente
 `t.view(torch.uint8).numpy().view(ml_dtypes.float8_e4m3fn)` back.
 
 **ONNX `QuantizeLinear` / `DequantizeLinear`.** `QuantizedTensor.from_onnx(y, y_scale,
-y_zero_point=None, axis=1, block_size=0, y_type=None)` and `.onnx_parameters(scale_dtype=None)`,
+y_zero_point=None, axis=1, block_size=0, y_type=None)` and `.onnx_parameters()`,
 which returns the arrays and attributes as a `dict`; onnx is not imported. Arrays come and go as
 NumPy, in the form `onnx.numpy_helper.to_array` returns and `from_array` takes. For 4-bit `y` and
 `y_zero_point` that form is unpacked, one element per value, in the logical shape:
@@ -1081,25 +1224,33 @@ NumPy, in the form `onnx.numpy_helper.to_array` returns and `from_array` takes. 
   It packs the values into rows itself. Raw `raw_data` bytes are not accepted.
 * `onnx_parameters()` returns 4-bit values and zero points as unpacked `ml_dtypes.int4`, `uint4`
   or `float4_e2m1fn` arrays in the logical shape, which `from_array` packs as ONNX does.
-* `scale_dtype` (`float16`, `bfloat16` or `float32`, the default) is the type the scale is given
-  back as. The record keeps only `Float32`, so a model whose `DequantizeLinear` produced `float16`
-  or `bfloat16` gets `float32` back unless the caller names the type again; the round-trip test
-  compares the scale's dtype.
+* The scale keeps its type: `onnx_parameters()` returns `y_scale` as a `float16`,
+  `ml_dtypes.bfloat16`, `float32` or `float64` array, the element of `Scale`, with its bytes. The
+  `scale_dtype` parameter is gone since 2026-12-10; the round-trip test compares the scale's
+  dtype and bytes.
+* ONNX has one `axis` and one `block_size`. `onnx_parameters()` states a record that is per
+  tensor (`Blocks` `Null` or all zeros: `axis` 1, `block_size` 0), per axis (one block of 1, the
+  others 0: that `axis`, `block_size` 0) or blocked along one axis (one block above 1 and every
+  other 1: that `axis` and block; every block 1, on rank 2 or more, is `block_size` 1 on `axis` 1;
+  on rank 1, `[1]` is per axis and `[n]` blocked on axis 0), and refuses every other with
+  ``onnx_parameters: ONNX has one axis and one block size and cannot state blocks [2,3].`` (a
+  `ValueError`, the blocks written as in rule 4).
 
 | ONNX | `QuantizedTensor` |
 |---|---|
 | `y` of `int8` (3), `uint8` (2), `int16` (5), `uint16` (4), `int32` (6, `DequantizeLinear` only), `float8e4m3fn` (17), `float8e5m2` (19) | `Values` of the same element |
 | `y` of `uint4` (21), `int4` (22), `float4e2m1` (23), unpacked as above | `Values` `UInt8` with packing 2, 1, 3, packed into rows by the helper. ONNX `raw_data` packs the flat sequence instead; for an even last dimension the bytes are the same |
 | `float8e4m3fnuz` (18), `float8e5m2fnuz` (20), `int2`, `uint2`, `float6*` | refused by name |
-| `y_scale` of `float`, `float16`, `bfloat16`, `float8e8m0` | `Scale` `Float32`; every one of these widens exactly; the type itself is lost (`scale_dtype` above) |
+| `y_scale` of `float16`, `bfloat16`, `float`, `double` | `Scale` of the same element, with its bytes |
+| `y_scale` of `float8e8m0` | `Scale` `Float32`, which holds every one of its values; the type itself is lost. An integer array or a Python number becomes `Float64` |
 | `y_zero_point` | `ZeroPoint`; absent or all zeros becomes `Null`. For `int4`/`uint4` (unpacked) it becomes `Int8`/`UInt8` |
-| `axis` (default 1, negative counts from the end) | `Axis`, normalized to non-negative, when the record is per axis or blocked; an `axis` outside the rank of `y` is then refused. When the record is per tensor (next paragraph), `Axis` is `Null` and `axis` is ignored, not normalized or checked |
-| `block_size` | `BlockSize`; 0 when the record is per tensor |
+| `axis` (default 1, negative counts from the end) | the dimension of `Blocks` that is not 0 (per axis) or not 1 (blocked), normalized to non-negative; an `axis` outside the rank of `y` is then refused. When the record is per tensor (next paragraph), `Blocks` is `Null` and `axis` is ignored, not normalized or checked |
+| `block_size` | 0: `Blocks` is 1 at `axis` and 0 elsewhere (per axis). Above 0: `Blocks` is `block_size` at `axis` and 1 elsewhere, as `QuantizedTensor.blocked` gives. Ignored when the record is per tensor |
 | `saturate` | not a field: an argument of `quantize_linear(x, ...)`, default `True` as in ONNX |
 | `output_dtype` | implied by the `Values` element; `onnx_parameters()` returns it as the `TensorProto` id above |
 
 **Per tensor or not.** `from_onnx` makes the record per tensor (`Scale` and `ZeroPoint` of rank
-0, `Axis` `Null`, `BlockSize` 0), as ONNX Runtime and the ONNX reference treat a one-element
+0, `Blocks` `Null`), as ONNX Runtime and the ONNX reference treat a one-element
 scale, when `y_scale` is a scalar (rank 0), whatever `axis` and `block_size` are; or when
 `y_scale` has shape `[1]`, `block_size` is 0, and `axis` is outside the rank of `y` or
 `y.shape[axis]` is not 1. Otherwise `y_scale` keeps its shape and the record is per axis
@@ -1108,6 +1259,8 @@ scale, when `y_scale` is a scalar (rank 0), whatever `axis` and `block_size` are
 same call is refused, since axis 1 is outside a `y` of rank 1. With `axis` 0 and `block_size` 0 on a
 `y` of shape `[1, 3]` it is per axis. `onnx_parameters()` gives `y_scale` back in the record's
 shape: rank 0 for a per-tensor record, so a `[1]` scale made per tensor comes back as a scalar.
+A record whose `Blocks` is a list of zeros is per tensor to ONNX too, and comes back from
+`from_onnx` with `Blocks` `Null`.
 
 `onnx_parameters()` writes `y_zero_point` as zeros of the element type when `ZeroPoint` is `Null`,
 since ONNX infers the output type from it.
@@ -1118,7 +1271,8 @@ returns a `QuantizedTensor`, with `ZeroPoint` set as `from_onnx` sets it. `axis=
 only with a rank-0 scale and `block_size` 0; otherwise it is refused with
 ``quantize_linear: a scale of rank 1 needs an axis.`` (with the scale's rank), and a given `axis`
 is normalized and checked as in `from_onnx`. `from_float8` takes `axis` by the same rule. The
-scale is never checked: a zero or negative scale is used as given.
+scale is never checked: a zero or negative scale is used as given, and it keeps its type as in
+`from_onnx`.
 
 * integer elements: `x / scale` in binary64, rounded to an integer, nearest even; plus the zero
   point; clamped to the element's range (`saturate` does not apply). An infinite quotient clamps;
@@ -1166,14 +1320,41 @@ of one quantum, and the hand-computed vectors keep their quotients away from tie
   cases for the two named byte types, since `[]uint8` is matched by its exact type;
   `decodeTensor`; `tensorGoTypes`; `data/tensorhead.go` (allocation) and `ep/leases.go`
   (`TensorLease`).
-* `data/quantized.go`: `QuantizedTensor` with the seven fields in order (`Axis *uint8`,
-  `BlockSize uint32`, `Packing uint8`, `Scale *Tensor[float32]`, `Values AnyTensor`, `Width
-  uint32`, `ZeroPoint AnyTensor`), `Validate`, `Dequantize` (returning `(*Tensor[float32],
-  error)`), the packing constants `QuantizedPackingNone` to `QuantizedPackingFloat4E2M1`, and the
-  function `QuantizedTensorFromLeased(ctx, *LeasedRecord)`, since Go has no static methods.
-  `ValidateQuantized(value)` is the member-boundary check of a top-level value. `Scale` is a pointer
-  because a `*Tensor[float32]` is what composes as a tensor and what a received
-  `Tensor<Float32>` decodes to; `Validate` refuses `nil` (rule 3).
+* `data/quantized.go`: `QuantizedTensor` with the six fields in order, since 2026-12-10 (`Blocks
+  []uint32`, `Packing uint8`, `Scale AnyTensor`, `Values AnyTensor`, `Width uint32`, `ZeroPoint
+  AnyTensor`), `Validate`, `Dequantize` (returning `(*Tensor[float32], error)`, for any of the
+  four scale elements), the packing constants `QuantizedPackingNone` to
+  `QuantizedPackingFloat4E2M1`, and the function `QuantizedTensorFromLeased(ctx, *LeasedRecord)`,
+  since Go has no static methods. For the same reason the helpers of `Blocks` are the functions
+  `QuantizedPerAxis(rank, axis)` (1 at `axis`, 0 elsewhere) and `QuantizedBlocked(rank, axis,
+  blockSize)` (`blockSize` at `axis`, 1 elsewhere); both panic with the messages of TypeScript's
+  `RangeError` (`Axis 3 is outside rank 2.`, `Block size 0 is not from 1 to 4294967295.`).
+  `ValidateQuantized(value)` is the member-boundary check of a top-level value. `Scale` is an
+  `AnyTensor`, as `Values` and `ZeroPoint` are, because the field is `Dynamic`: a received scale
+  decodes to a `*Tensor[Float16]`, `*Tensor[BFloat16]`, `*Tensor[float32]` or `*Tensor[float64]`,
+  and `Validate` refuses `nil` (rule 3).
+* `Blocks` is `nil` for `Null`. An empty list that is not `nil` is composed as an empty list
+  (`C1`, a `TypeOfTarget` with no content) and decodes to an empty list that is not `nil`, so the
+  two stay apart as on the wire; a list of zeros is kept as it is. The definition declares the
+  field `T.Nullable(T.List(T.U32))`.
+* Rule 0 by wire type: a decoded field keeps the Go type the parser gave it, which says what was
+  sent (`float32`, `Decimal`, `bool`, `string`, `[]any` for a plain `List`, `[]int32` for a
+  `TypedList<Int32>`). `quantizedFromFields` sets a field that fits (an integer type in range, a
+  typed list of integers in range, a tensor) in its Go field; when one does not, the record keeps
+  all six as they were decoded, and `Validate`, the composer and `Dequantize` read those until an
+  exported field is changed in code. Two things the Go types alone do not give are added by the
+  record parser, for this record only (`quantizedDecodedField`, called from `recordValues` in
+  `data/parse.go`, so the leased-record path has them too): a `TypedList<UInt8>` in `Blocks`
+  decodes to the `[]uint8` that `RawData` decodes to, so it is widened to `[]uint32` there, where
+  the TDU still tells them apart, and rule 0 refuses a `[]uint8`; and `Packing`, `Width` or
+  `Blocks` that did not arrive as an integer or a list of integers in range is kept as a
+  `sentField`, the decoded value with the bytes of its TDU, which the composer writes again as
+  they arrived. Without it the composer, which writes a number in its narrowest form, would turn
+  a `Float32` 1 into the `Int8` 1 that rule 0 takes. Go therefore composes every refused entry of
+  `quantizedFields` again byte for byte, the three TypeScript cannot included; an accepted entry
+  is composed again in its declared types. A record built in code has typed fields and always
+  passes rule 0; in a `LeasedRecord` built in code the integer fields are judged by their Go
+  type.
 * The built-in table is a module-level table (`data/wellknown.go`), not an entry of any
   `TypeRegistry`, because `cfg.Registry` is nil by default; nothing is inserted into a registry.
   It is consulted with or without a registry by the composer's `DefinitionOf` (today called only
@@ -1220,7 +1401,11 @@ in the six sections of this design (`float8Narrowing` 51, `wellKnown` 5, `quanti
 `quantizedAccepts` 3, `quantizedRejects` 24, `quantizedFields` 9). The element count the tests read is the number of
 distinct elements in `tensors`, 15, and each test also checks it against its own library's element
 types. `tensor-ragged.md` later added `values-ragged` to `quantizedRejects` (25) and brought the
-file to 1146 entries, and `call-deadline.md` to 1166.
+file to 1146 entries, and `call-deadline.md` to 1166. `pre-freeze-changes.md` generated the
+sections of the record again on 2026-12-10: `quantized` has 23 entries (16 before),
+`quantizedRejects` 29 (25) and `quantizedFields` 29 (9); `wellKnown` (5), `quantizedAccepts` (3),
+`leasedCalls` (26) and `leasedReplies` (9) keep their counts and change the bytes of the entries
+that hold the definition or a record. No other section changed. The file has 1197 entries.
 
 `tensor-type.md` also changes where this design changes what it says:
 
@@ -1317,18 +1502,24 @@ compare equal.
 * `quantized`: records with their hex, fields and dequantized `Float32` values (bit patterns, by
   the evaluation order of "Dequantization"), which each library composes to the same bytes, reads
   back and dequantizes: the three examples under "Bytes"; per tensor `UInt8` with a zero point of
-  128; per axis on the last axis; blocked (`[4, 6]`, axis 1, block size 4, scale `[4, 2]`);
+  128; per axis on the last axis; blocked (`[4, 6]`, blocks `[1, 4]`, scale `[4, 2]`);
   per-channel `Float8E5M2` on axis 1 of a rank-3 tensor; `Int16`; `Int32` with `|v - z|` above
   2^24 and a scale that is not a power of two; `UInt4` and `Float4E2M1` packing with an even width;
   a rank-0 `Values`; an empty `Values` with a rank-1 scale of size 0; an empty packed `Int4`
   `Values` `Tensor<UInt8>[2,0]` with `Width` 0 and a rank-0 scale; and an unknown packing code 9,
-  `Values` `Tensor<UInt8>[2,3]`, `Width` 5, a rank-0 scale, `Axis` and `ZeroPoint` `Null`, which
+  `Values` `Tensor<UInt8>[2,3]`, `Width` 5, a rank-0 scale, `Blocks` and `ZeroPoint` `Null`, which
   passes the reduced check for an unknown code, round-trips to the same bytes and is refused by
   `Dequantize` with `Packing 9 is not known here.` No JSON text is pinned. A sixteenth entry,
   `per-axis-uint16`, covers the one `Values` element of rule 1 the list leaves out. The `Int32`
   entry has `ZeroPoint` 7 and a value 16777224, so `v - z` is 16777217, and scale 3 gives
-  50331652. An entry is `{name, hex, fields, dequantized, refusal}`: `fields` holds the seven
-  fields by name, a tensor field as `{dtype, shape, data}` with `data` the little-endian element
+  50331652. Seven entries were added on 2026-12-10: `blocks-2-by-3` (values `[4, 6]`, blocks
+  `[2, 3]`, scale `[2, 2]`, with a zero point), `blocks-2-by-3-short-last-block` (values `[5, 7]`,
+  scale `[3, 3]`), `blocks-rank-3-mixed` (values `[2, 3, 4]`, blocks `[0, 1, 2]`, scale `[3, 2]`),
+  `blocks-all-zero` (blocks `[0, 0]`, a rank-0 scale, composed again as `[0, 0]`),
+  `scale-float64` (scales 0.001 and 1/3, which `Float32` cannot hold), `scale-float16` and
+  `scale-bfloat16`. 23 entries. An entry is `{name, hex, fields, dequantized, refusal}`: `fields`
+  holds the six fields by name, `Blocks` as an array of numbers or `null`, a tensor field as
+  `{dtype, shape, data}` with `data` the little-endian element
   bytes in hex, or `null`; `dequantized` is `{shape, data}` with the `Float32` bit patterns in hex,
   or `null` when `refusal` holds the message.
 * `quantizedAccepts`: pairs of a declaration and a value that are accepted: a `QuantizedTensor`
@@ -1345,7 +1536,14 @@ compare equal.
   refused on send, and the same record inside a list, which is not checked; and the references
   `46 02 FF…FF` and `C6 02 FF…FF`
   (`TypeDef 18446744073709551362 is reserved and not known here.`), and, added by
-  `tensor-ragged.md`, `values-ragged` (kind `record`, a `Values` of `Ragged<Int8>[2,~]`). 25
+  `tensor-ragged.md`, `values-ragged` (kind `record`, a `Values` of `Ragged<Int8>[2,~]`). On
+  2026-12-10 the eight entries of the old rules 3 and 4 left (`axis-outside`,
+  `scale-rank-0-with-axis`, `scale-rank-0-with-block-size`, `scale-rank-1-without-axis`,
+  `scale-rank-2-without-axis`, `per-axis-scale-size`, `blocked-scale-shape`,
+  `packing-9-axis-outside`) and twelve came: `scale-int8`, `scale-ragged`, `blocks-count`,
+  `blocks-empty-rank-2`, `scale-shape-per-tensor`, `scale-shape-all-zero-blocks`,
+  `scale-rank-0-with-blocks`, `scale-shape-per-axis`, `scale-shape-blocked`, `scale-shape-2-by-3`
+  (a `Float64` scale), `scale-shape-packed` and `packing-9-blocks-count`. 29
   entries in three kinds:
   `record` (`hex`, `fields`, `message` with its `QuantizedTensor ` prefix, `outcomes`), `nested`
   (the record of `values-float32` as the item of a `List`, with `message` `null` and a `reason`)
@@ -1355,23 +1553,43 @@ compare equal.
   "attachReply":"attachFails", "notification":"dropped"}`, where `Exception` is the Execution
   error type and code 0 is `RuntimeException`.
 
-* `quantizedFields`: records whose integer fields are sent as other types (rule 0). An entry is
+* `quantizedFields`: records whose fields are sent as other types (rule 0, and the messages with
+  no tail of rules 1 and 3). An entry is
   `{name, hex, message, dequantized}`: `message` is the refusal, with its `QuantizedTensor `
   prefix, or `null` for a record that validates, whose `dequantized` (`{shape, data}`, as in
   `quantized`) then equals that of the `quantized` entry with the declared types. The record of
   each entry is decoded from `hex` and checked; its outcomes at the member boundary are those of
-  `quantizedRejects`. Entries: `axis-uint16-300`, `packing-uint16-300`, `blocksize-int8-minus-1`,
-  `width-uint64-2pow32`, `blocksize-null`, `width-null`, `packing-null`, and the accepted
-  `axis-int8-blocksize-uint64` (a blocked record) and `width-uint16` (a packed one).
+  `quantizedRejects`. A library that composes the decoded record again writes `hex`, or bytes
+  that are refused with the same message (rule 0, on relays). 29 entries, in this order:
+  * an integer out of range, named in decimal: `packing-uint16-300`, `width-uint64-2pow32`,
+    `width-int8-minus-1`;
+  * `Null`: `packing-null`, `width-null`;
+  * a float, a decimal, a `Bool` and a string, each with the message with no tail:
+    `packing-float32` (`Float32` 1), `packing-float32-300`, `packing-float64-fraction` (1.5),
+    `width-float64` (3), `packing-decimal` (`Decimal128` 1), `packing-bool` (`True`), `width-bool`
+    (`False`), `width-string` (`"3"`);
+  * the order of the rule: `packing-and-width` (both wrong, `Packing` is named) and
+    `width-and-blocks` (`Width` is named);
+  * `Blocks`: `blocks-float32-list` (`TypedList<Float32>`), `blocks-list` (a plain `List` of two
+    `UInt8`), `blocks-uint8` (a single `UInt8`), `blocks-string`, `blocks-int32-list-negative`
+    (`[-1, 1]`) and `blocks-uint64-list-2pow32` (`[1, 4294967296]`);
+  * the messages with no tail of rules 1 and 3: `values-uint8` (a `UInt8` 5 in `Values`) and
+    `scale-string` (`"0.5"` in `Scale`);
+  * accepted: `width-uint16`, `packing-int64-width-uint64`, `blocks-typed` (the complete typed
+    form `88 04 48 08 01 04` instead of `TypeOfTarget`), `blocks-uint8-list`, `blocks-int32-list`
+    and `blocks-uint64-list`.
 
 In the K sections: `quantized-values-leased` in `leasedCalls` and `leasedReplies` (the two packets
 under "Bytes"), with `records` empty since the definition is built in, and
 `quantized-scale-and-values-leased` in both, whose `Scale`, not only `Values`, is a head:
 `leasedCalls` grows from 23 to 25 entries and `leasedReplies` from 6 to 8, and no existing entry
 changes beyond the form of its ids. The TypeScript fixture test also composes and reads every
-lease entry that names no counted record with no warehouse, and the bytes must match. The value vocabulary of these sections gains three kinds for the
-record's other fields: `{"null":true}`, `{"uint8":n}` and `{"uint32":n}`, each written as its
-declared TRU. Each library's lease-test reader and describer takes them: TypeScript `LeaseValue`
+lease entry that names no counted record with no warehouse, and the bytes must match. The value vocabulary of these sections gains four kinds for the
+record's other fields: `{"null":true}`, `{"uint8":n}`, `{"uint32":n}` and, since 2026-12-10,
+`{"uint32List":[n, ...]}` for `Blocks`, each written as its
+declared TRU (the list as `TypeOfTarget`, "`QuantizedTensor`"). `quantized-values-leased` has
+`Blocks` `Null`; `quantized-scale-and-values-leased` has `Blocks` `[1, 32]` and a `Float32` scale
+head of `[4096, 128]`. Each library's lease-test reader and describer takes them: TypeScript `LeaseValue`
 and `JournalValue` in `tensor-fixtures.test.ts`, Python `argument()` and `describe()` in
 `tests/test_tensor_leases.py`, Go `describeLease`, and .NET `TensorConformanceFixtureTests`. The
 `FromLeased` check needs no entry of its own: each library decodes the `quantized-values-leased`
@@ -1384,8 +1602,9 @@ In Python, the ONNX conversion adds vectors for 4-bit `y` given as `ml_dtypes` a
 4-bit `y` of shape `[2, 0]`, for each case of "Per tensor or not" (a scalar `y_scale` with
 `block_size` 4; a `[1]` `y_scale` on a rank-1 `y` with the default `axis` 1; a `[1]` `y_scale` with
 `block_size` 4 on a `y` of `[4]`, with `axis` 0 (blocked) and with the default `axis` 1
-(refused); a `[1]` `y_scale` with `axis` 0 on a `y` of `[1, 3]`), and for
-`scale_dtype`.
+(refused); a `[1]` `y_scale` with `axis` 0 on a `y` of `[1, 3]`), for a scale of each of the
+four elements coming back in its own type, a `Float64` scale with its bits, and for the records
+ONNX cannot state (`blocks-2-by-3` and the like), which `onnx_parameters()` refuses.
 
 **Live exchange.** A function on each side that takes a `QuantizedTensor` and returns it with
 every FP8 `Values` element negated (only the sign bit changes, so the result is exact) and the
@@ -1420,9 +1639,8 @@ unchecked while the origin and the caller check it.
    `esiur.quantization`) on a member would cost no bytes and be covered by the signature; it is left
    out because no codec or helper would read it. If a contract needs a checked statement, an "any
    element" declaration with a check on the record's fields is the next step; both are additions.
-3. **`Float64` scales.** PyTorch keeps scales as binary64, and `Float32` loses precision its own
-   kernels then use. `from_torch` reports it and `strict=True` refuses it. Adding `Float64` as a
-   scale type would be a new well-known record, since this one is frozen at 4.0.
+3. **`Float64` scales.** Closed on 2026-12-10 by `pre-freeze-changes.md`: `Scale` may be
+   `Float64` (decision 8), so a PyTorch scale keeps its bits.
 4. **E4M3 overflow default.** The default here is NaN, as in ml_dtypes, OCP's non-saturating mode
    and the `BFloat16` precedent. ONNX saturates by default. The default decides what a JSON
    nested array and a list of numbers sent for an FP8 tensor (Casting rule 2, on either side)
@@ -1433,15 +1651,10 @@ unchecked while the origin and the caller check it.
 5. **Packed pairs in PyTorch.** `float4_e2m1fn_x2` is a tensor of pairs and `quint4x2` does not
    document its nibble order. The conversion refuses both today. Mapping `float4_e2m1fn_x2` for an
    even last dimension is straightforward once a use case asks for it.
-6. **MX and NVFP4.** E8M0 block scales widen exactly to `Float32`, so MXFP8 and MXFP4 fit
-   (block size 32 along the last axis) at four times the size of the scales, and MXFP6 with its
-   elements widened exactly to FP8. NVFP4 has a second,
-   per-tensor `Float32` scale on top of E4M3 block scales; folding it in multiplies two scales and
-   may round. If either becomes common, it is a new well-known record.
-7. **Two-dimensional blocks.** Block-wise FP8 weights (DeepSeek-V3, Qwen FP8,
-   `weight_block_size [128, 128]`) have a scale per 128 × 128 block. This record blocks along one
-   axis, so they travel blocked along the input axis with each scale repeated 128 times along the
-   output axis: exact, at 1/32 of the value bytes in scales instead of 1/4096. Adding a second
-   block size to this record before 4.0 closes the gap at the cost of one more field and a rule 4
-   for two blocked axes; after 4.0 it is a new well-known record. The owner decides with
-   decision 3.
+6. **MX and NVFP4.** MXFP8 and MXFP4 fit with blocks of 32 along the last dimension and E8M0
+   scales widened exactly to `Float32`; an E8M0 scale stored as such needs only the element
+   `0x1C`. NVFP4's second, per-tensor scale folds into a `Float64` block scale exactly. A record
+   with a second scale would be a new well-known record.
+7. **Two-dimensional blocks.** Closed on 2026-12-10 by `pre-freeze-changes.md`: `Blocks` has a
+   block size per dimension (decision 3), so block-wise FP8 weights (`weight_block_size
+   [128, 128]`) travel with a scale of `[out/128, in/128]`.

@@ -81,6 +81,18 @@ public partial class LeaseCallModel
         return x;
     }
 
+    /// <summary>The weights the model serves and keeps training.</summary>
+    [Export]
+    Tensor<float> weights = TensorCallIntegrationTests.Counting(2, 2);
+
+    /// <summary>The property's own tensor, not a copy of it.</summary>
+    [Export]
+    public Tensor<float> Current()
+    {
+        Count();
+        return weights;
+    }
+
     [Export]
     public double Three(Tensor<float> a, Tensor<float> b, Tensor<float> c)
     {
@@ -578,6 +590,95 @@ public class TensorCallIntegrationTests
         Assert.Same(x, result);
         Assert.Equal(0, node.Client.LeaseTables.OwnedCount);
         await WaitUntil(() => node.Server.LeaseTables.HeldCount == 0, "the node to end its argument handles");
+    }
+
+    // ---- LeaseCopies: a lease is a snapshot ----------------------------------------------------
+
+    [Fact]
+    public async Task AResultLease_GivesTheOldBytesOfAPropertysOwnTensor_WrittenWhileTheCallerLoads()
+    {
+        await using var node = await StartNode();
+        Assert.Equal(LeaseCopies.Results, node.Server.LeaseCopies);
+        var weights = Counting(64, 64);
+        node.Model.Weights = weights;
+        node.Server.InlineTensorLimit = 1024;
+
+        var handle = (TensorLease)(await Await(node.Remote._InvokeLeased(node.Index("Current"), Array.Empty<object>())))!;
+        Assert.NotSame(weights, Assert.Single(node.Server.LeaseTables.OwnedTensors));
+
+        // The caller has read the first row; the model trains on, in place, and then replaces the property.
+        Assert.Equal(new float[] { 0, 1, 2, 3 }, Floats((await Await(handle.GetRegion(new[] { 0, 0 }, new[] { 1, 4 })))!));
+        weights.Span.Fill(-1);
+        node.Model.Weights = Counting(2, 2);
+        Assert.Equal(new float[] { 4092, 4093, 4094, 4095 },
+            Floats((await Await(handle.GetRegion(new[] { 63, 60 }, new[] { 1, 4 })))!));
+        Assert.Equal(Triangle(64 * 64), SumOf((await Await(handle.Load()))!));
+        handle.Release();
+        await WaitUntil(() => node.Server.LeaseTables.OwnedCount == 0, "the release to reach the node");
+
+        // The same through a plain call: the write lands when the caller sends the first read of
+        // its load, after the lease was registered and before any element of it was served.
+        var next = Counting(64, 64);
+        node.Model.Weights = next;
+        var written = 0;
+        node.Client.LeaseTables.ReadIssued = _ =>
+        {
+            if (Interlocked.Exchange(ref written, 1) == 0)
+                next.Span.Fill(-1);
+        };
+
+        Assert.Equal(Triangle(64 * 64), SumOf((Tensor)(await Await(node.Call("Current")))!));
+        Assert.Equal(1, written);
+        Assert.Equal(new float[] { -1, -1 }, next.ToArray().Take(2));
+        await WaitUntil(() => node.Server.LeaseTables.OwnedCount == 0, "the result lease to be released");
+    }
+
+    [Fact]
+    public async Task AResultLease_IsServedByReference_WithLeaseCopiesNone()
+    {
+        await using var node = await StartNode();
+        node.Server.LeaseCopies = LeaseCopies.None;
+        var weights = Counting(64, 64);
+        node.Model.Weights = weights;
+        node.Server.InlineTensorLimit = 1024;
+
+        var handle = (TensorLease)(await Await(node.Remote._InvokeLeased(node.Index("Current"), Array.Empty<object>())))!;
+        Assert.Same(weights, Assert.Single(node.Server.LeaseTables.OwnedTensors));
+
+        // The operator's statement was false here, and the caller reads what was written.
+        weights.Span.Fill(-1);
+        Assert.Equal(new float[] { -1, -1, -1, -1 }, Floats((await Await(handle.GetRegion(new[] { 0, 0 }, new[] { 1, 4 })))!));
+        handle.Release();
+        await WaitUntil(() => node.Server.LeaseTables.OwnedCount == 0, "the release to reach the node");
+    }
+
+    [Fact]
+    public async Task AnArgumentLease_IsNotCopiedByDefault_AndIsCopiedWithLeaseCopiesAll()
+    {
+        await using var node = await StartNode();
+        node.Client.InlineTensorLimit = 1024;
+        Assert.Equal(LeaseCopies.Results, node.Client.LeaseCopies);
+        var argument = Counting(64, 64);
+
+        // The lease lives as long as its call: the function waits, and the caller's table is read.
+        node.Model.Gate = new TaskCompletionSource();
+        var first = node.Call("Sum", argument);
+        await WaitUntil(() => node.Model.Calls == 1, "the function to run");
+        Assert.Same(argument, Assert.Single(node.Client.LeaseTables.OwnedTensors));
+        node.Model.Gate.SetResult();
+        Assert.Equal(Triangle(64 * 64), Convert.ToDouble(await Await(first)));
+        await WaitUntil(() => node.Client.LeaseTables.OwnedCount == 0, "the argument lease to end");
+
+        node.Client.LeaseCopies = LeaseCopies.All;
+        node.Model.Gate = new TaskCompletionSource();
+        var second = node.Call("Sum", argument);
+        await WaitUntil(() => node.Model.Calls == 2, "the function to run again");
+        var served = Assert.Single(node.Client.LeaseTables.OwnedTensors);
+        Assert.NotSame(argument, served);
+        Assert.Equal(argument.ToArray(), Floats(served!));
+        node.Model.Gate.SetResult();
+        Assert.Equal(Triangle(64 * 64), Convert.ToDouble(await Await(second)));
+        await WaitUntil(() => node.Client.LeaseTables.OwnedCount == 0, "the argument lease to end");
     }
 
     // ---- refusals before any read -----------------------------------------------------------

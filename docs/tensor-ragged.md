@@ -693,11 +693,12 @@ still pass half the packet. Both happen only with ragged values, so K gains a si
   that wants the handle for a ragged argument is `RaggedLease<T>`, which declares
   `Ragged<element>` as `TensorLease<T>` declares `Tensor<element>`; in Go `*ep.RaggedLease[E]`.
   TypeScript and Python use the one `TensorLease`, as for every element.
-* With `LeaseCopies` on, the copy taken on lease is of the whole ragged value, offsets and
+* Where `LeaseCopies` copies a lease (a result lease by default, `tensor-arguments.md`, "Owner:
+  serving a lease"), the copy is of the whole ragged value, offsets and
   elements, so a later whole-value change of the owner's value changes neither the offsets nor the
   elements a reader of the lease sees.
 * A return to owner names the lease and moves nothing, as for a tensor; the owner's library gives
-  back the `RaggedTensor` it leased (the copy, with `LeaseCopies`), not its values tensor.
+  back the `RaggedTensor` it leased (the copy, where `LeaseCopies` made one), not its values tensor.
 
 How the rules read where the text above leaves it open:
 
@@ -1330,7 +1331,8 @@ allocation beyond the elements and offsets is a few hundred bytes whatever the r
 four libraries in one change, with the entry count corrected in `tensor-type.md` ("Conformance"),
 `tensor-arguments.md`, `tensor-quantized.md` and `dotnet-parity-matrix.md`. The regenerated file
 has 1146 entries: the 1019 of today, 26 added to existing sections and 101 in six new sections.
-`call-deadline.md` later added 20, which made 1166.
+`call-deadline.md` later added 20, which made 1166, and `pre-freeze-changes.md` generated the
+`QuantizedTensor` sections again, which made 1197.
 Shapes in the new entries write a ragged dimension as `"~"` and a free one as `null`; offsets are
 lists of integers, one per ragged dimension; data is the little-endian element bytes in hex.
 

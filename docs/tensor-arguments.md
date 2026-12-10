@@ -8,7 +8,8 @@ Names below are written in .NET style (`PascalCase`); TypeScript uses the same n
 
 ## Decisions for the owner
 
-Decided 2026-12-08: the owner accepted all nine items below as written.
+Decided 2026-12-08: the owner accepted all nine items below as written. Decision 7 was changed on
+2026-12-10 by `pre-freeze-changes.md`, and is written below as it now stands.
 
 1. **The form: leases.** A tensor that does not fit travels as a head, and its elements are served
    by a **lease**: a connection-scoped handle the receiver reads in chunks at its own pace. The
@@ -39,8 +40,12 @@ Decided 2026-12-08: the owner accepted all nine items below as written.
    256 MiB per connection at the node, `MaximumResultLoad` 256 MiB per call at the caller,
    `MaximumLeasedBytes` 256 MiB per connection at the owner of result leases, `LeaseIdleTimeout`
    60 s. Any default above 0 lets an authorized peer make the other side allocate that much.
-7. **Leases serve by reference.** The owner must not change a leased tensor; nothing detects a
-   change. `LeaseCopies` (off by default) copies on lease.
+7. **A lease is a snapshot.** Every read of a lease gives the bytes the tensor had when the lease
+   was registered. `LeaseCopies` has three values, `None`, `Results` and `All`, and `Results` is the
+   default: a result lease is copied when it is registered, an argument lease serves the caller's
+   own tensor by reference. A lease that returns to its owner is not changed. Changed on 2026-12-10
+   by `pre-freeze-changes.md`; before it, every lease served by reference, "the owner must not
+   change a leased tensor" was advice, and `LeaseCopies` was a boolean, off by default.
 8. **Results outlive the call.** A result lease can be read later and in parts, or passed back to the
    node that made it without moving its elements (return to owner), which keeps it alive. A handle
    passed to a third peer is loaded by the library and sent as any tensor; only a relay forwards a
@@ -98,6 +103,13 @@ Non-goals:
 under a lease id. It is read with `GetLeaseRegion` and ended with `LeaseEnded`. It exists only on
 the connection it was created for, and it never changes: it has one revision, 0.
 
+**Snapshot.** A rule of the protocol, since 2026-12-10: every read of a lease, at any time until it
+ends, gives the bytes the tensor had when the lease was registered. `Age` 0 already says so on the
+wire, and no byte changed with the rule. The owner keeps it by copying or by not changing the
+tensor (see "Owner: serving a lease", `LeaseCopies`). It is what makes decision 3 sound: a holder
+could have loaded the whole value at once, so a read of it later gives nothing new, and a lease is
+never a view of something that changes.
+
 **Owner and holder.** The owner serves the lease; the holder was given its id. For an argument the
 caller owns and the node holds; for a return value the node owns and the caller holds.
 
@@ -116,7 +128,10 @@ connection object: a reconnect of the same object is a new session.
 it holds on another connection. Only a relay creates them (see "Relay").
 
 **Return to owner.** A handle sent back on the session it came from. The message names the
-receiver's own lease id, and no elements move.
+receiver's own lease id, and no elements move. The receiver gets the leased tensor and must not
+change it: a function that wants a changed tensor returns a new one, which is a new lease. State
+that changes belongs in a tensor property, which has region writes, ages, `RevisionConflict` and
+the managers.
 
 ## Choice of form
 
@@ -572,10 +587,32 @@ no idle deadline.
   before the call naming it was decoded (Python, Go and TypeScript decode a call in a later task)
   has ended, and the call is answered `TransferFailed`, as one sent after the deadline is. Argument
   leases have no idle deadline.
-* With `LeaseCopies` the owner copies the tensor when it creates the lease; without it (the default)
-  it keeps a reference, and the sender must not change the tensor while it is leased. A tensor that
-  a library has to make contiguous to send (a .NET rectangular array, a strided NumPy array) is
-  converted once, when the lease is created, and the copy is what is leased.
+* **`LeaseCopies`** says how the owner keeps the snapshot rule ("Concepts"). It has three values:
+
+  | `LeaseCopies` | Argument leases | Result leases |
+  |---|---|---|
+  | `None` | by reference | by reference |
+  | `Results` (default) | by reference | copied when the lease is registered |
+  | `All` | copied | copied |
+
+  * A result lease is copied once, when it is registered and before any table changes, so a copy
+    that fails leaves nothing registered. A ragged value is copied whole, offsets and elements.
+  * An argument lease stays by reference. The tensor is the caller's own, the caller chose to send
+    it, and the lease ends with the call. A caller that changes an argument while its call runs
+    gives the node torn bytes of its own data.
+  * A tensor that a library had to make to send the value (a .NET rectangular array, a strided
+    NumPy array, a plain list returned where a tensor is declared) is not copied twice: the
+    conversion is the copy, made when the value is converted, and it is what is leased.
+  * A forwarding lease holds no elements and is not affected.
+  * `None` is a statement by the operator: no function of this node returns a tensor that anything
+    else can change. It is the setting for a serving node that returns fresh outputs. Where the
+    statement is false, reads are torn and nothing detects it.
+  * The copy counts against `MaximumLeasedBytes` and the process bound exactly as the reference
+    did. What grows is the peak: the function's tensor and the copy both exist until the
+    function's tensor is collected.
+  * The cost is one copy at memory speed of bytes that then cross a link, and only for a tensor
+    above the inline limits. Measured in esiur-ts (Node 22, x64, one run of seven, median): 2.3 ms
+    for 16 MiB of `Float32` and 34 ms for 256 MiB, about 7 GiB/s. `None` is judged against that.
 * A forwarding lease (at a relay only) holds the handle it forwards to and counts 0 bytes against
   `MaximumLeasedBytes`, but counts against `MaximumLeases` of the downstream connection whose call
   or reply caused it, whichever connection it is on. A read of it is a read of that handle; its end
@@ -718,7 +755,7 @@ holder already has. A ragged result lease counts its content length, offsets and
 | `WarehouseConfiguration.MaximumLeasedBytes` | owner | 0 (unset) | result leases held by the process, all connections |
 | `LeaseIdleTimeout` | owner | 60 s | a result or forwarding lease with no read and no call naming it for this long ends |
 | `MaximumPendingLeaseReads` | owner | 64 | reads of one connection waiting behind the guard; at a relay, reads of a forwarding lease from arrival until reply |
-| `LeaseCopies` | owner | false | copy a tensor when it is leased |
+| `LeaseCopies` | owner | `Results` | which leases are copied when they are registered: `None`, `Results` (result leases) or `All` (argument leases too) |
 | `LeaseReadWindow` | holder | 4 | lease reads outstanding per connection |
 | `LeaseStallTimeout` | holder | 30 s | a lease read, or a call waiting for admission, with no progress for this long fails |
 | `TensorChunkSize` | holder | 1 MiB | existing; target of `ChunkBytes` |
@@ -748,7 +785,8 @@ given, where 0 is the default and a negative value no bound; the settings a Go c
 | A relay's forwarding argument lease would pass the downstream connection's `MaximumLeases` | The upstream call fails locally with Management `ParserLimitExceeded`, nothing sent; the relay answers the downstream call with it. |
 | A read is above the owner's own bound | Execution `ParserLimitExceeded`, before any copy. |
 | `MaximumPendingLeaseReads` would be passed | That read is answered `RateLimitExceeded`; the holder's load fails. |
-| The owner changes a leased tensor | Torn reads; nothing detects it (decision 7). |
+| A function's result tensor is changed after it was leased | Nothing: the lease serves the copy made when it was registered, and the holder reads the old bytes. With `LeaseCopies` `None` the reads are torn and nothing detects it; the operator said it would not happen. |
+| A caller changes an argument while its call runs | Torn reads of the caller's own data at the node (an argument lease is by reference unless `LeaseCopies` is `All`). |
 
 A head where none is valid is answered `ParseError` and never closes the connection (see "Where a
 head is valid").
@@ -867,6 +905,13 @@ Common to all four:
 * `Protocol/EpConnectionLeases.cs` holds the settings, the two tables, allocation by parity from the
   connection's role, the idle and stall timers, the admission of argument loads, the lease loads
   and the sender guard. `Disconnected()` clears the tables beside `TerminateInvocations`.
+* `LeaseCopies` is the enum `Esiur.Protocol.LeaseCopies` (`None`, `Results`, `All`), on
+  `EpConnection` (default `Results`) and, nullable, on `EpConnectionContext`. It was a `bool`
+  before 2026-12-10, and the `bool` is no longer accepted: C# has no natural way to take both.
+  `RegisterOwnedLeases` copies a `Tensor` or a `RaggedTensor` (whole, offsets and values) when it
+  registers it: a result lease (`LeaseOwnership.Idle`) under `Results` and `All`, an argument
+  lease under `All` only. A rectangular array, which is converted to a tensor for sending, is not
+  copied a second time.
 * The guard reads `IBoundedSendSocket.PendingSendBytes`; lease read replies go through a send that
   reports a refusal instead of `NetworkConnection.Send`'s catch-all.
 * `TensorLease` and `TensorLease<T>` (`Protocol/TensorLease.cs`) are the handles: `LeaseId`, `Head`,
@@ -901,6 +946,16 @@ Common to all four:
 * `pumpStream` stops after a `Chunk` that failed to compose; `onEvent` catches the compose error per
   connection and reports it to `onEventRefused`.
 * The inbound framing cap of 8 MiB is not changed by K; chunks are at most half the packet limit.
+* `leaseCopies` is `"none"`, `"results"` or `"all"` (the constants `LeaseCopies.None`,
+  `LeaseCopies.Results`, `LeaseCopies.All`, exported from the package root), on `EpConnection` and
+  in `EpConnectionOptions`; the default is `"results"`. The option still takes the boolean of the
+  first previews, `true` as `"all"` and `false` as `"none"`; the property holds one of the three
+  values, and any other value is refused with ``leaseCopies is "none", "results" or "all", not
+  x.``. The copy is made in `registerOwnedLeases`. The one conversion the library makes itself is
+  a plain array returned where a tensor is declared; `sendCallResult` names that tensor to
+  `registerOwnedLeases` (`converted`), which does not copy it again. A typed array returned there
+  is wrapped, not converted, and is copied. A node that gets its own result lease back
+  (`resolveReturned`) is given the copy.
 
 ### Python
 
@@ -993,7 +1048,12 @@ entries. `tensor-ragged.md` then added `ragged-leased` to `leasedCalls` and `lea
 9 entries), `ragged-values-read` to `leaseReads` (18), `ragged-region-outside-the-values` to
 `leaseScripts` (15), four ragged entries to `leaseChoices` (21), and the value kind
 `{"ragged": {dtype, shape, offsets, data}}` and `offsets` in a `head`. `call-deadline.md`
-added the section `callDeadlines` (20 entries). The file now has 1166 entries.
+added the section `callDeadlines` (20 entries), which made 1166 entries. `pre-freeze-changes.md`
+changed no entry of the K sections for leases (the snapshot rule changes no byte) and changed the
+`QuantizedTensor` record in them: `quantized-values-leased` and `quantized-scale-and-values-leased`
+in `leasedCalls` and `leasedReplies` have the six fields, and the value kinds gain
+`{"uint32List":[n, ...]}` for `Blocks` (`tensor-quantized.md`, "Conformance"). The file now has
+1197 entries.
 
 Tests, in each library and across them (the esiur-ts interop .NET node, which needs a mode with
 small limits as the journal mode is a separate node; the Python and Go harnesses against esiur-ts
@@ -1027,13 +1087,13 @@ the 100 Mbit link, against the same bytes inline with raised limits.
 
 ## Open questions
 
-1. **Mutation of a leased tensor.** By reference is fast and silently wrong if the owner changes the
-   tensor; a .NET function that returns a property's own tensor does exactly that. Copy on lease when
-   the tensor is reachable from a resource? It cannot be detected cheaply.
-2. **Return to owner and change.** A node that receives its own lease back may change the tensor in
-   place (a KV cache appended to), and reads of that lease then see the change. Either forbid it, or
-   define a lease as "whatever the owner holds under that id", which is what a KV cache wants and what
-   a holder that is loading does not.
+1. **Mutation of a leased tensor.** Closed on 2026-12-10 by `pre-freeze-changes.md`: a lease is a
+   snapshot, and a result lease is copied when it is registered unless `LeaseCopies` is `None`
+   (decision 7, "Owner: serving a lease"). The question was: by reference is fast and silently
+   wrong if the owner changes the tensor, as a function that returns a property's own tensor does.
+2. **Return to owner and change.** Closed on 2026-12-10 by `pre-freeze-changes.md`, on the side of
+   "forbid": a node that receives its own lease back must not change the tensor ("Concepts",
+   "Return to owner"). A KV cache that is appended to is a tensor property.
 3. **Release without a packet.** A holder that loaded a result could let its last read end the lease,
    saving a `LeaseEnded`. It would add an item to `GetLeaseRegion`, which F and Q2 then share.
 4. **`SetProperty` with a leased value**: the node loads, then sets atomically. This answers
