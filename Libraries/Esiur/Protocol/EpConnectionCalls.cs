@@ -1169,7 +1169,8 @@ partial class EpConnection
         // A QuantizedTensor result is checked by its own rules from its heads' descriptors,
         // before anything is read; one that fails releases the result's leases. A relay passes it
         // on unchecked (docs/tensor-quantized.md, "Heads and leases").
-        var quantizedRefusal = state.Options.Forward ? null : QuantizedTensor.RefusalOf(read.Value);
+        var quantizedRefusal = state.Options.Forward ? null
+            : QuantizedTensor.RefusalOfReceived(read.Value, read.WellKnown, ParsingWarehouse);
 
         if (state.Options.Leased)
         {
@@ -1412,7 +1413,10 @@ partial class EpConnection
 
         // A QuantizedTensor argument is checked by its own rules (docs/tensor-quantized.md,
         // "Validation"). A relay forwards it unchecked; the node that binds it checks it.
-        AsyncException? QuantizedRefusal() => relay ? null : EpConnection.QuantizedArgumentsRefusal(read.Arguments);
+        // With the parser's note, one anywhere inside an argument is checked too.
+        AsyncException? QuantizedRefusal() => relay ? null
+            : read.WellKnown ? QuantizedTensor.RefusalOfReceived(read.Arguments, true, ParsingWarehouse)
+            : EpConnection.QuantizedArgumentsRefusal(read.Arguments);
 
         if (read.Leases.Length == 0)
         {

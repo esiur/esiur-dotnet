@@ -1278,10 +1278,11 @@ reads back, with what is retained and the state of every property at every revis
 (`journalScripts`), and queries a journal refuses, with the message (`journalRejects`). The
 `notifications` also carry packets whose index is 256 and 65535 (`wide-index-*`). That is 600
 entries in these sections, 7 of them ragged values added by `tensor-ragged.md` (in `tensorLists`,
-`regions`, `regionRejects`, `notifications` and `journalScripts`), and 1197 in the file with the
+`regions`, `regionRejects`, `notifications` and `journalScripts`), and 1200 in the file with the
 sections of the later designs (`tensor-large.md`, `tensor-reattach.md`, `tensor-region-writes.md`,
-`tensor-arguments.md`, `tensor-quantized.md`, `tensor-ragged.md` and `call-deadline.md`, and the
-record sections that `pre-freeze-changes.md` generated again).
+`tensor-arguments.md`, `tensor-quantized.md`, `tensor-ragged.md` and `call-deadline.md`, the
+record sections that `pre-freeze-changes.md` generated again, and the three entries
+`review-follow-ups.md` added to `quantizedRejects`).
 The stored form has no vectors of its own: it is the `hex` of each `tensors` entry, which both
 libraries compose with `Tensor.Compose` and read with `Tensor.Parse`, and both refuse
 the float lists, the lists of tensors and the `rejects` as stored tensors. The full set:

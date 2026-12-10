@@ -111,6 +111,18 @@ The reply is sent after step 5. The notification of the write is queued on the w
 before the reply, unless the property is stale there, in which case the writer receives the write
 with the whole value when its connection drains.
 
+**An empty region is a write like any other.** A `Value` with a size of 0 in a dimension is a
+region of the tensor when it fits (`tensor-large.md`, "Request: `GetPropertyRegion`"), and it goes
+through every step: `Base` is checked, so a conditional one can lose with `RevisionConflict`; the
+resource is asked; no element changes; the property takes the next revision; the store and the
+journal are given the region; `PropertyRegionModified` with a tensor of no elements goes to every
+attached connection; and the reply carries the new revision. A node does not answer it as a no-op
+with the old age: the writer waits for its copy to reach the revision of the reply, which only the
+notification brings. One that does not fit (an offset past the end) is refused with the message of
+a region that does not fit. .NET and TypeScript were found to agree on 2026-12-10
+(`review-follow-ups.md`, item 7), and a region a node publishes itself with a size of 0 has always
+taken a revision the same way.
+
 ### What a property has to say
 
 A setter may validate, normalize or react. A region write goes around it, so it is off unless the
@@ -230,7 +242,10 @@ a starting tensor the tensor after the write and the notification every subscrib
 
 An interoperability test in both directions: two clients attached to one resource, one writes a
 row, both copies equal the node's tensor; a conditional write loses against a concurrent one and
-succeeds on retry; a write to a property that is not region writable is refused.
+succeeds on retry; a write to a property that is not region writable is refused. A write of an
+empty region is tested in each library, and from an esiur-ts client against a .NET node: it is
+given a revision above the age of the property, both clients receive the notification, and no
+element changes.
 
 ## Open questions
 

@@ -1095,7 +1095,7 @@ or a new TRU, and needs a feature number.
 |---|---|---|
 | Changing row lengths by a region (appending tokens to a row of a KV cache) | a notification and a write that carry new offsets for a range of rows and the elements that move | Offsets change only by a whole value today, which is correct, and the region requests keep their shape. |
 | 64-bit offsets | an extended ragged descriptor (element bit 7) | Element bit 7 is rejected by every parser now. |
-| A ragged head whose offsets are loaded in parts | a component selector in the region requests, or offsets as a lease of their own | Heads with offsets cover a million rows with the default limits. |
+| A ragged head whose offsets are loaded in parts | a component selector in the region requests (reserved as `Component`, `protocol-compatibility.md`, "Reserved identifiers"), or offsets as a lease of their own | Heads with offsets cover a million rows with the default limits. |
 | A ragged `QuantizedTensor` | a new well-known record | `QuantizedTensor` rule 1 refuses a ragged `Values`, naming it by its descriptor ("Inside other values"); nothing changes meaning. |
 | Arrow and TensorFlow conversions in Python | library functions (`pyarrow.ListArray.from_arrays`, `tf.RaggedTensor.from_nested_row_splits`) | The layout is theirs; only the offset type is converted. |
 | A dense tensor converted to a ragged value by casting | a casting rule | Refused today, so adding it changes no accepted value. |
@@ -1331,8 +1331,9 @@ allocation beyond the elements and offsets is a few hundred bytes whatever the r
 four libraries in one change, with the entry count corrected in `tensor-type.md` ("Conformance"),
 `tensor-arguments.md`, `tensor-quantized.md` and `dotnet-parity-matrix.md`. The regenerated file
 has 1146 entries: the 1019 of today, 26 added to existing sections and 101 in six new sections.
-`call-deadline.md` later added 20, which made 1166, and `pre-freeze-changes.md` generated the
-`QuantizedTensor` sections again, which made 1197.
+`call-deadline.md` later added 20, which made 1166, `pre-freeze-changes.md` generated the
+`QuantizedTensor` sections again, which made 1197, and `review-follow-ups.md` added three entries
+to `quantizedRejects`, which made 1200.
 Shapes in the new entries write a ragged dimension as `"~"` and a free one as `null`; offsets are
 lists of integers, one per ragged dimension; data is the little-endian element bytes in hex.
 
@@ -1672,7 +1673,11 @@ If the owner chooses the record, the list is that of B for a second well-known d
 2. **Offsets that do not fit.** A ragged head carries its offsets, so a value of more than about a
    million rows cannot be sent with the default limits, and a resource that holds one as a property
    cannot be attached (decision 6). If that matters, the offsets can become a second component that
-   region requests address, which changes both region requests and removes both costs.
+   region requests address, which changes both region requests and removes both costs. The place
+   is reserved since 2026-12-10 (`protocol-compatibility.md`, "Reserved identifiers"): the item
+   after `Size` of both region requests is `Component`, and a ragged head that carries no offset
+   list is the head whose offsets are loaded. Both can be added to a released version 2 under a
+   feature number, so the question stays open without holding the freeze.
 3. **A dense tensor for a ragged declaration.** Converting `Tensor<Int32>[B, L]` to `[B, ~]` with
    equal rows is cheap and convenient for a caller with a full batch, and it hides a cost (a copy of
    the offsets, a value whose declaration says something else). Refused for now; adding the rule

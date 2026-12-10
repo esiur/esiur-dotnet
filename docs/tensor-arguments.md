@@ -226,6 +226,11 @@ pins them.
   read as none. Any other value is answered `ParseError`: "The deadline must be an integer from 0
   to 2147483647." What both sides do with it is in `call-deadline.md`.
 
+Every item after `Leases` is optional, `Null` is read as absent, and a relay sends on only the
+items it knows. The tail stays positional (`review-follow-ups.md`, item 1): an item that is absent
+before one that is sent is written `Null`, and a relay does not pass on an item it cannot read,
+since a deadline is recomputed at every hop and a later item may have to be too.
+
 ### Where a head is valid
 
 A head is the TDU of `tensor-large.md` ("Head"): a complete typed tensor value (`0x80` class, tensor
@@ -330,6 +335,10 @@ The reply is `Completed` with `[Age, Value]`, the reply of `GetPropertyRegion`: 
 lease has one revision, and `Value` is the region as a tensor with a fixed shape and its elements,
 never a head. A holder that reads an age other than 0 fails its load with `TransferFailed`.
 
+A region may be empty: a size of 0 in a dimension fits at any offset up to the end of that
+dimension, as in `GetPropertyRegion` (`tensor-large.md`). A read of it answers `[Age, Value]` with a
+tensor of no elements.
+
 | Case | Error |
 |---|---|
 | The id is not a live lease of the receiver on this connection (never held, ended, of the other parity) | Management `LeaseNotFound`: ``Lease 5 is not held on this connection.`` |
@@ -363,6 +372,15 @@ code as its number. An id the receiver does not know is ignored.
 
 Argument leases end with their call and need no `LeaseEnded`, except when the caller gives up
 (below).
+
+An owner that receives an id of its own parity ends that lease, whatever the lease is: a result
+lease, a forwarding lease, or an argument lease, which a conforming node never ends ("Node"), and
+also one the holder is still reading. Reads of it that are waiting at the owner, and reads that
+arrive later, are answered `LeaseNotFound`. The call an argument lease belongs to goes on: the
+notification neither fails nor ends it, and it ends at its reply like any other call. A holder
+whose read is answered `LeaseNotFound` fails that read with `TransferFailed`, as for any read that
+fails. Every library does this; .NET and TypeScript were read for it on 2026-12-10 and agree
+(`review-follow-ups.md`, item 7).
 
 ### Exception codes
 
@@ -499,7 +517,8 @@ byte order by construction.
    starts before the managers pass. One difference shows on the wire: a request whose target
    fails and whose `Arguments` or `Leases` cannot be read is answered `ParseError` by a library
    that decodes first and with the target's error (`ResourceNotFound`, `MethodNotFound`, the
-   denial) by .NET. The fixture does not pin which.
+   denial) by .NET. Either answer conforms: only a broken caller sends such a request, and it gets
+   an error either way. The fixture does not pin which.
 2. Reads `Arguments` with heads in positions 5-6, and `Leases`. A mismatch is `ParseError`.
 3. Checks each head before any read, as it checks an inline tensor: against the declared parameter
    type (`DescribeHeadMismatch` in every library, which takes a ragged declaration and a ragged
@@ -512,7 +531,9 @@ byte order by construction.
    `TensorLease` and returns to owner. A sum above `MaximumArgumentLoad` is answered with Management
    `ParserLimitExceeded` before any read. A sum that fits alone but not beside the loads of the other
    calls in progress on the connection waits, first come first served; a call that waits longer than
-   `LeaseStallTimeout` is answered with Management `Timeout`.
+   `LeaseStallTimeout` is answered with Management `Timeout`. The process bound,
+   `WarehouseConfiguration.MaximumArgumentLoad`, is applied the same way over the calls in progress
+   on every connection ("Limits and memory bounds", "The process bounds").
 5. Loads the heads (below). A failed load answers `TransferFailed`, a stalled one Management
    `Timeout`; the function is not called.
 6. Binds and calls. A `TensorLease` parameter receives the handle and reads what it wants while the
@@ -521,12 +542,13 @@ byte order by construction.
    parameter, typed or untyped, receives the loaded tensor, in every library.
 7. Applies the head rule to the result and replies `Completed`, or `Leased` after registering the
    result leases. A result lease that would take the connection's result leases past
-   `MaximumLeasedBytes` or `MaximumLeases`, or the process past its optional bound, is not created;
+   `MaximumLeasedBytes` or `MaximumLeases`, or the process past its bound, is not created;
    the reply is Execution `ParserLimitExceeded`, as for a too-large return value. A result that
    resolves after the caller's session has ended registers no lease and sends nothing: its ids
    would mean nothing in the next session.
 
-The node never ends argument leases with `LeaseEnded`; they end when it replies.
+The node never ends argument leases with `LeaseEnded`; they end when it replies. What a caller
+does with one that a node sends anyway is under "Notification: `LeaseEnded`".
 
 ### Holder: loading a lease
 
@@ -688,7 +710,9 @@ refusal of a live event applies to them.
 * **F (codecs).** `GetLeaseRegion` and `GetPropertyRegion` end in the same `Offset` and `Size` and are
   answered with the same `[Age, Value]`. This is one region shape: F places its codec items (the
   codecs the reader accepts, the codec used) once, in the same place in both, and a change to one is
-  made to the other. An owner compresses a lease read as a node compresses a property read.
+  made to the other. That place is not the item after `Size`: it is reserved as `Component`
+  (`protocol-compatibility.md`, "Reserved identifiers"), and F's codec items follow it. An owner
+  compresses a lease read as a node compresses a property read.
 * **Q2 (bulk streams).** A head as the `Value` of a region reply is undecodable in K (see "Where a
   head is valid"). Q2 can give it a meaning under feature 5 without changing the shape: "the
   elements of exactly this region follow on the bulk stream bound to this reply's callback id". A
@@ -708,10 +732,10 @@ that keeps it.
 
 | | Argument (caller owns, node holds) | Result (node owns, caller holds) |
 |---|---|---|
-| Owner memory | the caller's own tensor, until the call ends | the returned tensor, until released, idle or closed; all result leases of a connection within `MaximumLeasedBytes` and `MaximumLeases`, and of the process within the optional process bound |
+| Owner memory | the caller's own tensor, until the call ends | the returned tensor, until released, idle or closed; all result leases of a connection within `MaximumLeasedBytes` and `MaximumLeases`, and of the process within `WarehouseConfiguration.MaximumLeasedBytes` |
 | Reads waiting at the owner | at most `MaximumPendingLeaseReads` per connection | the same |
 | Bytes queued on the owner's socket | at most `LeaseReadWindow` x `ChunkBytes` per connection by a conforming holder's window (4 MiB by default), and whatever the holder does, never past half the socket's bound by the owner's guard (one reply alone on an empty socket at most) | the same |
-| Holder memory | the loaded arguments of all calls in progress on the connection, within `MaximumArgumentLoad`; a `TensorLease` parameter allocates what it reads | the loaded result of one call, within `MaximumResultLoad`; a handle allocates what it reads |
+| Holder memory | the loaded arguments of all calls in progress on the connection, within `MaximumArgumentLoad`, and on all connections of the process, within `WarehouseConfiguration.MaximumArgumentLoad`; a `TensorLease` parameter allocates what it reads | the loaded result of one call, within `MaximumResultLoad`; a handle allocates what it reads |
 | Largest packet | one chunk: at most `ChunkBytes` (1 MiB by default), never above either side's allocation limit, half its packet limit or half its encrypted record limit; the owner refuses a read above its own bound before copying | the same |
 | Stall | `LeaseStallTimeout` at the node | `LeaseStallTimeout` at the caller; `LeaseIdleTimeout` at the node |
 
@@ -746,13 +770,45 @@ in `MaximumArgumentLoad` and `MaximumResultLoad`, which are known from the head,
 holder already has. A ragged result lease counts its content length, offsets and elements, against
 `MaximumLeasedBytes` and the process bound, since the owner holds both until the lease ends.
 
+**The process bounds.** A bound per connection bounds nothing across connections. A peer that
+sends a head of a few bytes and serves one chunk just inside every `LeaseStallTimeout` holds
+`MaximumArgumentLoad` of its connection for hours, and many connections hold that many times it.
+Every library therefore has two bounds on `WarehouseConfiguration`, which is what the connections
+of a process share. Both are 1 GiB by default, four connections' worth, and 0 is no bound
+(`review-follow-ups.md`, item 3).
+
+* `WarehouseConfiguration.MaximumArgumentLoad`: the leased arguments being loaded or held by the
+  calls in progress, on all connections. Python and Go have no `WarehouseConfiguration` and keep
+  it, and the process bound on result leases, on their `Warehouse` (`maximum_argument_load`,
+  `SetMaximumArgumentLoad`); in Go 0 or a negative value is no bound. A .NET connection with no
+  warehouse of its own uses the bound of `Warehouse.Default`; in the other three it has none. It is applied exactly as the connection's bound ("Node",
+  step 4). A call that alone is above it is answered Management `ParserLimitExceeded` before any
+  read. A call that fits alone but not beside the others waits, first come first served, and is
+  answered Management `Timeout` after `LeaseStallTimeout`.
+  * A call is admitted by its connection first and by the process second. While it waits for the
+    process it counts against its connection.
+  * The process has one queue for all its connections, in the order their connections admitted
+    the calls. The call at its head is admitted when it fits, and no call passes it.
+  * `LeaseStallTimeout` runs once over both waits, from the start of the first. The connection's
+    own value is used.
+  * A call leaves both counts when it ends, when its wait times out and when its deadline
+    passes while it waits; all calls of a connection leave both when the connection closes.
+  * A call above both bounds alone is answered with the connection's message.
+* `WarehouseConfiguration.MaximumLeasedBytes`: the result leases of all connections. It was unset
+  by default until 2026-12-10; a bound that is unset bounds nothing for whoever does not read
+  this document.
+
+There is no floor on the rate of a load. A peer at any honest rate holds the same memory by
+calling again, and a floor high enough to matter refuses slow links.
+
 | Setting | Side | Default | Meaning |
 |---|---|---|---|
 | `MaximumArgumentLoad` | node | 256 MiB | leased arguments loaded for the calls in progress, per connection |
+| `WarehouseConfiguration.MaximumArgumentLoad` | node | 1 GiB | leased arguments being loaded or held by the calls in progress of the process, all connections |
 | `MaximumResultLoad` | caller | 256 MiB | leased tensors of one result loaded by default |
 | `MaximumLeasedBytes` | owner | 256 MiB | result leases held for one connection |
 | `MaximumLeases` | owner | 1024 | result and forwarding leases held for one connection; a relay's forwarding lease counts against the downstream connection that caused it |
-| `WarehouseConfiguration.MaximumLeasedBytes` | owner | 0 (unset) | result leases held by the process, all connections |
+| `WarehouseConfiguration.MaximumLeasedBytes` | owner | 1 GiB | result leases held by the process, all connections |
 | `LeaseIdleTimeout` | owner | 60 s | a result or forwarding lease with no read and no call naming it for this long ends |
 | `MaximumPendingLeaseReads` | owner | 64 | reads of one connection waiting behind the guard; at a relay, reads of a forwarding lease from arrival until reply |
 | `LeaseCopies` | owner | `Results` | which leases are copied when they are registered: `None`, `Results` (result leases) or `All` (argument leases too) |
@@ -778,8 +834,9 @@ given, where 0 is the default and a negative value no bound; the settings a Go c
 | The upstream connection of a relay closes | The forwarding leases it fed end; `LeaseEnded` with `TransferFailed` goes downstream. |
 | A result resolves after the caller's session ended | No lease is registered and nothing is sent. |
 | A read fails (ended lease, region error, wrong age) | The holder's load fails with `TransferFailed`; at a node the call is answered `TransferFailed`; at a caller the call fails and the other result leases are released. |
-| `MaximumArgumentLoad` would be passed by one call | `ParserLimitExceeded` before any read. |
-| `MaximumArgumentLoad` would be passed with the other calls | The call waits for admission, up to `LeaseStallTimeout`, then `Timeout`. |
+| `MaximumArgumentLoad`, of the connection or of the process, would be passed by one call | `ParserLimitExceeded` before any read. |
+| `MaximumArgumentLoad`, of the connection or of the process, would be passed with the other calls | The call waits for admission, up to `LeaseStallTimeout`, then `Timeout`. |
+| A holder sends `LeaseEnded` for an argument lease, or for a lease it is still reading | The owner ends the lease. Reads of it that wait or arrive later are answered `LeaseNotFound`; the call goes on. |
 | `MaximumResultLoad` would be passed | Local `ParserLimitExceeded`; the result leases are released. |
 | `MaximumLeasedBytes`, `MaximumLeases` or the process bound would be passed | Execution `ParserLimitExceeded`; the function has run. |
 | A relay's forwarding argument lease would pass the downstream connection's `MaximumLeases` | The upstream call fails locally with Management `ParserLimitExceeded`, nothing sent; the relay answers the downstream call with it. |
@@ -956,6 +1013,15 @@ Common to all four:
   `registerOwnedLeases` (`converted`), which does not copy it again. A typed array returned there
   is wrapped, not converted, and is copied. A node that gets its own result lease back
   (`resolveReturned`) is given the copy.
+* The process bounds are `maximumArgumentLoad` and `maximumLeasedBytes` of
+  `WarehouseConfiguration` (`warehouse.configuration`), 1 GiB each. The counts are kept per
+  configuration object, which the connections of a warehouse share; a connection with no
+  warehouse has no process bound. `admitArguments` admits a call against the connection and then
+  against the process, with these messages:
+  ``The leased arguments of the call are 16384 bytes, above maximumArgumentLoad (8192).``,
+  ``The leased arguments of the call are 16384 bytes, above maximumArgumentLoad of this process (8192).``
+  and ``The call waited 100 ms for 12288 bytes of argument load.``
+  `connection.leases.processArgumentLoad` reads the process count.
 
 ### Python
 
@@ -1052,8 +1118,9 @@ added the section `callDeadlines` (20 entries), which made 1166 entries. `pre-fr
 changed no entry of the K sections for leases (the snapshot rule changes no byte) and changed the
 `QuantizedTensor` record in them: `quantized-values-leased` and `quantized-scale-and-values-leased`
 in `leasedCalls` and `leasedReplies` have the six fields, and the value kinds gain
-`{"uint32List":[n, ...]}` for `Blocks` (`tensor-quantized.md`, "Conformance"). The file now has
-1197 entries.
+`{"uint32List":[n, ...]}` for `Blocks` (`tensor-quantized.md`, "Conformance"), which made 1197
+entries. `review-follow-ups.md` changed no entry of the K sections and added three to
+`quantizedRejects` (`tensor-quantized.md`, "Conformance"). The file now has 1200 entries.
 
 Tests, in each library and across them (the esiur-ts interop .NET node, which needs a mode with
 small limits as the journal mode is a separate node; the Python and Go harnesses against esiur-ts
@@ -1067,6 +1134,12 @@ and .NET):
   wire;
 * the refusals before any read: declared shape, declared maximum, `MaximumArgumentLoad`,
   `MaximumResultLoad`; admission waiting and its timeout; `MaximumLeasedBytes` and `MaximumLeases`;
+* the process bound on argument loads, with small configured bounds: a call above it alone refused
+  before any read, a call on a second connection that waits for the first and is admitted in
+  order, its timeout, and a connection that closes giving back what was counted for it;
+* a read of an empty region of a lease: `[0, Value]` with a tensor of no elements;
+* `LeaseEnded` from a holder for an argument lease with a read waiting behind the guard: the
+  waiting read and a later one are answered `LeaseNotFound`, and the call completes;
 * the idle timeout with `LeaseEnded`; a result lease passed back to its owner more often than
   `LeaseIdleTimeout` and never read, which stays alive; the stall timeout of an owner that stops
   answering, after which the connection's other lease reads proceed;

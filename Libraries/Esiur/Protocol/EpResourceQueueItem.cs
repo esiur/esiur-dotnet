@@ -118,4 +118,10 @@ public class EpResourceQueueItem
 
     public ResourceCursor Cursor => cursor;
     public DateTime RecordedAt => recordedAt;
+
+    /// <summary>
+    /// The parser's note: it decoded a well-known record in the value, which is then checked at
+    /// any depth (docs/tensor-quantized.md, "Validation").
+    /// </summary>
+    internal bool WellKnown { get; set; }
 }

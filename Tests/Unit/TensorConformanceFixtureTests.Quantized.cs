@@ -411,12 +411,81 @@ public partial class TensorConformanceFixtureTests
             }
             case "nested":
             {
-                // A record nested in another value is checked on neither side.
-                var list = Assert.IsAssignableFrom<System.Collections.IEnumerable>(Parse(bytes)).Cast<object>().ToArray();
-                var record = Assert.IsType<QuantizedTensor>(Assert.Single(list));
-                AssertQuantized(entry.GetProperty("fields"), record);
-                Assert.Null(QuantizedTensor.DescribeInvalid(list));
-                Assert.NotNull(QuantizedTensor.DescribeInvalid(record));
+                // The record inside another value: this library composes the bytes, and reads them
+                // back; a sender checks the top level only, a receiver every record in the value.
+                var message = entry.GetProperty("message").GetString()!;
+                var container = entry.GetProperty("container").GetString()!;
+                var record = QuantizedOf(entry.GetProperty("fields"));
+                object value = container switch
+                {
+                    "list" => new object[] { record },
+                    "map" => new Map<object, object> { ["k"] = record },
+                    "tuple" => ("a", record),
+                    "record" => new LeasedOuter { Inner = record, Step = "x" },
+                    _ => throw new Xunit.Sdk.XunitException($"Unknown container {container}."),
+                };
+
+                Assert.Equal(container == "record" ? new[] { "LeasedOuter" } : Array.Empty<string>(),
+                    entry.GetProperty("records").EnumerateArray().Select(x => x.GetProperty("name").GetString()!).ToArray());
+                foreach (var type in entry.GetProperty("records").EnumerateArray())
+                    Assert.Equal(typeof(LeasedOuter), LeaseRecords[TypeDefIdOf(type)]);
+                Assert.Equal(entry.GetProperty("hex").GetString(), Hex(Codec.Compose(value, LeaseWarehouse, null!)));
+
+                // A receiver's walk of the value refuses it with the record's message.
+                Assert.Null(QuantizedTensor.DescribeInvalid(value));
+                Assert.Equal(message, QuantizedTensor.DescribeInvalidDeep(value, LeaseWarehouse));
+
+                if (container == "map")
+                {
+                    // .NET composes the dynamic Map (TDU 0x46) and has no parser for it: a message
+                    // that holds one fails to decode, before any boundary sees the record.
+                    Assert.Equal("A Dynamic TDU with index 6 is not supported.",
+                        Assert.Throws<NotSupportedException>(() => Codec.ParseSync(bytes, 0, LeaseWarehouse)).Message);
+                    break;
+                }
+
+                var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
+                var (consumed, read) = Codec.ParseSync(bytes, 0, LeaseWarehouse);
+                Assert.Equal((uint)bytes.Length, consumed);
+                // The parser's note, which is what makes a receiver walk the value. Other tests
+                // decode at the same time, so it may have moved more than once.
+                Assert.True(WellKnownTypeDefs.RecordsDecoded > decodedBefore);
+
+                object inner = container switch
+                {
+                    "list" => Assert.Single(Assert.IsAssignableFrom<System.Collections.IEnumerable>(read).Cast<object>()),
+                    "map" => Assert.IsAssignableFrom<System.Collections.IDictionary>(read)["k"]!,
+                    "tuple" => Assert.IsType<ValueTuple<string, QuantizedTensor>>(read).Item2,
+                    _ => Assert.IsType<LeasedOuter>(read).Inner,
+                };
+                AssertQuantized(entry.GetProperty("fields"), Assert.IsType<QuantizedTensor>(inner));
+                Assert.Equal(message, QuantizedTensor.DescribeInvalid(inner));
+
+                // Sending checks the top level only; a receiver refuses the value with the
+                // record's message, by its order of fields with or without the warehouse.
+                var outcomes = entry.GetProperty("outcomes");
+                Assert.Equal("notChecked", outcomes.GetProperty("send").GetString());
+                Assert.Equal("notChecked", outcomes.GetProperty("returnValue").GetString());
+                Assert.Null(QuantizedTensor.DescribeInvalid(value));
+                Assert.Null(QuantizedTensor.DescribeInvalid(read));
+                Assert.Equal(message, QuantizedTensor.DescribeInvalidDeep(read));
+                Assert.Equal(message, QuantizedTensor.DescribeInvalidDeep(read, LeaseWarehouse));
+                Assert.Equal(message, QuantizedTensor.RefusalOfReceived(read, decodedBefore, LeaseWarehouse)!.Message);
+                Assert.Equal(message, QuantizedTensor.RefusalOfReceived(read, true, LeaseWarehouse)!.Message);
+                Assert.Null(QuantizedTensor.RefusalOfReceived(read, false, LeaseWarehouse));
+
+                foreach (var position in new[] { "argument", "writtenProperty", "reply", "streamItem" })
+                {
+                    Assert.Equal(nameof(ErrorType.Exception), outcomes.GetProperty(position).GetProperty("errorType").GetString());
+                    Assert.Equal((int)ExceptionCode.RuntimeException, outcomes.GetProperty(position).GetProperty("code").GetInt32());
+                }
+                Assert.True(outcomes.GetProperty("reply").GetProperty("local").GetBoolean());
+                Assert.True(outcomes.GetProperty("streamItem").GetProperty("local").GetBoolean());
+                Assert.Equal("attachFails", outcomes.GetProperty("attachReply").GetString());
+                Assert.Equal("dropped", outcomes.GetProperty("notification").GetString());
+
+                // Composed again, as a relay forwards it, the value is written as it was received.
+                Assert.Equal(entry.GetProperty("hex").GetString(), Hex(Codec.Compose(read, LeaseWarehouse, null!)));
                 break;
             }
             case "reference":
@@ -631,6 +700,12 @@ public partial class TensorConformanceFixtureTests
                      "QuantizedTensor `Width` 0 with packing 9",
                  })
             Assert.Contains(messages, message => message.StartsWith(prefix, StringComparison.Ordinal));
+
+        // A record inside a list, a map, a tuple and another record, in that order.
+        Assert.Equal(new[] { "list", "map", "tuple", "record" }, Fixture.GetProperty("quantizedRejects").EnumerateArray()
+            .Where(x => x.GetProperty("kind").GetString() == "nested")
+            .Select(x => x.GetProperty("container").GetString()!)
+            .ToArray());
 
         // Every element of rule 1 appears as Values in a quantized vector.
         var elements = Fixture.GetProperty("quantized").EnumerateArray()

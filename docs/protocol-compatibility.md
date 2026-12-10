@@ -180,8 +180,14 @@ Nothing here is implemented. The values are set aside so that later additions do
 | TRU `0x4B`–`0x4F` | Other tensor forms (compressed content, sparse; `0x4B` provisionally for F). `0x4A` is `Ragged`, assigned by `tensor-ragged.md`. |
 | Tensor element bit 7, rank 9–254 | Rejected by every library today; reserved for an extended descriptor. The same holds for the element and the rank of a ragged descriptor. |
 | TypeDef ids `0xFFFFFFFFFFFFFF02`–`…FF` | Well-known definitions (F). A reader refuses one it has no built-in for. |
+| The item after `Size` of the region requests: item 4 of `GetPropertyRegion`, item 3 of `GetLeaseRegion` | `Component`: absent or `Null` for the values tensor, an unsigned integer for the offsets of a ragged dimension. F's codec items follow it. A peer of today ignores the item and answers with a region of the values tensor, so it is sent only to a peer that lists the feature that defines it. |
+| A ragged head that carries no offset list | A head whose offsets are loaded, through `Component`. Every library refuses it today ("Validation of a value" of `tensor-ragged.md`), as a head in a region reply is. |
 
 `UInt128`, `Int128` and `Decimal` have identifiers and are not tensor elements today.
+
+The last two rows were reserved on 2026-12-10 (`review-follow-ups.md`, item 4), for a ragged value
+with more offsets than a head can carry (`tensor-ragged.md`, open question 2). Both can be added to
+a released version 2 under a feature number, so nothing is defined now beyond the place.
 
 The features header for the four features above is `88 06 48 06 01 02 03 04` in every library,
 and `88 03 48 06 04` for `KeepAlive` alone.
