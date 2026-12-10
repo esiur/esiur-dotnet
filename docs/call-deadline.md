@@ -36,8 +36,9 @@ Goals:
 
 Non-goals:
 
-* Cancelling a call that has no deadline, or before its deadline. `TerminateExecution` on a call
-  that is not a stream stays `NotAllowed`.
+* Cancelling a call that has no deadline, or before its deadline. This was a non-goal of the
+  deadline; it came after it, as "Cancel" below (item 2 of `review-follow-ups.md`). Where a library
+  has it, `TerminateExecution` on a call that is not a stream is no longer `NotAllowed`.
 * Cancelling the calls of a closed connection. What each library does then stays as it is ("A
   closed connection").
 * Deadlines on other requests.
@@ -145,7 +146,7 @@ How a function is told:
   several calls of the application wait for needs `asyncio.shield`, or the deadline of one call
   cancels it for all.
 * **Go.** The `ctx` of a call with a deadline is also cancelled when the function returns, so work
-  it leaves behind must not depend on it. The `ctx` of a call without one never ends.
+  it leaves behind must not depend on it. The `ctx` of a call without one ends only when the call is cancelled ("Cancel").
 
 ### A closed connection
 
@@ -183,6 +184,154 @@ A fraction of a millisecond is dropped; Go rounds it up.
 
 There is no default. `AsyncReply.Timeout` in .NET and TypeScript stays local and sends nothing: it
 is set after the call is sent.
+
+## Cancel
+
+Status: implemented in all four libraries. Item 2 of
+`review-follow-ups.md`, accepted by the owner on 2026-12-10. No new request: `TerminateExecution`
+(`0x1D`), which names a call by its callback id, ends any call in progress on the connection, not
+only a stream.
+
+| Code | Name | Type | Message |
+|---|---|---|---|
+| 51 | `Cancelled` | Management | "The call was cancelled." |
+
+### Node
+
+A call is in progress from when its request is read off the connection until it is answered: while
+it waits for its managers (a rate policy's delay), for admission on its connection or in the
+process, loads its arguments, or runs. A stream is in progress until its ending reply.
+
+`TerminateExecution` naming a call:
+
+1. A callback id with no call in progress is answered `NotAllowed`, as before.
+2. The managers are asked for `ActionType.TerminateExecution`. A refusal answers the request as it
+   does for a stream, `NotAllowed` with the managers' reason, and the call goes on.
+3. A stream that has started (its `Stream` reply is sent) ends as before: the stream `Completed`,
+   then the request `Completed`. A stream that ended meanwhile, at its deadline too, makes the
+   request `NotAllowed`.
+4. Any other call is **ended** as at its deadline ("Node", steps 3 to 5), with `Cancelled` in place
+   of `DeadlineExceeded`, then the request is answered `Completed`. A call of a stream function
+   whose stream has not started is such a call.
+5. A call that was answered meanwhile, or whose deadline has passed by the clock though its timer
+   has not fired, is not cancelled: the deadline ends it first if it is due, and the request is
+   answered `NotAllowed`. So a call is answered once, by whichever comes first.
+
+The order of events when a call is ended:
+
+| State | Order |
+|---|---|
+| Being read (its arguments decode) or waiting for its managers (a rate policy's delay) | `Cancelled` is sent; the request `Completed`. When the read or the delay ends the call is dropped: nothing more is answered, nothing is admitted, nothing runs. |
+| Waiting for admission (connection or process queue) | `Cancelled` is sent; the call's signal aborts, which takes it out of the queue it waits in and gives back what was counted for it, so the next call is admitted at once; the request `Completed`. As the call unwinds its argument handles end. The function never runs. |
+| Loading its arguments | `Cancelled` is sent; the signal aborts: the reads in flight of its argument handles fail with `TransferFailed` and no new read starts; the request `Completed`. As the call unwinds the load fails and the admission and the handles are given back. The function never runs. |
+| Running | `Cancelled` is sent; the signal aborts: the function's `InvocationContext.signal` (its reason the `Cancelled` error), and the reads of its argument handles fail; the request `Completed`. The result, or error, the function gives later is dropped and no lease is taken for it. Admission and handles are given back when the function returns. |
+
+On the wire the call's `Cancelled` always comes before the request's `Completed`; what the node
+gives back as the call unwinds may come after both.
+
+A relay that is cancelled cancels the call it sent on: its own call to the next node is cancelled
+at the caller as below. A deadline at the relay is not passed on as a cancel, since the next node
+has its own; nor is the end of a stream.
+
+### Caller
+
+1. Cancelling a call (TypeScript: aborting `EpCallOptions.signal`) before its ending reply fails it
+   at once with Management `Cancelled`, whatever the reason the signal was given. The caller gives
+   up as at a deadline ("Caller", step 2): the call is forgotten, and its argument leases end with
+   `LeaseEnded`.
+2. If the request was sent, the caller sends `TerminateExecution` for it, and waits for neither
+   answer: a late reply to the call is one to an id it forgot (a `Leased` one has its leases
+   released), and the answer to the `TerminateExecution`, `NotAllowed` from a node that cancels
+   only streams, is ignored.
+3. A signal that is already aborted fails the call and sends nothing. A call cancelled before its
+   request is sent, while handles of another connection load, sends nothing either.
+4. Cancelling a call that has been answered does nothing. A call whose `Completed` has arrived and
+   whose result is still decoding or loading fails with `Cancelled`, as at a deadline, and sends
+   nothing.
+5. A stream cancelled this way fails with `Cancelled` and the node ends it `Completed`.
+
+`Cancelled` does not say whether the function ran.
+
+### API
+
+| Library | Caller | Function |
+|---|---|---|
+| TypeScript | `EpCallOptions.signal` (`AbortSignal`), taken wherever `deadline` is | `InvocationContext.signal`, its `reason` the `Cancelled` error |
+| .NET | `EpCallOptions.CancellationToken`, taken wherever `Deadline` is (`InvokeWith`, `InvokeStreamWith`, `CallWith`, `StaticCall` and its variants on `EpConnection`; `_Invoke` and `_InvokeStream` with options on `EpResource`). Generated proxy methods do not take it. | `InvocationContext.CancellationToken`, which carries no reason |
+| Python | cancelling the task that awaits the call, or its future (`asyncio.wait_for`, `asyncio.timeout` and a `TaskGroup` do so too); the awaiting code sees `asyncio.CancelledError` | the task of an `async` function is cancelled (`asyncio.CancelledError`) |
+| Go | a cancelled `ctx` (`context.Canceled`); the call fails with `ctx.Err()` | `ctx` ends with `context.Canceled`; `context.Cause(ctx)` is the `Cancelled` `*core.Error` |
+
+### Decisions made in the TypeScript port
+
+The design left these open; the other ports copy them.
+
+1. **The local error** is `AsyncException(Management, 51, "The call was cancelled.")`, the shape
+   of a local `DeadlineExceeded`, whatever `reason` the signal was aborted with.
+2. **An already-aborted signal is checked after the deadline option**: an invalid or 0 deadline
+   is reported first. Neither sends anything.
+3. **A call cancelled before its request is composed** (it waits for handles of another
+   connection to load) sends no `TerminateExecution`.
+4. **One routine ends a call**: the object that keeps a call's deadline (`ServedDeadline`) ends it
+   with either error, once; the deadline is checked by the clock before a cancel, so a deadline
+   that is due wins over a cancel that comes behind a late timer.
+5. **The table of calls in progress** holds a call from when its request is read (before the
+   target is looked up and the managers are asked) until it is answered, or until it is ended by
+   its deadline or a cancel: a function that runs on after that is no longer in progress, and a
+   second `TerminateExecution` is answered `NotAllowed`. Any error the node sends for the callback
+   id takes the call out of the table. The table is emptied when the connection closes, and the
+   calls of the closed session go on as before.
+6. **A stream function's call is a call until its `Stream` reply is sent**: before it, a cancel
+   answers `Cancelled`; after it, `TerminateExecution` ends the stream `Completed` as before. The
+   node looks for a stream first, after the managers have answered.
+7. **The order on the node** is: the call's answer `Cancelled`, then everything that works for the
+   call is told (the signal), then the request's `Completed`.
+8. **A relay passes a cancel on** to the next node, and only a cancel: not its deadline, not the
+   end of a stream.
+9. **A caller cancelling a stream** fails it with `Cancelled` and sends `TerminateExecution`; the
+   stream's `Completed` from the node is dropped.
+10. **The caller sends `TerminateExecution` only while the call is pending** (no ending reply
+    yet). It is a plain request; its answer is swallowed.
+
+### Where the other ports differ
+
+* **.NET** copies all ten.
+  * The managers of a `TerminateExecution` are asked about the call's resource and function once
+    the call's target is known; TypeScript asks about none.
+  * A function cannot tell a cancel from a deadline: a `CancellationToken` carries no reason.
+  * Procedure calls (`CallWith`) are cancelled too.
+  * A token that is already cancelled is checked after the deadline option; `TimeSpan.Zero`
+    reports `DeadlineExceeded`.
+  * A cancel of a call that is loading its arguments can lose to the caller's own `LeaseEnded`,
+    which goes first: the node then answers the call `TransferFailed` and the request
+    `NotAllowed`. The load stops either way, the function does not run, and the caller ignores
+    both answers.
+* **Python.**
+  * 1 does not apply: the awaiting code sees `asyncio.CancelledError`, as task cancellation
+    requires. `Cancelled` (51) is only the node's answer.
+  * 2 does not apply: there is no signal that can be aborted before the call. A call cancelled
+    before it is sent is one whose handles of another connection still load (3).
+  * Every cancellation of the call's future is a cancel and sends `TerminateExecution`, a local
+    timeout (`asyncio.wait_for`, `asyncio.timeout`) included. The `deadline` of the call is not: it
+    fails the call with `DeadlineExceeded` and sends nothing.
+  * The cancel is seen one turn of the event loop later; a reply that arrives in that turn is the
+    answer, and nothing is sent.
+  * No relay (8): a function that awaits a call on another connection passes on every
+    cancellation of its task, which is a cancel, its own deadline and the close of its connection.
+  * No streams (6, 9). The managers answer at once, so no call waits for them.
+  * A node with a warehouse answered every `TerminateExecution` `NotImplemented` before.
+* **Go.**
+  * 1 differs: the local error is `ctx.Err()`, `context.Canceled`, as a local deadline is
+    `ctx.Err()`. A `Cancelled` answer that reaches a caller is a `*core.Error` for which
+    `errors.Is(err, context.Canceled)` holds.
+  * In 2 a `ctx` that has ended gives whichever of its errors came first, and sends nothing.
+  * No relay, streams or static functions (6, 8, 9).
+  * The managers are asked on the connection's reader, as for every request that is not a call,
+    so a slow manager holds up that connection's reads. An unknown id is answered `NotAllowed`
+    before any manager is asked.
+  * A node answered every `TerminateExecution` `NotImplemented` before.
+
+Not covered by a test: a .NET caller cancelling a call of a Python or Go node (the .NET interop
+client has no cancel mode), and a cancel that arrives while a Go node still parses the request.
 
 ## Compatibility
 

@@ -79,6 +79,9 @@ public static class LeaseErrors
     /// <summary>A call whose deadline passed, by the <c>Deadline</c> its request carried.</summary>
     public static string DeadlineExceeded(int milliseconds) => $"The deadline of {milliseconds} ms passed.";
 
+    /// <summary>A call its caller cancelled (docs/call-deadline.md, "Cancel").</summary>
+    public const string Cancelled = "The call was cancelled.";
+
     /// <summary>A request with fewer items than a call has.</summary>
     public static string CallItems(int items, int needed) => $"A call request has {needed} items; this one has {items}.";
 

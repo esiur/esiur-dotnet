@@ -23,6 +23,10 @@ internal static class CallDeadline
         => new AsyncException(ErrorType.Management, (ushort)ExceptionCode.DeadlineExceeded,
             LeaseErrors.DeadlineExceeded(milliseconds));
 
+    /// <summary>The error of a call its caller cancelled (docs/call-deadline.md, "Cancel").</summary>
+    internal static AsyncException Cancelled()
+        => new AsyncException(ErrorType.Management, (ushort)ExceptionCode.Cancelled, LeaseErrors.Cancelled);
+
     /// <summary>
     /// The deadline of <see cref="EpCallOptions"/> as a request carries it, null for none, which
     /// an infinite one is too; a fraction of a millisecond is dropped.
@@ -119,33 +123,49 @@ internal sealed class DeadlineTimer
 
 /// <summary>
 /// The deadline of one call this node serves (docs/call-deadline.md, "Node"), made as the request
-/// is read off the connection. It does nothing until the request turns out to carry a deadline.
-/// The result of the call and its deadline both claim the answer here, so one of them gives it.
+/// is read off the connection. Its timer does nothing until the request turns out to carry a
+/// deadline. It is also what ends the call when its caller cancels it (<see cref="Cancel"/>,
+/// docs/call-deadline.md, "Cancel"): a deadline and a cancel end a call the same way, once, each
+/// with its own error. The result of the call and its end both claim the answer here, so one of
+/// them gives it.
 /// </summary>
 internal sealed class ServedDeadline
 {
     const int Open = 0;
+    // Ended by its deadline or by a cancel, and answered so.
     const int HasPassed = 1;
     const int HasEnded = 2;
 
     readonly object sync = new object();
     // Held while something is sent for the call before its end, deadline or none, and while the
-    // deadline ends it, so that what is sent before the end is sent before the answer.
+    // deadline or a cancel ends it, so that what is sent before the end is sent before the answer.
     readonly object sending = new object();
     readonly double arrivedAt;
-    readonly Action<int> answer;
+    readonly Action<AsyncException> answer;
+    readonly Action? done;
     int state;
     int milliseconds;
+    int doneRan;
     volatile bool set;
+    // Set only under the lock of sending, with the change to HasPassed.
+    volatile bool cancelled;
     DeadlineTimer? timer;
     List<Action>? whenPassed = new List<Action>();
 
     /// <param name="arrivedAt">When the request was read off the connection, by <see cref="CallDeadline.Now"/>.</param>
-    /// <param name="answer">Answers the call with <c>DeadlineExceeded</c>; run at most once.</param>
-    internal ServedDeadline(double arrivedAt, Action<int> answer)
+    /// <param name="answer">
+    /// Answers the call with the error that ended it: <c>DeadlineExceeded</c>, with the
+    /// <c>Deadline</c> the request carried, or <c>Cancelled</c>; run at most once.
+    /// </param>
+    /// <param name="done">
+    /// Runs once the call is answered or ended, whichever way: it is no longer in progress and
+    /// cannot be cancelled any more.
+    /// </param>
+    internal ServedDeadline(double arrivedAt, Action<AsyncException> answer, Action? done = null)
     {
         this.arrivedAt = arrivedAt;
         this.answer = answer;
+        this.done = done;
     }
 
     /// <summary>The request carries this <c>Deadline</c>.</summary>
@@ -161,14 +181,26 @@ internal sealed class ServedDeadline
         }
 
         lock (sync)
+        {
+            // Cancelled meanwhile: there is nothing left to time.
+            if (Volatile.Read(ref state) != Open)
+                return;
+
             timer = DeadlineTimer.Start(arrivedAt + milliseconds, Pass);
+        }
     }
 
     /// <summary>Whether the call has a deadline.</summary>
     internal bool IsSet => set;
 
-    /// <summary>Whether the deadline ended the call, which is then answered.</summary>
+    /// <summary>Whether the deadline or a cancel ended the call, which is then answered.</summary>
     internal bool Passed => Volatile.Read(ref state) == HasPassed;
+
+    /// <summary>Whether a cancel, not the deadline, ended the call.</summary>
+    internal bool Cancelled => Passed && cancelled;
+
+    /// <summary>The target of the call, once it is known: what the managers of a cancel are asked about.</summary>
+    internal (Esiur.Resource.IResource? Resource, Esiur.Data.Types.MemberDef? Member) Target { get; set; }
 
     double Left => arrivedAt + milliseconds - CallDeadline.Now;
 
@@ -177,8 +209,8 @@ internal sealed class ServedDeadline
         => set ? TimeSpan.FromTicks((long)(Math.Max(Left, 0) * TimeSpan.TicksPerMillisecond)) : (TimeSpan?)null;
 
     /// <summary>
-    /// Whether the deadline has passed, by the clock: a timer that is late does not let a late
-    /// result through. The call is ended here if it is due.
+    /// Whether the deadline has passed, by the clock, or a cancel ended the call: a timer that is
+    /// late does not let a late result through. The call is ended here if its deadline is due.
     /// </summary>
     internal bool Check()
     {
@@ -189,21 +221,22 @@ internal sealed class ServedDeadline
     }
 
     /// <summary>
-    /// Ends the call another way: whoever asks may answer it, and the deadline does not any more.
-    /// False when the deadline has passed, and the call is answered. Asking twice is allowed.
+    /// Ends the call another way: whoever asks may answer it, and neither the deadline nor a
+    /// cancel does any more. False when the deadline or a cancel has ended the call, and it is
+    /// answered. Asking twice is allowed.
     /// </summary>
     internal bool TryEnd()
     {
-        if (!set)
-            return true;
-
         if (Check())
             return false;
 
-        if (Interlocked.CompareExchange(ref state, HasEnded, Open) == HasPassed)
+        var was = Interlocked.CompareExchange(ref state, HasEnded, Open);
+        if (was == HasPassed)
             return false;
 
-        Release();
+        if (was == Open)
+            Release();
+
         return true;
     }
 
@@ -213,18 +246,17 @@ internal sealed class ServedDeadline
         StopTimer();
         lock (sync)
             whenPassed?.Clear();
+
+        Done();
     }
 
     /// <summary>
-    /// What is sent for the call is its ending reply: its deadline does not answer it any more,
-    /// though it may have passed meanwhile. Within <see cref="SendPart"/>, before the reply is sent;
-    /// false when the deadline has answered already.
+    /// What is sent for the call is its ending reply: neither its deadline nor a cancel answers it
+    /// any more, though the deadline may have passed meanwhile. Within <see cref="SendPart"/>,
+    /// before the reply is sent; false when the call has been answered already.
     /// </summary>
     internal bool Answered()
     {
-        if (!set)
-            return true;
-
         var was = Interlocked.CompareExchange(ref state, HasEnded, Open);
         if (was == Open)
             Release();
@@ -233,16 +265,43 @@ internal sealed class ServedDeadline
     }
 
     /// <summary>The deadline: the call is answered, then everything that works for it is told.</summary>
-    internal void Pass()
+    internal void Pass() => End(CallDeadline.Exceeded(milliseconds), false, null);
+
+    /// <summary>
+    /// Its caller cancels the call (docs/call-deadline.md, "Cancel"): it ends as at its deadline,
+    /// with <c>Cancelled</c>. False when the call has already ended or been answered, its deadline
+    /// included when it has passed by the clock and its timer is late: that ends it here. False
+    /// too, and nothing is done, when <paramref name="refuse"/>, asked under the lock that what
+    /// is sent for the call takes, says the call is no longer one to cancel this way.
+    /// </summary>
+    internal bool Cancel(Func<bool>? refuse = null)
+    {
+        if (Check())
+            return false;
+
+        return End(CallDeadline.Cancelled(), true, refuse);
+    }
+
+    /// <summary>Ends the call once: it is answered, then everything that works for it is told.</summary>
+    bool End(AsyncException error, bool cancel, Func<bool>? refuse)
     {
         lock (sending)
         {
+            if (Volatile.Read(ref state) != Open || refuse?.Invoke() == true)
+                return false;
+
+            cancelled = cancel;
             if (Interlocked.CompareExchange(ref state, HasPassed, Open) != Open)
-                return;
+            {
+                cancelled = false;
+                return false;
+            }
 
             StopTimer();
-            Run(() => answer(milliseconds));
+            Run(() => answer(error));
         }
+
+        Done();
 
         Action[] told;
         lock (sync)
@@ -253,11 +312,19 @@ internal sealed class ServedDeadline
 
         foreach (var action in told)
             Run(action);
+
+        return true;
+    }
+
+    void Done()
+    {
+        if (done != null && Interlocked.Exchange(ref doneRan, 1) == 0)
+            Run(done);
     }
 
     /// <summary>
     /// Sends an item, progress or a warning of the call, one at a time; false, and nothing is
-    /// sent, when its deadline has answered it: nothing follows the ending reply.
+    /// sent, when its deadline or a cancel has answered it: nothing follows the ending reply.
     /// </summary>
     internal bool SendPart(Action send)
     {
@@ -271,12 +338,12 @@ internal sealed class ServedDeadline
         }
     }
 
-    /// <summary>Runs <paramref name="action"/> at the deadline, after the answer; at once when it has passed.</summary>
+    /// <summary>
+    /// Runs <paramref name="action"/> when the deadline or a cancel ends the call, after the
+    /// answer; at once when one has. Never once the call has ended another way.
+    /// </summary>
     internal void WhenPassed(Action action)
     {
-        if (!set)
-            return;
-
         lock (sync)
         {
             if (whenPassed != null)
