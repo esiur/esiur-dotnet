@@ -139,13 +139,21 @@ public sealed class CallRequestRead
     /// <summary><c>Deadline</c>: the milliseconds from the arrival of the request; null for none (docs/call-deadline.md).</summary>
     public int? Deadline { get; }
 
-    internal CallRequestRead(object?[] target, CallArgumentsForm form, object arguments, LeaseRef[] leases, int? deadline)
+    /// <summary>
+    /// The parser's note: it decoded a well-known record while the arguments were read, so they
+    /// may hold one at any depth (docs/tensor-quantized.md, "Validation").
+    /// </summary>
+    public bool WellKnown { get; }
+
+    internal CallRequestRead(object?[] target, CallArgumentsForm form, object arguments, LeaseRef[] leases, int? deadline,
+        bool wellKnown = false)
     {
         Target = target;
         Form = form;
         Arguments = arguments;
         Leases = leases;
         Deadline = deadline;
+        WellKnown = wellKnown;
     }
 }
 
@@ -193,10 +201,14 @@ public sealed class LeasedReplyRead
     /// <summary>The leased values in the order of their heads in the bytes; at least one.</summary>
     public LeaseRef[] Leases { get; }
 
-    internal LeasedReplyRead(object? value, LeaseRef[] leases)
+    /// <summary>The parser's note: it decoded a well-known record while the reply was read.</summary>
+    public bool WellKnown { get; }
+
+    internal LeasedReplyRead(object? value, LeaseRef[] leases, bool wellKnown = false)
     {
         Value = value;
         Leases = leases;
+        WellKnown = wellKnown;
     }
 }
 
@@ -656,7 +668,14 @@ public static class Leases
             previous = current;
         }
 
-        return leased ? new LeasedRecord(typeDef, values) : DataDeserializer.CreateRecord(typeDef, values!);
+        if (!leased)
+            return DataDeserializer.CreateRecord(typeDef, values!);
+
+        // The note of a decoded well-known record, as the record parser makes it.
+        if (WellKnownTypeDefs.IsWellKnown(typeDef))
+            WellKnownTypeDefs.NoteRecordDecoded();
+
+        return new LeasedRecord(typeDef, values);
     }
 
     /// <summary>A tuple in a position that leases: an element may be a head, in its complete typed form only.</summary>
@@ -875,6 +894,8 @@ public static class Leases
         if (call.Refusal != null)
             throw call.Refusal;
 
+        var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
+
         // The ids first: they are paired with the heads as the heads are read.
         var ids = await ReadLeasesItem(call.LeasesItem, call.ArgumentsItem, options);
         var counter = new HeadCounter(ids, options.SenderParity);
@@ -882,7 +903,8 @@ public static class Leases
         var (form, arguments) = await ReadArguments(call.ArgumentsItem, counter, options);
         counter.Check();
 
-        return new CallRequestRead(call.Target, form, arguments, counter.Leases.ToArray(), call.Deadline);
+        return new CallRequestRead(call.Target, form, arguments, counter.Leases.ToArray(), call.Deadline,
+            WellKnownTypeDefs.RecordsDecoded != decodedBefore);
     }
 
     /// <summary>
@@ -893,6 +915,7 @@ public static class Leases
     /// </summary>
     public static async AsyncReply<LeasedReplyRead> ReadLeasedReply(byte[] data, uint offset, uint ends, CallReadOptions options)
     {
+        var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
         var items = await ListItems(data, offset, ends, options.Connection);
 
         if (items.Count < 2)
@@ -906,7 +929,7 @@ public static class Leases
             throw new CallValueException(LeaseErrors.NoHead);
 
         counter.Check();
-        return new LeasedReplyRead(value, counter.Leases.ToArray());
+        return new LeasedReplyRead(value, counter.Leases.ToArray(), WellKnownTypeDefs.RecordsDecoded != decodedBefore);
     }
 
     // ---- composing -------------------------------------------------------------------------

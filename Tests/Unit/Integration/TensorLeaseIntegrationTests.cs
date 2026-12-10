@@ -270,6 +270,39 @@ public class TensorLeaseIntegrationTests
     }
 
     [Fact]
+    public async Task GetLeaseRegion_AnswersAnEmptyRegionWithAgeAndATensorOfNoElements()
+    {
+        await using var pair = await StartPair();
+        var tensor = Counting(8, 4);
+        var id = pair.ServerLeases.RegisterOwnedLease(tensor, LeaseOwnership.Result);
+
+        // A size of 0 in a dimension fits at any offset up to the end of that dimension.
+        foreach (var (offset, size) in new[]
+        {
+            (new[] { 1, 1 }, new[] { 0, 2 }),
+            (new[] { 1, 1 }, new[] { 2, 0 }),
+            (new[] { 8, 4 }, new[] { 0, 0 }),
+        })
+        {
+            var reply = await Await(ReadRaw(pair, id, offset, size));
+            var (age, value) = Leases.ReadRegionReply(reply);
+            Assert.Equal(0ul, age);
+            Assert.IsType<Tensor<float>>(value);
+            Assert.Equal(size, value.Shape);
+            Assert.Equal(0, value.Length);
+        }
+
+        var past = await Failure(ReadRaw(pair, id, new[] { 9, 0 }, new[] { 0, 4 }));
+        Assert.Equal(ErrorType.Exception, past.Type);
+        Assert.Equal(ExceptionCode.RuntimeException, past.Code);
+        Assert.Equal("Lease 1 is Tensor<Float32>[8,4] and has no region of size [0,4] at offset [9,0].", past.Message);
+
+        // Through the handle, too.
+        var handle = HoldOnClient(pair, id, tensor);
+        Assert.Equal(new[] { 0, 4 }, (await Await(handle.GetRegion(new[] { 8, 0 }, new[] { 0, 4 }))).Shape);
+    }
+
+    [Fact]
     public async Task GetLeaseRegion_RefusesARegionAboveTheOwnersOwnBound_BeforeCopying()
     {
         await using var pair = await StartPair();
@@ -616,6 +649,38 @@ public class TensorLeaseIntegrationTests
         var error = await Failure(handle.Load());
         Assert.Equal(ExceptionCode.TransferFailed, error.Code);
         Assert.Equal("Lease 1 was released.", error.Message);
+    }
+
+    [Fact]
+    public async Task LeaseEnded_FromTheHolder_EndsAnArgumentLeaseToo_AWaitingReadAndALaterOneAreLeaseNotFound()
+    {
+        await using var pair = await StartPair();
+        var unsent = FakeUnsent(pair);
+        var call = new object();
+        var id = pair.ServerLeases.RegisterOwnedLease(Counting(8, 8), LeaseOwnership.OfCall(call));
+
+        // The holder is still reading the lease when it releases it.
+        unsent.Value = 1000;
+        var waiting = ReadRaw(pair, id, new[] { 0, 0 }, new[] { 8, 8 });
+        await WaitUntil(() => pair.ServerLeases.WaitingReads == 1, "the read to wait");
+        pair.ClientLeases.ReleaseIds(new[] { id });
+        await WaitUntil(() => !pair.ServerLeases.OwnsLease(id), "the owner to end the lease");
+        Assert.Equal(0, pair.ServerLeases.OwnedCount);
+
+        unsent.Value = 0;
+        var error = await Failure(waiting);
+        Assert.Equal(ErrorType.Management, error.Type);
+        Assert.Equal(ExceptionCode.LeaseNotFound, error.Code);
+        Assert.Equal($"Lease {id} is not held on this connection.", error.Message);
+
+        var later = await Failure(ReadRaw(pair, id, new[] { 0, 0 }, new[] { 1, 1 }));
+        Assert.Equal(ErrorType.Management, later.Type);
+        Assert.Equal(ExceptionCode.LeaseNotFound, later.Code);
+        Assert.Equal(0, pair.ServerLeases.WaitingReads);
+
+        // The call the lease belonged to goes on, and ends with nothing left to end.
+        Assert.True(pair.Server.IsConnected);
+        Assert.Empty(pair.ServerLeases.EndCallLeases(call));
     }
 
     [Fact]
@@ -1010,6 +1075,106 @@ public class TensorLeaseIntegrationTests
         Assert.Equal(110, leases.AdmittedArgumentLoad);
     }
 
+    /// <summary>A second client of the pair's node, and the node's end of its connection.</summary>
+    static async Task<(EpConnection Client, EpConnection End)> ConnectAnother(Pair pair)
+    {
+        var warehouse = new Warehouse();
+        warehouse.RegisterAuthenticationProvider(new TestClientAuthProvider());
+
+        var client = await Task.Run(async () => await warehouse.Get<EpConnection>(
+            $"ep://localhost:{pair.Cluster.Port}",
+            new EpConnectionContext
+            {
+                AuthenticationMode = Esiur.Security.Authority.AuthenticationMode.InitializerIdentity,
+                Identity = "tester",
+                AuthenticationProtocol = Esiur.Security.Authority.Providers.PasswordAuthenticationProvider.ProtocolName,
+                Domain = "test",
+            })).WaitAsync(Timeout);
+
+        await WaitUntil(() => pair.Cluster.Server.Connections.Count == 2
+            && pair.Cluster.Server.Connections.All(end => end.IsLeaseSessionOpen), "the second connection");
+
+        return (client, pair.Cluster.Server.Connections.First(end => end != pair.Server));
+    }
+
+    [Fact]
+    public async Task AdmitArguments_AgainstTheProcessBoundToo_AcrossConnections_FirstComeFirstServed()
+    {
+        await using var pair = await StartPair();
+        var (second, other) = await ConnectAnother(pair);
+
+        try
+        {
+            pair.Cluster.ServerWarehouse.Configuration.MaximumArgumentLoad = 150;
+            pair.Server.LeaseStallTimeout = TimeSpan.FromMilliseconds(100);
+            other.LeaseStallTimeout = TimeSpan.FromMilliseconds(100);
+            var a = pair.ServerLeases;
+            var b = other.LeaseTables;
+
+            // Alone above the process bound: refused at once, on any connection. Above both, the
+            // connection's message.
+            var above = await Failure(b.AdmitArguments(151));
+            Assert.Equal(ErrorType.Management, above.Type);
+            Assert.Equal(ExceptionCode.ParserLimitExceeded, above.Code);
+            Assert.Equal("The leased arguments of the call are 151 bytes, above MaximumArgumentLoad of this process (150).",
+                above.Message);
+            other.MaximumArgumentLoad = 140;
+            Assert.Equal("The leased arguments of the call are 151 bytes, above MaximumArgumentLoad (140).",
+                (await Failure(b.AdmitArguments(151))).Message);
+            other.MaximumArgumentLoad = 256L * 1024 * 1024;
+
+            var first = await Await(a.AdmitArguments(100));
+            Assert.Equal(100, a.ProcessArgumentLoad);
+            Assert.Equal(100, b.ProcessArgumentLoad);
+
+            // It fits its own connection and not the process: it waits, counted by its
+            // connection, and times out.
+            var timing = b.AdmitArguments(100);
+            await Task.Delay(20);
+            Assert.Equal(100, b.AdmittedArgumentLoad);
+            var timeout = await Failure(timing);
+            Assert.Equal(ErrorType.Management, timeout.Type);
+            Assert.Equal(ExceptionCode.Timeout, timeout.Code);
+            Assert.Equal("The call waited 100 ms for 100 bytes of argument load.", timeout.Message);
+            Assert.Equal(0, b.AdmittedArgumentLoad);
+            Assert.Equal(100, a.ProcessArgumentLoad);
+
+            other.LeaseStallTimeout = TimeSpan.FromSeconds(30);
+            pair.Server.LeaseStallTimeout = TimeSpan.FromSeconds(30);
+            var waiting = b.AdmitArguments(100);
+            var later = a.AdmitArguments(10); // behind the one waiting, though it would fit
+            await Task.Delay(20);
+            Assert.False(Settled(later));
+
+            first.Release();
+            first.Release(); // once
+            Assert.Equal(100, (await Await(waiting)).Bytes);
+            var small = await Await(later);
+            Assert.Equal(10, small.Bytes);
+            Assert.Equal(110, a.ProcessArgumentLoad);
+            Assert.Equal(10, a.AdmittedArgumentLoad);
+            Assert.Equal(100, b.AdmittedArgumentLoad);
+
+            // A connection that closes gives back what the process counted for it.
+            var behind = a.AdmitArguments(60);
+            await Task.Delay(20);
+            Assert.False(Settled(behind));
+            second.Destroy();
+            Assert.Equal(60, (await Await(behind)).Bytes);
+            Assert.Equal(70, a.ProcessArgumentLoad);
+            small.Release();
+            Assert.Equal(60, a.ProcessArgumentLoad);
+
+            // 0 is no bound.
+            pair.Cluster.ServerWarehouse.Configuration.MaximumArgumentLoad = 0;
+            Assert.Equal(100_000, (await Await(a.AdmitArguments(100_000))).Bytes);
+        }
+        finally
+        {
+            try { second.Destroy(); } catch { }
+        }
+    }
+
     // ---- sessions ----
 
     [Fact]
@@ -1243,7 +1408,9 @@ public class TensorLeaseIntegrationTests
         Assert.Equal(4, connection.LeaseReadWindow);
         Assert.Equal(TimeSpan.FromSeconds(30), connection.LeaseStallTimeout);
         Assert.Equal(0, connection.InlineTensorLimit);
-        Assert.Equal(0, new WarehouseConfiguration().MaximumLeasedBytes);
+        // The process bounds, 1 GiB each (review-follow-ups.md, item 3); 0 is no bound.
+        Assert.Equal(1L << 30, new WarehouseConfiguration().MaximumLeasedBytes);
+        Assert.Equal(1L << 30, new WarehouseConfiguration().MaximumArgumentLoad);
 
         connection.ApplyLeaseSettings(new EpConnectionContext
         {

@@ -104,6 +104,12 @@ The reply is `Completed` with `[Age, Value]`: the age of the property (`UInt64`)
 were read, and the region as a tensor with a fixed shape. The value is never a head: a region that
 does not fit the peer's limits is an error (`ParserLimitExceeded`), and the client asks for less.
 
+A region may be empty: a size of 0 in a dimension fits at any offset up to the end of that
+dimension, and not past it (`float32-empty-region`, `float32-empty-region-in-the-last-dimension`
+and `float32-empty-region-at-the-end` in `regions`, `empty-region-past-the-end` in
+`regionRejects`). A read of it answers `[Age, Value]` with a tensor of no elements. What a write
+of one does is in `tensor-region-writes.md` ("Node").
+
 Errors: `ResourceNotFound`, `PropertyNotFound`, the permission error of a property read, and as
 execution errors the two messages of `Instance.ModifiedRegion`:
 ``Property `Weights` is Tensor<Float32>[2,3] and has no region of size [1,4] at offset [1,0].`` and

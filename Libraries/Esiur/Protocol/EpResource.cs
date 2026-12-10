@@ -454,6 +454,23 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     {
     }
 
+    /// <summary>
+    /// Whether an occurrence received for event <paramref name="index"/> passes the rules of a
+    /// <c>QuantizedTensor</c>: its argument when it is one, and with <paramref name="wellKnown"/>,
+    /// the parser's note, every one inside it. One that fails is dropped
+    /// (docs/tensor-quantized.md, "Validation").
+    /// </summary>
+    internal bool _AcceptsEvent(ushort index, object args, bool wellKnown)
+    {
+        var refused = QuantizedTensor.RefusalOfReceived(args, wellKnown, Instance?.Warehouse);
+        if (refused == null)
+            return true;
+
+        Global.Log("EpResource:EventOccurred", LogType.Warning,
+            $"Dropped an occurrence of `{Instance?.Definition.Name}`.`{Instance?.Definition.GetEventDefByIndex(index)?.Name}`: {refused.Message}");
+        return false;
+    }
+
     protected internal virtual void _EmitEventByIndex(
         ushort index,
         object args,
@@ -1007,16 +1024,17 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         ushort index,
         object value,
         ResourceCursor cursor,
-        DateTime recordedAt)
+        DateTime recordedAt,
+        bool wellKnown = false)
     {
         var pt = Instance.Definition.GetPropertyDefByIndex(index);
         if (!Instance.IsNewerPropertyRevision(index, cursor))
             return;
 
-        // A QuantizedTensor that breaks a rule of its own is dropped and the property keeps its
-        // value. Nothing is asked again: the node would send the same record
-        // (docs/tensor-quantized.md, "Validation").
-        var refused = QuantizedTensor.RefusalOf(value);
+        // A QuantizedTensor that breaks a rule of its own, the value or, with the parser's note,
+        // one anywhere inside it, is dropped and the property keeps its value. Nothing is asked
+        // again: the node would send the same record (docs/tensor-quantized.md, "Validation").
+        var refused = QuantizedTensor.RefusalOfReceived(value, wellKnown, Instance?.Warehouse);
         if (refused != null)
         {
             Global.Log("EpResource:PropertyModified", LogType.Warning,

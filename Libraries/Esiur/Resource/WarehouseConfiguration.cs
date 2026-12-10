@@ -17,9 +17,23 @@ public sealed class WarehouseConfiguration
     /// Bytes of the result leases the process holds, on all connections of this warehouse
     /// (docs/tensor-arguments.md, "Limits and memory bounds"). A result lease past it is not
     /// created and the call is answered with the Execution error <c>ParserLimitExceeded</c>.
-    /// A value of zero, the default, disables the limit.
+    /// Default 1 GiB; zero disables the limit.
     /// </summary>
-    public long MaximumLeasedBytes { get; set; }
+    public long MaximumLeasedBytes { get; set; } = 1L << 30;
+
+    /// <summary>
+    /// Bytes of the leased arguments being loaded or held by the calls in progress, on all
+    /// connections of this warehouse together (docs/tensor-arguments.md, "Limits and memory
+    /// bounds"), beside <c>MaximumArgumentLoad</c> of each connection, which admits a call first.
+    /// A call that alone is above it is answered Management <c>ParserLimitExceeded</c> before any
+    /// read; one that fits alone but not beside the others waits, first come first served across
+    /// the connections, and is answered Management <c>Timeout</c> after the connection's
+    /// <c>LeaseStallTimeout</c>. Default 1 GiB; zero disables the limit.
+    /// </summary>
+    public long MaximumArgumentLoad { get; set; } = 1L << 30;
+
+    /// <summary>The count and the queue of <see cref="MaximumArgumentLoad"/>.</summary>
+    internal Esiur.Protocol.ProcessArgumentLoads ArgumentLoads { get; } = new();
 
     long leasedBytes;
 

@@ -1,5 +1,6 @@
 ﻿#nullable enable
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -7,6 +8,7 @@ using System.Numerics;
 using Esiur.Core;
 using Esiur.Data.Types;
 using Esiur.Protocol;
+using Esiur.Resource;
 
 namespace Esiur.Data;
 
@@ -447,7 +449,9 @@ public sealed class QuantizedTensor : IRecord
     /// The check of "Validation" at the member boundary, for a value that meets a member at the
     /// top level: the rule's message when <paramref name="value"/> is a <c>QuantizedTensor</c>, or
     /// a <see cref="LeasedRecord"/> of one, that breaks a rule; null for any other value, which
-    /// this check does not look into (a record nested in another value is not checked).
+    /// this check does not look into: the send-side check, and the receipt check of a message in
+    /// which the parser decoded no well-known record (<see cref="DescribeInvalidDeep"/> walks the
+    /// others).
     /// </summary>
     public static string? DescribeInvalid(object? value) => value switch
     {
@@ -479,6 +483,197 @@ public sealed class QuantizedTensor : IRecord
     {
         var message = DescribeInvalid(value);
         return message == null ? null : Refusal(new QuantizedTensorException(message));
+    }
+
+    /// <summary>
+    /// The check of "Validation" for a value this side received (docs/tensor-quantized.md, "A
+    /// record inside another value"): every <c>QuantizedTensor</c> in <paramref name="value"/>, at
+    /// any depth, in the order of the bytes, the first that breaks a rule giving the message; null
+    /// when every one passes. The walk goes through the items of a list, the values of a map (not
+    /// its keys), the elements of a tuple and the fields of a record, and through nothing else: a
+    /// tensor, a typed list of numbers, a resource and a lease hold no record. A
+    /// <c>QuantizedTensor</c> is checked, not walked.
+    /// <para>
+    /// A receiver calls this only for a message in which the parser decoded a well-known record
+    /// (<see cref="WellKnownTypeDefs.RecordsDecoded"/>); any other message needs
+    /// <see cref="DescribeInvalid"/> at most.
+    /// </para>
+    /// </summary>
+    /// <param name="warehouse">
+    /// The warehouse whose definitions give the order of the fields of a record of a CLR type; with
+    /// none, the order its properties are declared in.
+    /// </param>
+    public static string? DescribeInvalidDeep(object? value, Warehouse? warehouse = null)
+    {
+        // A stack of its own: the nesting of a received value is bounded by its bytes only.
+        var stack = new Stack<object>();
+
+        void Push(IEnumerable items)
+        {
+            var list = new List<object>();
+            foreach (var item in items)
+                if (item != null)
+                    list.Add(item);
+            for (var i = list.Count - 1; i >= 0; i--)
+                stack.Push(list[i]);
+        }
+
+        if (value != null)
+            stack.Push(value);
+
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            string? message;
+
+            switch (current)
+            {
+                case QuantizedTensor record:
+                    message = Check(record.Fields());
+                    if (message != null)
+                        return message;
+                    break;
+                case LeasedRecord leased when ReferenceEquals(leased.TypeDef, WellKnownTypeDefs.QuantizedTensor):
+                    message = Check(leased);
+                    if (message != null)
+                        return message;
+                    break;
+                case LeasedComposite composite:
+                    Push(composite.Values);
+                    break;
+                case string:
+                case Tensor:
+                case RaggedTensor:
+                case TensorHead:
+                case LeaseRef:
+                case TensorLease:
+                case IResource:
+                    break;
+                case Record dynamicRecord:
+                    Push(dynamicRecord.Select(field => field.Value));
+                    break;
+                case IRecord typedRecord:
+                    Push(FieldsOfRecord(typedRecord, warehouse));
+                    break;
+                case IDictionary map:
+                    Push(map.Values);
+                    break;
+                case Array array:
+                    if (!HoldsNoRecord(array.GetType().GetElementType()!))
+                        Push(array);
+                    break;
+                case IList list:
+                    Push(list);
+                    break;
+                default:
+                    if (ElementsOfTuple(current) is { } elements)
+                        Push(elements);
+                    break;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// <see cref="DescribeInvalid"/>, or <see cref="DescribeInvalidDeep"/> when the parser decoded
+    /// a well-known record since <paramref name="decodedBefore"/>, a value of
+    /// <see cref="WellKnownTypeDefs.RecordsDecoded"/> read before the message was decoded.
+    /// </summary>
+    internal static string? DescribeInvalidReceived(object? value, long decodedBefore, Warehouse? warehouse)
+        => WellKnownTypeDefs.RecordsDecoded != decodedBefore
+            ? DescribeInvalidDeep(value, warehouse)
+            : DescribeInvalid(value);
+
+    /// <summary>
+    /// The failure of a request that received <paramref name="value"/> (docs/tensor-quantized.md,
+    /// "Validation"): Execution <c>RuntimeException</c> with the message of the first
+    /// <c>QuantizedTensor</c> in it that breaks a rule, at the top level or, when the parser
+    /// decoded a well-known record since <paramref name="decodedBefore"/>, at any depth.
+    /// </summary>
+    internal static AsyncException? RefusalOfReceived(object? value, long decodedBefore, Warehouse? warehouse)
+    {
+        var message = DescribeInvalidReceived(value, decodedBefore, warehouse);
+        return message == null ? null : Refusal(new QuantizedTensorException(message));
+    }
+
+    /// <summary><see cref="RefusalOfReceived"/> for a value the parser noted, or not, itself.</summary>
+    internal static AsyncException? RefusalOfReceived(object? value, bool nested, Warehouse? warehouse)
+    {
+        var message = nested ? DescribeInvalidDeep(value, warehouse) : DescribeInvalid(value);
+        return message == null ? null : Refusal(new QuantizedTensorException(message));
+    }
+
+    // An array of numbers, of booleans, of enums or of strings holds no record.
+    static bool HoldsNoRecord(Type element)
+        => element.IsPrimitive || element.IsEnum || element == typeof(string) || element == typeof(decimal)
+           || element == typeof(DateTime) || (element.IsValueType && Nullable.GetUnderlyingType(element) is { } inner
+               && (inner.IsPrimitive || inner.IsEnum));
+
+    // The fields of a record of a CLR type, in the order of its definition when the warehouse has
+    // it, and otherwise in the order its readable properties are declared.
+    static IEnumerable<object?> FieldsOfRecord(IRecord record, Warehouse? warehouse)
+    {
+        var type = record.GetType();
+        TypeDef? definition = null;
+
+        if (warehouse != null)
+        {
+            try
+            {
+                definition = (Tru.FromType(type, warehouse) as TruTypeDef)?.TypeDef;
+            }
+            catch
+            {
+                // A type with no definition here is walked by its properties.
+            }
+        }
+
+        var properties = definition != null && definition.Properties.All(p => p.PropertyInfo != null)
+            ? definition.Properties.Select(p => p.PropertyInfo)
+            : type.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                .Where(p => p.CanRead && p.GetIndexParameters().Length == 0)
+                .OrderBy(p => p.MetadataToken);
+
+        var fields = new List<object?>();
+
+        foreach (var property in properties)
+        {
+            try
+            {
+                fields.Add(property.GetValue(record));
+            }
+            catch
+            {
+                // A field that cannot be read holds nothing to check.
+            }
+        }
+
+        return fields;
+    }
+
+    // The elements of a ValueTuple or a Tuple, in order; null for any other value.
+    static IEnumerable<object?>? ElementsOfTuple(object value)
+    {
+        var type = value.GetType();
+
+        if (!type.IsGenericType)
+            return null;
+
+        var name = type.GetGenericTypeDefinition().FullName;
+
+        if (name != null && name.StartsWith("System.ValueTuple`", StringComparison.Ordinal))
+            return type.GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                .OrderBy(f => f.Name == "Rest" ? int.MaxValue : int.Parse(f.Name.Substring(4), CultureInfo.InvariantCulture))
+                .Select(f => f.GetValue(value));
+
+        if (name != null && name.StartsWith("System.Tuple`", StringComparison.Ordinal))
+            return type.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                .Where(p => p.Name == "Rest" || p.Name.StartsWith("Item", StringComparison.Ordinal))
+                .OrderBy(p => p.Name == "Rest" ? int.MaxValue : int.Parse(p.Name.Substring(4), CultureInfo.InvariantCulture))
+                .Select(p => p.GetValue(value));
+
+        return null;
     }
 
     /// <summary>The <see cref="AsyncException"/> that carries a <see cref="QuantizedTensorException"/>.</summary>

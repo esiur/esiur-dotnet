@@ -69,6 +69,58 @@ public partial class QuantizedBoundaryNode
 
     /// <summary>The FP8 property's field, set without a notification.</summary>
     public void HoldSmall(Tensor<Float8E4M3>? value) => small = value;
+
+    // ---- a record inside another value (docs/tensor-quantized.md, "Validation") ----
+
+    int takenAny;
+
+    /// <summary>The calls of <see cref="TakeAny"/> whose function ran.</summary>
+    public int TakenAny => Volatile.Read(ref takenAny);
+
+    /// <summary>What <see cref="Wrapped"/> returns and <see cref="AnyItems"/> yields second.</summary>
+    public object? Result;
+
+    [Export]
+    object? anything;
+
+    [Export]
+    public int TakeAny(object? value)
+    {
+        Interlocked.Increment(ref takenAny);
+        Received = value;
+        return 1;
+    }
+
+    [Export]
+    public object? Wrapped() => Result;
+
+    [Export]
+    public IEnumerable<object?> AnyItems()
+    {
+        yield return "first";
+        yield return Result;
+        yield return "never";
+    }
+
+    [Export]
+    [AutoDelivery]
+    public event ResourceEventHandler<object?>? Notes;
+
+    public void Note(object? value) => Notes?.Invoke(value);
+
+    /// <summary>The dynamic property's field, set without a notification: what an attach then sends.</summary>
+    public void HoldAnything(object? value) => anything = value;
+}
+
+/// <summary>A record of an application with a <c>QuantizedTensor</c> in a field.</summary>
+[Export]
+public class QuantizedHolder : IRecord
+{
+    [Export("inner")]
+    public object? Inner { get; set; }
+
+    [Export("label")]
+    public string Label { get; set; } = "held";
 }
 
 /// <summary>The function of the live exchange of docs/tensor-quantized.md, "Conformance".</summary>
@@ -172,6 +224,7 @@ public class QuantizedBoundaryIntegrationTests
                 // Setting a property over the wire is denied unless a manager allows it.
                 var permissions = new AllowPropertySetPermissions();
                 warehouse.RegisterManager(permissions);
+                warehouse.GetLocalTypeDefByType(typeof(QuantizedHolder));
 
                 node = await warehouse.Put("sys/quantized", new QuantizedBoundaryNode());
                 node.Instance!.Managers.Add(permissions);
@@ -179,6 +232,10 @@ public class QuantizedBoundaryIntegrationTests
                 // A resource whose property already holds the record when it is attached.
                 held = await warehouse.Put("sys/poisoned", new QuantizedBoundaryNode());
                 held.Hold(poisoned);
+            }, populateClient: warehouse =>
+            {
+                warehouse.GetLocalTypeDefByType(typeof(QuantizedHolder));
+                return Task.CompletedTask;
             })
             .WaitAsync(Timeout);
 
@@ -353,19 +410,200 @@ public class QuantizedBoundaryIntegrationTests
         AssertSame(valid, Assert.IsType<QuantizedTensor>(await Await(q.Remote._Invoke(q.Function("Take"), new object[] { valid }))));
     }
 
-    [Fact]
-    public async Task ARecordInsideAList_IsCheckedOnNeitherSide()
+    // ---- a record inside another value ---------------------------------------------------------
+
+    // The record of nested-in-list: Values of Float32, refused by rule 1.
+    static (QuantizedTensor Record, string Message) Broken()
     {
         var entry = Reject("nested-in-list");
-        Assert.Equal(JsonValueKind.Null, entry.GetProperty("message").ValueKind);
-
-        await using var q = await StartAsync();
         var list = Assert.IsAssignableFrom<System.Collections.IEnumerable>(
-            Codec.ParseSync(Convert.FromHexString(entry.GetProperty("hex").GetString()!), 0, Warehouse.Default).Item2)
-            .Cast<object>().ToArray();
-        Assert.NotNull(QuantizedTensor.DescribeInvalid(Assert.Single(list)));
+            Codec.ParseSync(Convert.FromHexString(entry.GetProperty("hex").GetString()!), 0, Warehouse.Default).Item2);
+        return (Assert.IsType<QuantizedTensor>(Assert.Single(list.Cast<object>())), entry.GetProperty("message").GetString()!);
+    }
 
-        Assert.Equal(1, Convert.ToInt32(await Await(q.Remote._Invoke(q.Function("Count"), new object[] { list }))));
+    /// <summary>
+    /// A value with <paramref name="record"/> inside it, in each container the check of a received
+    /// value walks, and two levels down.
+    /// </summary>
+    static object Wrap(string container, QuantizedTensor record) => container switch
+    {
+        "list" => new object[] { 1, record },
+        "map" => new Map<string, object> { ["first"] = 1, ["second"] = record },
+        "tuple" => ("a", record),
+        "record" => new QuantizedHolder { Inner = record },
+        "deep" => new object[] { new Map<string, object> { ["k"] = new QuantizedHolder { Inner = record } } },
+        _ => throw new ArgumentOutOfRangeException(nameof(container)),
+    };
+
+    public static IEnumerable<object[]> Containers()
+        => new[] { "list", "map", "tuple", "record", "deep" }.Select(x => new object[] { x });
+
+    [Theory]
+    [MemberData(nameof(Containers))]
+    public async Task ARecordInsideAValue_IsRefusedOnReceiptAtEveryRequestBoundary_AndSentUnchecked(string container)
+    {
+        var (broken, message) = Broken();
+        await using var q = await StartAsync();
+
+        // Sending checks the top level only: nothing throws on the caller, and the node refuses
+        // an argument; the function is not called.
+        AssertRefusal(await Failure(q.Remote._Invoke(q.Function("TakeAny"), new object[] { Wrap(container, broken) })), message);
+        AssertRefusal(await Failure(q.Remote._Invoke(q.Function("TakeAny"), new Map<byte, object> { [0] = Wrap(container, broken) })), message);
+        Assert.Equal(0, q.Node.TakenAny);
+
+        // A value written by SetProperty: nothing is stored.
+        AssertRefusal(await Failure(q.Client.SendSetProperty(q.Remote.ResourceInstanceId, q.Property("Anything"),
+            Wrap(container, broken))), message);
+        Assert.Null(q.Node.Anything);
+
+        // A reply: the node sends it, and it fails its request locally.
+        q.Node.Result = Wrap(container, broken);
+        AssertRefusal(await Failure(q.Remote._Invoke(q.Function("Wrapped"), Array.Empty<object>())), message);
+
+        // The same value with a record that passes goes through each of them.
+        Assert.Equal(1, Convert.ToInt32(await Await(q.Remote._Invoke(q.Function("TakeAny"), new object[] { Wrap(container, PerChannel()) }))));
+        Assert.Equal(1, q.Node.TakenAny);
+        // (A record of the client's definition, written to the property, cannot be published by
+        // the node to its subscribers: the setter fails whatever the record holds. That step is
+        // left out for the containers that hold one.)
+        if (container is not ("record" or "deep"))
+        {
+            await Await(q.Client.SendSetProperty(q.Remote.ResourceInstanceId, q.Property("Anything"), Wrap(container, PerChannel())));
+            Assert.NotNull(q.Node.Anything);
+        }
+        q.Node.Result = Wrap(container, PerChannel());
+        Assert.NotNull(await Await(q.Remote._Invoke(q.Function("Wrapped"), Array.Empty<object>())));
+        Assert.True(q.Client.IsConnected);
+    }
+
+    [Theory]
+    [MemberData(nameof(Containers))]
+    public async Task ARecordInsideAValue_DropsAPropertyModifiedAndAnEvent_AndFailsTheAttach(string container)
+    {
+        var (broken, message) = Broken();
+        await using var q = await StartAsync();
+        var sent = TensorCallIntegrationTests.Capture(q.Client);
+        var changes = 0;
+        var occurrences = new List<object?>();
+        var index = q.Property("Anything");
+        q.Remote.Instance.PropertyModified += info =>
+        {
+            if (info.PropertyDef.Index == index)
+                Interlocked.Increment(ref changes);
+        };
+        q.Remote.On("Notes", value => { lock (occurrences) occurrences.Add(value); });
+        await Task.Delay(100);
+
+        q.Node.Anything = Wrap(container, broken);
+        q.Node.Note(Wrap(container, broken));
+        q.Node.Note("after");
+        await TensorCallIntegrationTests.WaitUntil(() => { lock (occurrences) return occurrences.Count == 1; }, "the next event");
+        await Task.Delay(50);
+        lock (occurrences)
+            Assert.Equal("after", Assert.Single(occurrences));
+        Assert.Equal(0, Volatile.Read(ref changes));
+        Assert.Null(q.Value("Anything"));
+
+        // The next value that passes is applied, and nothing was asked again.
+        q.Node.Anything = Wrap(container, PerChannel());
+        await TensorCallIntegrationTests.WaitUntil(() => Volatile.Read(ref changes) == 1, "the next value");
+        Assert.NotNull(q.Value("Anything"));
+        Assert.DoesNotContain(TensorCallIntegrationTests.Snapshot(sent), packet => packet[0] >> 5 == 3
+            && (packet[0] & 0x1F) is (byte)EpPacketRequest.ReattachResource or (byte)EpPacketRequest.AttachResource);
+
+        // A resource whose property holds the value cannot be attached.
+        q.Poisoned.HoldAnything(Wrap(container, broken));
+        AssertRefusal(await Failure(q.Client.Get("sys/poisoned")), message);
+        Assert.True(q.Client.IsConnected);
+    }
+
+    [Theory]
+    [MemberData(nameof(Containers))]
+    public async Task ARecordInsideAStreamItem_EndsTheStreamWithItsError_TheItemsBeforeItStayDelivered(string container)
+    {
+        var (broken, message) = Broken();
+        await using var q = await StartAsync();
+
+        foreach (var item in new object[] { Wrap(container, broken), broken })
+        {
+            q.Node.Result = item;
+            var items = new List<object?>();
+            var stream = q.Remote._InvokeStream<object>(q.Function("AnyItems"), Array.Empty<object>());
+            stream.Chunk(value => { lock (items) items.Add(value); });
+
+            AssertRefusal(await Failure(stream), message);
+            lock (items)
+                Assert.Equal("first", Assert.Single(items));
+        }
+
+        q.Node.Result = Wrap(container, PerChannel());
+        var good = new List<object?>();
+        await Task.Run(async () =>
+        {
+            await foreach (var value in q.Remote._InvokeStream<object>(q.Function("AnyItems"), Array.Empty<object>()))
+                good.Add(value);
+        }).WaitAsync(Timeout);
+        Assert.Equal(3, good.Count);
+        Assert.True(q.Client.IsConnected);
+    }
+
+    [Fact]
+    public async Task OfTwoRecordsInsideAValue_TheFirstInTheOrderOfTheBytesGivesTheMessage()
+    {
+        var (broken, message) = Broken();
+        await using var q = await StartAsync();
+        var other = new QuantizedTensor { Values = new Tensor<sbyte>(new sbyte[] { 1, 2, 3 }, 3) };
+        const string scaleNull = "QuantizedTensor `Scale` must not be null.";
+        Assert.Equal(scaleNull, QuantizedTensor.DescribeInvalid(other));
+
+        AssertRefusal(await Failure(q.Remote._Invoke(q.Function("TakeAny"),
+            new object[] { new object[] { PerChannel(), new object[] { other }, broken } })), scaleNull);
+        AssertRefusal(await Failure(q.Remote._Invoke(q.Function("TakeAny"),
+            new object[] { new object[] { broken, new object[] { other } } })), message);
+        AssertRefusal(await Failure(q.Remote._Invoke(q.Function("TakeAny"),
+            new object[] { new QuantizedHolder { Inner = broken, Label = "x" } })), message);
+        Assert.Equal(0, q.Node.TakenAny);
+    }
+
+    [Fact]
+    public async Task AMessageIsWalkedOnlyWhenTheParserDecodedAWellKnownRecordInIt()
+    {
+        await using var q = await StartAsync();
+        var reader = new CallReadOptions { SenderParity = LeaseParity.Even, Connection = q.Server };
+
+        async Task<bool> Noted(object value)
+        {
+            var composed = Codec.Compose(new object?[] { q.Remote.ResourceInstanceId, q.Function("TakeAny"),
+                new object[] { value }, null }, q.Cluster.ClientWarehouse, q.Client);
+            return (await Leases.ReadCallRequest(composed, 0, (uint)composed.Length, 2, reader)).WellKnown;
+        }
+
+        // With a record two lists down, the note is set, every time.
+        Assert.True(await Noted(new object[] { 1, new object[] { PerChannel() } }));
+
+        // Without one it is not, though another message decoded at the same time may set it: the
+        // note may be coarser than one message, never finer.
+        var plain = new object[] { 1, new object[] { 2, 3 }, new Map<string, object> { ["k"] = "v" } };
+        var unset = false;
+        for (var attempt = 0; attempt < 50 && !unset; attempt++)
+            unset = !await Noted(plain);
+        Assert.True(unset);
+
+        Assert.Equal(1, Convert.ToInt32(await Await(q.Remote._Invoke(q.Function("TakeAny"), new object[] { plain }))));
+    }
+
+    [Fact]
+    public async Task ARelay_ForwardsARecordInsideAValueUnchecked_AndTheNodeAndTheCallerRefuseIt()
+    {
+        await using var relay = await StartRelayAsync();
+        var (broken, message) = Broken();
+
+        AssertRefusal(await Failure(relay.ViaRelay._Invoke(relay.Function("TakeAny"), new object[] { new object[] { broken } })), message);
+        Assert.Equal(0, relay.Origin.Node.TakenAny);
+
+        relay.Origin.Node.Result = new object[] { broken };
+        AssertRefusal(await Failure(relay.ViaRelay._Invoke(relay.Function("Wrapped"), Array.Empty<object>())), message);
+        Assert.True(relay.Downstream.IsConnected);
     }
 
     [Fact]

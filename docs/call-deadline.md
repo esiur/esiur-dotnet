@@ -203,7 +203,8 @@ caller sees a `*core.Error` with code `DeadlineExceeded` instead, for which
 ## Conformance
 
 The section `callDeadlines` of `tensor-v1.json` has 20 entries, which made 1166 in the file (1197 since
-`pre-freeze-changes.md` generated the `QuantizedTensor` sections again). An
+`pre-freeze-changes.md` generated the `QuantizedTensor` sections again, 1200 since
+`review-follow-ups.md`). An
 entry is a whole call request sent by the side that opened the connection:
 
 `{name, request, callbackId, target, arguments, leases, deadline, composed, error, packet}`

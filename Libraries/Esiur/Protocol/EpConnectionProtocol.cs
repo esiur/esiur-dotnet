@@ -936,7 +936,16 @@ partial class EpConnection
 
         if (req is AsyncStreamReply streamReply)
         {
-            streamReply.TriggerStreamCompleted();
+            // After the items still being decoded: one of them may end the stream with an error.
+            Task pending;
+            lock (_chunkOrderLock)
+                _chunkTails.TryGetValue(callbackId, out pending);
+
+            if (pending == null)
+                streamReply.TriggerStreamCompleted();
+            else
+                pending.ContinueWith(_ => streamReply.TriggerStreamCompleted(), TaskScheduler.Default);
+
             return;
         }
 
@@ -947,6 +956,7 @@ partial class EpConnection
         }
 
         object pr;
+        var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
         try
         {
             pr = Codec.Parse(tdu.Value, this, null);
@@ -958,11 +968,12 @@ partial class EpConnection
             return;
         }
 
-        // A QuantizedTensor result that breaks a rule of its own fails the call here, with
-        // Execution RuntimeException and the rule's message.
+        // A QuantizedTensor in the result that breaks a rule of its own fails the call here,
+        // with Execution RuntimeException and the rule's message: the result itself, and a
+        // record at any depth when the parser decoded one.
         void Deliver(object value)
         {
-            var refused = checkRecord ? QuantizedTensor.RefusalOf(value) : null;
+            var refused = checkRecord ? QuantizedTensor.RefusalOfReceived(value, decodedBefore, ParsingWarehouse) : null;
             if (refused != null)
                 req.TriggerError(refused);
             else
@@ -1136,6 +1147,12 @@ partial class EpConnection
 
 
 
+    // The stream items whose decoding waits (for a type definition to be fetched), by callback:
+    // the items after one of them, and the end of the stream, wait for it, so that they keep
+    // their order and an item that fails ends the stream before it completes.
+    readonly object _chunkOrderLock = new object();
+    readonly Dictionary<uint, Task> _chunkTails = new Dictionary<uint, Task>();
+
     void EpReplyChunk(uint callbackId, PlainTdu tdu)
     {
         var req = _requests[callbackId];
@@ -1143,7 +1160,14 @@ partial class EpConnection
         if (req == null)
             return;
 
+        // A stream item is checked as it meets the caller; a relay passes it on unchecked.
+        CallState callState;
+        lock (_callsLock)
+            _calls.TryGetValue(callbackId, out callState);
+        var checkRecord = callState == null || !callState.Options.Forward;
+
         object value;
+        var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
         try
         {
             value = Codec.Parse(tdu, this, null);
@@ -1156,19 +1180,73 @@ partial class EpConnection
             return;
         }
 
-        if (value is AsyncReply asyncReply)
+        // An item with a QuantizedTensor that breaks a rule of its own ends the stream with
+        // Execution RuntimeException and the rule's message, as an item that cannot be decoded
+        // ends it; the items before it stay delivered (docs/tensor-quantized.md, "Validation").
+        void Deliver(object item)
         {
-            asyncReply.Then(req.TriggerChunk)
-                      .Error(ex =>
-                      {
-                          _requests.Take(callbackId);
-                          EndCall(callbackId);
-                          req.TriggerError(DecodeFailure(ex));
-                      });
+            var refused = checkRecord ? QuantizedTensor.RefusalOfReceived(item, decodedBefore, ParsingWarehouse) : null;
+
+            if (refused == null)
+            {
+                req.TriggerChunk(item);
+                return;
+            }
+
+            // Its ending reply may have been taken already, while the item was decoded; the
+            // stream then ends with the error all the same.
+            if (_requests.Take(callbackId) != null)
+                EndCall(callbackId);
+
+            req.TriggerError(refused);
         }
-        else
+
+        Task previous;
+        TaskCompletionSource<bool> decoded = null;
+
+        lock (_chunkOrderLock)
         {
-            req.TriggerChunk(value);
+            _chunkTails.TryGetValue(callbackId, out previous);
+
+            if (previous != null || value is AsyncReply)
+            {
+                decoded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _chunkTails[callbackId] = decoded.Task;
+            }
+        }
+
+        if (decoded == null)
+        {
+            Deliver(value);
+            return;
+        }
+
+        _ = DeliverInOrder();
+
+        async Task DeliverInOrder()
+        {
+            try
+            {
+                if (previous != null)
+                    await previous;
+
+                Deliver(value is AsyncReply asyncReply ? await asyncReply : value);
+            }
+            catch (Exception ex)
+            {
+                if (_requests.Take(callbackId) != null)
+                    EndCall(callbackId);
+
+                req.TriggerError(DecodeFailure(ex));
+            }
+            finally
+            {
+                lock (_chunkOrderLock)
+                    if (_chunkTails.TryGetValue(callbackId, out var tail) && tail == decoded.Task)
+                        _chunkTails.Remove(callbackId);
+
+                decoded.SetResult(true);
+            }
         }
 
         //Codec.ParseAsync(dataType, this, null).Then(pr =>
@@ -1247,6 +1325,10 @@ partial class EpConnection
             if (pt == null)
                 return;
 
+            // The parser's note, read before the value is decoded (docs/tensor-quantized.md,
+            // "Validation").
+            var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
+
             // A value this library cannot decode costs the notification and not the
             // connection: the copy is marked, in its place in the order, and taken whole
             // again (docs/protocol-compatibility.md).
@@ -1286,14 +1368,16 @@ partial class EpConnection
                     {
                         item.Trigger(new EpResourceQueueItem((EpResource)r,
                                                         EpResourceQueueItem.DistributedResourceQueueItemType.Propery,
-                                                        result, index, cursor, recordedAt, regionOffset, regionBase));
+                                                        result, index, cursor, recordedAt, regionOffset, regionBase)
+                        { WellKnown = WellKnownTypeDefs.RecordsDecoded != decodedBefore });
                     }).Error(ex => item.Trigger(NotDecoded(ex)));
                 }
                 else
                 {
                     _queue.Add(new AsyncReply<EpResourceQueueItem>(new EpResourceQueueItem((EpResource)r,
                                                     EpResourceQueueItem.DistributedResourceQueueItemType.Propery,
-                                                    value, index, cursor, recordedAt, regionOffset, regionBase)), hasResource: false);
+                                                    value, index, cursor, recordedAt, regionOffset, regionBase)
+                    { WellKnown = WellKnownTypeDefs.RecordsDecoded != decodedBefore }), hasResource: false);
                 }
             }
 
@@ -1414,6 +1498,10 @@ partial class EpConnection
 
             AsyncReply<ParseResult<object>> parsing;
 
+            // The parser's note, read before the argument is decoded (docs/tensor-quantized.md,
+            // "Validation").
+            var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
+
             try
             {
                 parsing = Codec.ParseAsync(tdu.Data, valueOffset, this, null);
@@ -1432,14 +1520,16 @@ partial class EpConnection
                     {
                         item.Trigger(new EpResourceQueueItem((EpResource)r,
                                      EpResourceQueueItem.DistributedResourceQueueItemType.Event,
-                                     result, index, cursor, recordedAt));
+                                     result, index, cursor, recordedAt)
+                        { WellKnown = WellKnownTypeDefs.RecordsDecoded != decodedBefore });
                     });
                 }
                 else
                 {
                     item.Trigger(new EpResourceQueueItem((EpResource)r,
                                   EpResourceQueueItem.DistributedResourceQueueItemType.Event,
-                                  pr.Value, index, cursor, recordedAt));
+                                  pr.Value, index, cursor, recordedAt)
+                    { WellKnown = WellKnownTypeDefs.RecordsDecoded != decodedBefore });
                 }
 
             }).Error(NotDecoded);
@@ -3911,6 +4001,10 @@ partial class EpConnection
                 return;
 
 
+            // The parser's note, read before the value is decoded: a written value in which it
+            // decoded a well-known record is walked (docs/tensor-quantized.md, "Validation").
+            var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
+
             // A tensor that the declared property type does not accept is answered with an
             // execution error naming the property (docs/tensor-type.md, "Shape validation").
             bool RejectShape(object value)
@@ -3923,9 +4017,9 @@ partial class EpConnection
                     return true;
                 }
 
-                // A QuantizedTensor written to the property is checked by its own rules
-                // (docs/tensor-quantized.md, "Validation").
-                var refused = QuantizedTensor.RefusalOf(value);
+                // A QuantizedTensor written to the property, or anywhere inside the written value,
+                // is checked by its own rules (docs/tensor-quantized.md, "Validation").
+                var refused = QuantizedTensor.RefusalOfReceived(value, decodedBefore, ParsingWarehouse);
                 if (refused == null)
                     return false;
 
@@ -4386,17 +4480,19 @@ partial class EpConnection
     }
 
     /// <summary>
-    /// The refusal of the first property value of an attach or reattach reply that is a
+    /// The refusal of the first property value of an attach or reattach reply that is, or holds
+    /// when the parser decoded one since <paramref name="decodedBefore"/>, a
     /// <c>QuantizedTensor</c> breaking its own rules (docs/tensor-quantized.md, "Validation"):
     /// Execution <c>RuntimeException</c> with the rule's message; null when every value passes.
     /// </summary>
-    static AsyncException RefuseQuantizedState(PropertyValue[] values)
+    AsyncException RefuseQuantizedState(PropertyValue[] values, long decodedBefore)
     {
         if (values == null)
             return null;
 
         foreach (var value in values)
-            if (value != null && QuantizedTensor.RefusalOf(value.Value) is AsyncException refused)
+            if (value != null
+                && QuantizedTensor.RefusalOfReceived(value.Value, decodedBefore, ParsingWarehouse) is AsyncException refused)
                 return refused;
 
         return null;
@@ -4616,6 +4712,7 @@ partial class EpConnection
 
                         var initResource = (EpResource dr) =>
                         {
+                            var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
                             var parsedReply = DataDeserializer.PropertyValueArrayParserAsync(pvData, 0, (uint)pvData.Length, this, newSequence);
 
                             parsedReply.Then(results =>
@@ -4624,7 +4721,7 @@ partial class EpConnection
 
                                 // A record the reply holds that breaks its own rules fails the
                                 // attach of this resource (docs/tensor-quantized.md, "Validation").
-                                var refused = RefuseQuantizedState(pvs);
+                                var refused = RefuseQuantizedState(pvs, decodedBefore);
                                 if (refused != null)
                                 {
                                     FailResourceAttachment(id, reply, refused);
@@ -4832,6 +4929,7 @@ partial class EpConnection
                 new Guid((byte[])args[2]),
                 Convert.ToUInt64(args[3]));
             var deltaData = (byte[])args[7];
+            var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
 
             (whole
                 ? ParseWholeState(deltaData, new uint[] { resolvedId })
@@ -4841,7 +4939,7 @@ partial class EpConnection
                     // A snapshot that holds a QuantizedTensor breaking a rule fails the whole
                     // resynchronization: nothing of it is merged, and it is not asked for again
                     // on its own (docs/tensor-quantized.md, "Validation").
-                    if (RefuseQuantizedState(delta?.Values.ToArray()) is AsyncException refused)
+                    if (RefuseQuantizedState(delta?.Values.ToArray(), decodedBefore) is AsyncException refused)
                     {
                         reply.TriggerError(refused);
                         return;
@@ -4943,6 +5041,7 @@ partial class EpConnection
             var regionDeltas = args.Length > 8 ? args[8] : null;
             var sequence = new uint[] { resolvedId };
             var oldId = resource.ResourceInstanceId;
+            var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
 
             (whole
                 ? ParseWholeState(deltaData, sequence)
@@ -4954,7 +5053,7 @@ partial class EpConnection
                     // and cursor, is no longer attached here, and is not reattached on its own
                     // (docs/tensor-quantized.md, "Validation"). The node is told to detach it, so
                     // that its notifications do not start an attach of their own.
-                    var refused = RefuseQuantizedState(delta?.Values.ToArray());
+                    var refused = RefuseQuantizedState(delta?.Values.ToArray(), decodedBefore);
                     if (refused != null)
                     {
                         var attachedRef = _attachedResources[oldId];

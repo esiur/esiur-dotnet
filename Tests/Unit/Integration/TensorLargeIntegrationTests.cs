@@ -444,6 +444,65 @@ public class TensorLargeIntegrationTests
     }
 
     [Fact]
+    public async Task AWriteOfAnEmptyRegion_IsAWrite_ItTakesARevisionAndComesBackAsANotification()
+    {
+        var (cluster, node, remote) = await StartAsync();
+        await using var _ = cluster;
+
+        await Run(() => remote.LoadTensor<float>("Weights"));
+        var index = IndexOf(remote, "Weights");
+        var before = node.Snapshot();
+        var age = node.Instance!.GetAge(index);
+        var empty = new Tensor<float>(0, TensorLargeNode.Columns);
+
+        // No row from row 7 on, and at the end of the tensor: both fit (docs/tensor-region-writes.md).
+        var revision = await Run(() => remote.SetRegion("Weights", new[] { 7, 0 }, empty));
+        Assert.True(revision > age);
+        Assert.Equal(node.Instance.GetAge(index), revision);
+        Assert.Equal(1, node.RegionWrites);
+        Assert.Equal(before, node.Snapshot());
+        await WaitUntilAsync(() => remote.Instance.GetAge(index) == revision, "the notification of the empty write");
+        Assert.Equal(before, ((Tensor<float>)Value(remote, "Weights")!).ToArray());
+
+        var atTheEnd = await Run(() => remote.SetRegion("Weights", new[] { TensorLargeNode.Rows, 0 }, empty));
+        Assert.True(atTheEnd > revision);
+        await WaitUntilAsync(() => remote.Instance.GetAge(index) == atTheEnd, "the notification of the second empty write");
+
+        // A conditional one is conditional, and one past the end does not fit.
+        var conflict = Assert.IsType<AsyncException>(
+            await ErrorOf(() => remote.SetRegion("Weights", new[] { 0, 0 }, empty, baseAge: revision)));
+        Assert.Equal(ExceptionCode.RevisionConflict, conflict.Code);
+        var outside = Assert.Throws<ArgumentException>(
+            () => { remote.SetRegion("Weights", new[] { TensorLargeNode.Rows + 1, 0 }, empty); });
+        Assert.Contains("has no region of size [0,256] at offset [65,0]", outside.Message);
+        Assert.Equal(atTheEnd, node.Instance.GetAge(index));
+        Assert.Equal(2, node.RegionWrites);
+    }
+
+    [Fact]
+    public async Task AReadOfAnEmptyRegion_AnswersATensorOfNoElements_AndOnePastTheEndIsRefused()
+    {
+        var (cluster, node, remote) = await StartAsync();
+        await using var _ = cluster;
+
+        foreach (var (offset, size) in new[]
+        {
+            (new[] { 4, 0 }, new[] { 0, TensorLargeNode.Columns }),
+            (new[] { 4, 8 }, new[] { 2, 0 }),
+            (new[] { TensorLargeNode.Rows, TensorLargeNode.Columns }, new[] { 0, 0 }),
+        })
+        {
+            var region = await Run(() => remote.GetRegion<float>("Weights", offset, size));
+            Assert.Equal(size, region.Shape);
+            Assert.Equal(0, region.Length);
+        }
+
+        var past = await ErrorOf(() => remote.GetRegion("Weights", new[] { TensorLargeNode.Rows + 1, 0 },
+            new[] { 0, TensorLargeNode.Columns }));
+        Assert.Contains("has no region of size [0,256] at offset [65,0].", past.Message);
+    }
+
+    [Fact]
     public async Task AConditionalWrite_LosesAgainstAnotherModificationAndSucceedsOnRetry()
     {
         var (cluster, node, remote) = await StartAsync();

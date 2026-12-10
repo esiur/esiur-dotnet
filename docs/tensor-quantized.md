@@ -472,7 +472,8 @@ tests compare such a result as NaN, and the `quantized` vectors contain none.
 The codec checks a `QuantizedTensor` only at the member boundary, where `tensor-type.md` ("Shape
 validation") checks a tensor against its declaration; the helpers listed below check it too. The
 parser never validates: a record
-that breaks these rules decodes, and is refused only when it reaches a member. The check reads
+that breaks these rules decodes, and is refused only when it reaches a member. The parser only
+notes that it decoded one ("A record inside another value", below). The check reads
 shapes and element types, never elements. Where a field is a head or a lease handle (see "Heads
 and leases"), its element and shape are taken from the head's descriptor, so a received record is
 checked before any element is loaded, in K's node step 3 and caller step 4, and a record that
@@ -488,11 +489,14 @@ binds it checks it.
   with Execution `RuntimeException` and the rule's message. A proxy checks a value written to a
   remote property before it sends `SetProperty`, and throws. Only a top-level `QuantizedTensor`
   is checked: the property value, an argument, the return value, a written property value or an
-  event argument that is itself the record. A record is not copied when it is set, so it must not
+  event argument that is itself the record. A record inside another value is sent as it is, and
+  so is a stream item; the receiver's check below refuses them. A record is not copied when it is set, so it must not
   be changed in place afterwards, as a tensor kept by reference must not (`tensor-type.md`); a
   record changed that way is sent as it is, and the receiver's check below refuses it.
-* **On receipt**, where the top-level value of an argument, a reply, a property or an event is a
-  `QuantizedTensor`:
+* **On receipt**, every `QuantizedTensor` in the value of an argument, a reply, a property, an
+  event or a stream item is checked: the value itself, and a record inside it at any depth ("A
+  record inside another value", below). Until 2026-12-10 only the top-level value was checked
+  (`review-follow-ups.md`, item 5). The outcomes are the same wherever the record is:
   * an argument, or a value written by `SetProperty`, fails the request with Execution
     `RuntimeException` and the rule's message (as node step 3);
   * a reply fails its request locally with Execution `RuntimeException` and the same message and,
@@ -504,16 +508,37 @@ binds it checks it.
   * an attach or reattach reply fails the attach of that resource with the same message, and the
     proxy does not reattach on its own;
   * a `PropertyModified` is dropped and the property keeps its value; an event is dropped. Neither
-    reattaches, since the node would send the same record again.
+    reattaches, since the node would send the same record again;
+  * a stream item (`Chunk`) that is a record, or holds one, ends the stream at the caller with
+    Execution `RuntimeException` and the rule's message, as a `Chunk` that cannot be decoded ends
+    it. The items delivered before it stay delivered.
 
   Under the handle API (caller step 5) the same check runs on the record with its heads'
   descriptors, in all four libraries, and a failure fails the request the same way.
-* A record nested inside another value (a list, a map, a tuple, another record) and a stream item
-  (`Chunk`) are checked on neither side. A stored value or a value built in code is checked only
-  when it is sent as above. `Dequantize`, `FromLeased` and the conversions call `Validate()`
-  first, whatever the nesting.
+* **A record inside another value.** On receipt the check walks the value and validates every
+  `QuantizedTensor` it finds, with the rules and messages below:
+  * The walk goes through the items of a list, the values of a map, the elements of a tuple and
+    the fields of a record, at any depth, and through nothing else. A typed list of numbers, a
+    tensor, a ragged tensor, a resource and a lease hold no record. The keys of a map are not
+    walked.
+  * The records are checked in the order of the bytes, a container before what follows it, and
+    the first that fails gives the message. A `QuantizedTensor` is validated and not walked: its
+    own fields are covered by its rules.
+  * **Cost.** The parser notes that it decoded a well-known record in the message. The boundary
+    walks a value only when the note is set, so a message without the record costs one test. A
+    library may keep the note more coarsely than per message and walk a value that holds no
+    record; it never skips one that does.
+  * A record inside another value never has a head for a field: a head is valid one level down
+    at most (`tensor-arguments.md`, "Where a head is valid"), so this check loads nothing either.
+  * **On send** nothing is walked: the top-level check stays, and a nested record a sender got
+    wrong is refused by the receiver. A function that returns one is not answered with an error
+    by its node; the caller fails the reply.
+  * A relay still checks nothing, at any depth.
+* A stored value or a value built in code is checked only when it is sent as above. `Dequantize`,
+  `FromLeased` and the conversions call `Validate()` first, whatever the nesting.
 
-What is checked is any top-level value that is a `QuantizedTensor`, whatever the member declares,
+What is checked on send is any top-level value that is a `QuantizedTensor`, and on receipt any
+`QuantizedTensor` in the value, whatever the member declares,
 `Dynamic` included. The refusal is an error whose message is the rule's text: .NET
 `QuantizedTensorException` (an `InvalidOperationException`), TypeScript and Python
 `QuantizedTensorError` (a `TensorDeclarationError`), Go `*data.QuantizedTensorError` (which
@@ -1114,6 +1139,17 @@ The E5M2 functions are named alike.
   value), and a record built in code, `new QuantizedTensor({...decoded})` included, has no notes
   and is judged by value.
 * `ResourceJournal.ts` `tensorBytesOf` counts the tensor fields of a `QuantizedTensor`.
+* **A record inside another value** ("Validation"). The note is a count: both record parsers of
+  `DataDeserializer.ts` call `noteWellKnownRecord()` for each well-known record they decode, and
+  a receiver compares `wellKnownRecordsDecoded()` before and after it decodes a message
+  (`readCallRequest` and `readLeasedReply` return it as `wellKnown`; `EpConnection` keeps it for
+  the other messages in a `WeakSet` of decoded values). Two messages decoded at the same time can
+  each see the other's record, which costs a walk and never misses one. `validateQuantizedDeep`
+  walks with a stack of its own, so the depth of a value is not bounded by the call stack: arrays
+  (lists and decoded tuples), `Map` values, `TypedTuple`, instances of `Record` (own properties
+  and the accessors of their classes) and objects with no class, which is what a record of a
+  definition with no class here decodes to. `validateQuantizedReceived(value, nested)` is the
+  boundary's call. The stream item is checked in `replyChunk`.
 * `tools/gen-tensor-fixture.mjs`: `ELEMENTS` and every per-element table (`elements()`, `ARRAYS`,
   `SAMPLES`, `SPECIALS`, the dtype map, `FLOAT_FORMATS`, `NESTED`, `nestedElements`, the region
   fill switch). `referenceFloatBits` assumes IEEE (an all-ones exponent is infinity, overflow is
@@ -1405,7 +1441,10 @@ file to 1146 entries, and `call-deadline.md` to 1166. `pre-freeze-changes.md` ge
 sections of the record again on 2026-12-10: `quantized` has 23 entries (16 before),
 `quantizedRejects` 29 (25) and `quantizedFields` 29 (9); `wellKnown` (5), `quantizedAccepts` (3),
 `leasedCalls` (26) and `leasedReplies` (9) keep their counts and change the bytes of the entries
-that hold the definition or a record. No other section changed. The file has 1197 entries.
+that hold the definition or a record. No other section changed, and the file had 1197 entries.
+`review-follow-ups.md` gave `nested-in-list` of `quantizedRejects` its message and added
+`nested-in-map`, `nested-in-tuple` and `nested-in-record`: `quantizedRejects` has 32 entries (29
+before), no other entry changed, and the file has 1200.
 
 `tensor-type.md` also changes where this design changes what it says:
 
@@ -1533,7 +1572,8 @@ compare equal.
   return value on the node: Execution `RuntimeException`; as a reply: the same, failed locally;
   in an attach reply: the attach fails; as a notification: dropped, no reattach), including, for unknown code 9, an
   `Int8` `Values` and a `Values` `Tensor<UInt8>[2,3]` with `Width` 0; a top-level invalid record
-  refused on send, and the same record inside a list, which is not checked; and the references
+  refused on send, and the same record inside a list, a map, a tuple and another record, which a
+  sender does not check and a receiver refuses; and the references
   `46 02 FF…FF` and `C6 02 FF…FF`
   (`TypeDef 18446744073709551362 is reserved and not known here.`), and, added by
   `tensor-ragged.md`, `values-ragged` (kind `record`, a `Values` of `Ragged<Int8>[2,~]`). On
@@ -1543,15 +1583,45 @@ compare equal.
   `packing-9-axis-outside`) and twelve came: `scale-int8`, `scale-ragged`, `blocks-count`,
   `blocks-empty-rank-2`, `scale-shape-per-tensor`, `scale-shape-all-zero-blocks`,
   `scale-rank-0-with-blocks`, `scale-shape-per-axis`, `scale-shape-blocked`, `scale-shape-2-by-3`
-  (a `Float64` scale), `scale-shape-packed` and `packing-9-blocks-count`. 29
-  entries in three kinds:
+  (a `Float64` scale), `scale-shape-packed` and `packing-9-blocks-count`, which made 29. 32
+  entries since `review-follow-ups.md`, in three kinds:
   `record` (`hex`, `fields`, `message` with its `QuantizedTensor ` prefix, `outcomes`), `nested`
-  (the record of `values-float32` as the item of a `List`, with `message` `null` and a `reason`)
-  and `reference` (`hex`, `message`). `outcomes` is the same object on every record entry:
+  (below) and `reference` (`hex`, `message`). `outcomes` is the same object on every record entry:
   `{"send":"refused", "argument":{"errorType":"Exception","code":0}, "writtenProperty":{…the
   same}, "returnValue":{…the same}, "reply":{"errorType":"Exception","code":0,"local":true},
   "attachReply":"attachFails", "notification":"dropped"}`, where `Exception` is the Execution
   error type and code 0 is `RuntimeException`.
+
+  A `nested` entry is the record of `values-float32` inside another value, which a receiver
+  refuses with that record's message:
+  `{name, kind: "nested", container, hex, fields, message, records, outcomes}`.
+  * `hex` is the whole value, and `container` says what it is:
+
+    | `name` | `container` | The value in `hex` |
+    |---|---|---|
+    | `nested-in-list` | `list` | the `List` `[record]` |
+    | `nested-in-map` | `map` | the dynamic `Map` (TDU `0x46`, `0x4E` with its length bits) `{"k": record}`. .NET has no parser for the dynamic `Map`: it composes and walks this value, and a message that carries it fails to decode there, as any dynamic `Map` does |
+    | `nested-in-tuple` | `tuple` | `Tuple2<String, QuantizedTensor>` `("a", record)`, the record written as `TypeOfTarget` |
+    | `nested-in-record` | `record` | the record `LeasedOuter` of the lease sections (`LocalType8`, TypeDef 2: `inner` `Dynamic`, `step` `String`) with `inner` the record and `step` `"x"` |
+
+  * `fields` is the inner record, as on a `record` entry, and `message` its refusal with the
+    `QuantizedTensor ` prefix (it was `null` until 2026-12-10, with a `reason`, when nothing
+    checked a nested record).
+  * `records` gives the record types the value needs besides the built-in one, in the form of
+    the lease sections (`tensor-arguments.md`, "Conformance"): empty for three entries, the
+    definition of `LeasedOuter` for `nested-in-record`. A library resolves it from the registry
+    its lease tests already have.
+  * `outcomes` is the same object on the four entries:
+    `{"send":"notChecked", "argument":{"errorType":"Exception","code":0}, "writtenProperty":{…the
+    same}, "returnValue":"notChecked", "reply":{"errorType":"Exception","code":0,"local":true},
+    "attachReply":"attachFails", "notification":"dropped",
+    "streamItem":{"errorType":"Exception","code":0,"local":true}}`. `send` and `returnValue` are
+    `notChecked` because a sender checks the top level only; `streamItem` is the stream ending at
+    the caller. A top-level record as a stream item has the same `streamItem` outcome, which the
+    `record` entries do not repeat.
+  * Each library decodes `hex`, finds the parser's note set, checks that its top-level check
+    passes the value and that its check of a received value refuses it with `message`, and
+    composes the value again to `hex`.
 
 * `quantizedFields`: records whose fields are sent as other types (rule 0, and the messages with
   no tail of rules 1 and 3). An entry is
@@ -1621,7 +1691,11 @@ against the `quantized` vectors, the `to_torch` round trip against those with `I
 `to_torch` refusal against one blocked vector.
 
 Each library also tests, between two peers of its own, the send and receipt outcomes of
-"Validation" and the handle API with `FromLeased`. esiur-ts covers the most there: every outcome
+"Validation" and the handle API with `FromLeased`, and since `review-follow-ups.md` the receipt
+outcomes of a record in a list, a map value, a tuple and a field of another record at every
+boundary (argument, written property, reply, attach reply, `PropertyModified`, event), a stream
+item that holds one and one that is one, the message of the first of two invalid records, and
+that a message without the record is not walked. esiur-ts covers the most there: every outcome
 with the order of the caller step 4 checks, the unfit case of a record property above the
 client's allocation limit, the refusal of a region of a record property, a client with no
 warehouse that composes and leases the record, and a relay that passes an invalid record through

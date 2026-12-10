@@ -29,7 +29,7 @@
 - **Settings**, on `EpConnection`: `MaximumArgumentLoad`, `MaximumResultLoad` and
   `MaximumLeasedBytes` (256 MiB each), `MaximumLeases` (1024), `LeaseIdleTimeout` (60 s),
   `MaximumPendingLeaseReads` (64), `LeaseCopies` (`Results`), `LeaseReadWindow` (4) and
-  `LeaseStallTimeout` (30 s); `WarehouseConfiguration.MaximumLeasedBytes` (0) bounds the process.
+  `LeaseStallTimeout` (30 s); `WarehouseConfiguration.MaximumLeasedBytes` (1 GiB) bounds the process.
   0 is no bound, or never for a timeout. `InlineTensorLimit` moves from `EpServer` to
   `EpConnection`; a server's value is the default of its connections, and a client sets its own.
 - **Events above the limits are refused on the sender.** An event argument the peer's limits
@@ -172,6 +172,39 @@
 - **A changed definition keeps tensor state with its property.** When a resource's definition changes
   in place, the heads and loaded tensors of a proxy follow their properties to the new member
   indexes; they used to stay at the old ones. A load in flight when that happens fails.
+- **A `QuantizedTensor` inside another value is checked on receipt** (`docs/review-follow-ups.md`,
+  the follow-ups of 2026-12-10), breaking for earlier 4.0 previews, which accepted it. A record in
+  a list, a map value, a tuple or a field of another record, at any depth, is validated with the
+  rules and messages of a top-level one: an argument or a written property is answered Execution
+  `RuntimeException`, a reply fails locally, an attach fails, and a `PropertyModified` or an event
+  is dropped. A stream item that is a record or holds one ends the stream with that error; the
+  items before it stay delivered. The first invalid record in the order of the bytes gives the
+  message. Sending is unchanged (the top level only) and a relay checks nothing. A message in which
+  the parser decoded no well-known record is not walked (`WellKnownTypeDefs.RecordsDecoded`,
+  `CallRequestRead.WellKnown`, `LeasedReplyRead.WellKnown`); `QuantizedTensor.DescribeInvalidDeep`
+  is the walk. The fixture gains three entries in `quantizedRejects` (32, and 1200 in all), and
+  `nested-in-list` now carries the message. .NET has no parser for the dynamic `Map` (TDU `0x46`),
+  so `nested-in-map` is composed and walked but not decoded.
+- **Stream items keep their order.** An item whose decoding waits for a type definition is
+  delivered before the items after it and before the end of the stream; it used to arrive after
+  the stream had completed, and was lost.
+- **A process bound on argument loads.** `WarehouseConfiguration.MaximumArgumentLoad`, 1 GiB by
+  default, bounds the leased arguments being loaded or held by the calls in progress on every
+  connection of a warehouse, beside `MaximumArgumentLoad` of each connection: a call above it
+  alone is answered Management `ParserLimitExceeded` before any read (``The leased arguments of the
+  call are 151 bytes, above MaximumArgumentLoad of this process (150).``), and one that fits
+  alone but not beside the others waits, first come first served across the connections, counted
+  by its own connection, and is answered Management `Timeout` after `LeaseStallTimeout`.
+  `WarehouseConfiguration.MaximumLeasedBytes` is 1 GiB by default too; it was 0 (unset). 0 is still
+  no bound.
+- **Stated and tested, with no change of behaviour.** A region may be empty: a read of one answers
+  `[Age, Value]` with a tensor of no elements, and a write of one is a write, which takes a
+  revision and is notified. `LeaseEnded` from a holder ends an argument lease, or a lease the
+  holder is still reading: waiting and later reads are answered `LeaseNotFound`, and the call goes
+  on.
+- **Reserved.** The item after `Size` of `GetPropertyRegion` and `GetLeaseRegion` is reserved as
+  `Component`, and a ragged head with no offset list as a head whose offsets are loaded
+  (`docs/protocol-compatibility.md`). Nothing is implemented.
 
 ## 4.0.0-preview.1
 

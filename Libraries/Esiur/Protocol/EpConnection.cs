@@ -1304,11 +1304,15 @@ public partial class EpConnection : NetworkConnection, IStore
             if (x.Type == EpResourceQueueItem.DistributedResourceQueueItemType.Action)
                 x.Action();
             else if (x.Type == EpResourceQueueItem.DistributedResourceQueueItemType.Event)
-                x.Resource._EmitEventByIndex(x.Index, x.Value, x.Cursor, x.RecordedAt);
+            {
+                // Checked before the occurrence reaches a proxy's own handlers.
+                if (x.Resource._AcceptsEvent(x.Index, x.Value, x.WellKnown))
+                    x.Resource._EmitEventByIndex(x.Index, x.Value, x.Cursor, x.RecordedAt);
+            }
             else if (x.RegionOffset != null)
                 x.Resource._UpdatePropertyRegionByIndex(x.Index, x.RegionBase, x.RegionOffset, x.Value, x.Cursor, x.RecordedAt);
             else
-                x.Resource._UpdatePropertyByIndex(x.Index, x.Value, x.Cursor, x.RecordedAt);
+                x.Resource._UpdatePropertyByIndex(x.Index, x.Value, x.Cursor, x.RecordedAt, x.WellKnown);
         }).Error(e =>
         {
             // do nothing

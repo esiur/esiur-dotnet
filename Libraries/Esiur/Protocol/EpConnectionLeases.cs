@@ -276,6 +276,145 @@ internal sealed class LeaseSession
 }
 
 /// <summary>
+/// The process bound on argument loads, <see cref="WarehouseConfiguration.MaximumArgumentLoad"/>
+/// (docs/tensor-arguments.md, "Limits and memory bounds", "The process bounds"): the bytes the
+/// calls in progress on every connection of a warehouse have been admitted for, and one queue,
+/// first come first served, of the calls their connections admitted that wait for the process.
+/// <para>
+/// It has a lock of its own, taken under a connection's lock and never the other way round. It
+/// calls out to nothing: what it admits it returns, for the connection to trigger once its lock is
+/// released.
+/// </para>
+/// </summary>
+internal sealed class ProcessArgumentLoads
+{
+    readonly object sync = new();
+    long admitted;
+    readonly LinkedList<ConnectionLeases.AdmissionEntry> queue = new();
+
+    // What each session was admitted for, so that a closing connection gives back all of it.
+    readonly Dictionary<LeaseSession, long> bySession = new();
+
+    /// <summary>Bytes admitted for the calls in progress, on every connection.</summary>
+    internal long Admitted
+    {
+        get { lock (sync) return admitted; }
+    }
+
+    /// <summary>Calls waiting for the process.</summary>
+    internal int Waiting
+    {
+        get { lock (sync) return queue.Count; }
+    }
+
+    /// <summary>Queues calls its connection admitted; returns those admitted now.</summary>
+    internal List<ConnectionLeases.AdmissionEntry> Enqueue(IEnumerable<ConnectionLeases.AdmissionEntry> entries, long maximum)
+    {
+        lock (sync)
+        {
+            foreach (var entry in entries)
+                queue.AddLast(entry);
+
+            return Pump(maximum);
+        }
+    }
+
+    /// <summary>Takes a call out of the queue; false when it no longer waits there.</summary>
+    internal bool Remove(ConnectionLeases.AdmissionEntry entry, long maximum, out List<ConnectionLeases.AdmissionEntry> granted)
+    {
+        lock (sync)
+        {
+            if (!queue.Remove(entry))
+            {
+                granted = null!;
+                return false;
+            }
+
+            granted = Pump(maximum);
+            return true;
+        }
+    }
+
+    /// <summary>Gives back what a call of <paramref name="session"/> was admitted for.</summary>
+    internal List<ConnectionLeases.AdmissionEntry> Release(LeaseSession session, long bytes, long maximum)
+    {
+        lock (sync)
+        {
+            // A session that closed gave back all it was admitted for.
+            if (bySession.TryGetValue(session, out var held))
+            {
+                var taken = Math.Min(held, bytes);
+                admitted = Math.Max(0, admitted - taken);
+
+                if (held - taken > 0)
+                    bySession[session] = held - taken;
+                else
+                    bySession.Remove(session);
+            }
+
+            return Pump(maximum);
+        }
+    }
+
+    /// <summary>
+    /// A connection's session closed: its calls leave the queue, returned to be failed, and what
+    /// its calls in progress were admitted for is given back.
+    /// </summary>
+    internal (List<ConnectionLeases.AdmissionEntry> Removed, List<ConnectionLeases.AdmissionEntry> Granted) Close(
+        LeaseSession session, long maximum)
+    {
+        lock (sync)
+        {
+            var removed = new List<ConnectionLeases.AdmissionEntry>();
+
+            for (var node = queue.First; node != null;)
+            {
+                var next = node.Next;
+
+                if (ReferenceEquals(node.Value.Session, session))
+                {
+                    removed.Add(node.Value);
+                    queue.Remove(node);
+                }
+
+                node = next;
+            }
+
+            if (bySession.TryGetValue(session, out var held))
+            {
+                admitted = Math.Max(0, admitted - held);
+                bySession.Remove(session);
+            }
+
+            return (removed, Pump(maximum));
+        }
+    }
+
+    // The call at the head is admitted when it fits, and no call passes it. Under the lock.
+    List<ConnectionLeases.AdmissionEntry> Pump(long maximum)
+    {
+        var granted = new List<ConnectionLeases.AdmissionEntry>();
+
+        while (queue.Count > 0)
+        {
+            var next = queue.First!.Value;
+
+            if (maximum > 0 && admitted + next.Bytes > maximum)
+                break;
+
+            queue.RemoveFirst();
+            admitted += next.Bytes;
+            bySession.TryGetValue(next.Session, out var held);
+            bySession[next.Session] = held + next.Bytes;
+            next.Granted = true;
+            granted.Add(next);
+        }
+
+        return granted;
+    }
+}
+
+/// <summary>
 /// Which leases an owner copies when it registers them (<see cref="EpConnection.LeaseCopies"/>;
 /// docs/tensor-arguments.md, "Owner: serving a lease"). A lease is a snapshot: every read of it
 /// gives the bytes the tensor had when the lease was registered. The owner keeps that by copying,
@@ -518,11 +657,25 @@ internal sealed class ConnectionLeases
         internal Tensor? Region;
     }
 
-    sealed class AdmissionEntry
+    /// <summary>
+    /// A call waiting for its argument load to be admitted, by its connection and then by the
+    /// process.
+    /// </summary>
+    internal sealed class AdmissionEntry
     {
         internal long Bytes;
         internal AsyncReply<LeaseAdmission> Reply = null!;
         internal Timer? Timer;
+
+        /// <summary>The tables of the connection the call arrived on, and its session then.</summary>
+        internal ConnectionLeases Owner = null!;
+        internal LeaseSession Session = null!;
+
+        /// <summary>Admitted by its connection, and counted there. Under the connection's lock.</summary>
+        internal bool Counted;
+
+        /// <summary>Admitted by the process. Set under the process lock.</summary>
+        internal volatile bool Granted;
     }
 
     readonly EpConnection connection;
@@ -668,6 +821,11 @@ internal sealed class ConnectionLeases
 
     WarehouseConfiguration Configuration => connection.ParsingWarehouse.Configuration;
 
+    /// <summary>The process bound on argument loads, and its maximum; 0 is none.</summary>
+    ProcessArgumentLoads ProcessLoads => Configuration.ArgumentLoads;
+
+    long ProcessMaximum => Configuration.MaximumArgumentLoad;
+
     // ---- what tests and diagnostics read ----
 
     /// <summary>Leases this side owns.</summary>
@@ -711,6 +869,9 @@ internal sealed class ConnectionLeases
     {
         get { using (Lock()) return admittedArgumentBytes; }
     }
+
+    /// <summary>Argument bytes the process has admitted for the calls in progress, on every connection.</summary>
+    internal long ProcessArgumentLoad => ProcessLoads.Admitted;
 
     /// <summary>Leases counted against this connection's <c>MaximumLeases</c>.</summary>
     internal int CountedLeases => Volatile.Read(ref countedLeases);
@@ -2268,10 +2429,12 @@ internal sealed class ConnectionLeases
     // ---- holder: loading leased values of a call ----
 
     /// <summary>
-    /// Admits argument bytes against <c>MaximumArgumentLoad</c> (docs/tensor-arguments.md, "Node",
-    /// step 4): more than the bound alone is Management <c>ParserLimitExceeded</c> at once; bytes
-    /// that fit alone but not beside the calls in progress wait, first come first served, and a
-    /// wait longer than <c>LeaseStallTimeout</c> is Management <c>Timeout</c>.
+    /// Admits argument bytes against <c>MaximumArgumentLoad</c> of the connection and of the
+    /// process (docs/tensor-arguments.md, "Node", step 4, and "Limits and memory bounds"): more
+    /// than either bound alone is Management <c>ParserLimitExceeded</c> at once; bytes that fit
+    /// alone but not beside the calls in progress wait, first come first served, for the
+    /// connection and then for the process, and a wait longer than <c>LeaseStallTimeout</c> in all
+    /// is Management <c>Timeout</c>.
     /// </summary>
     /// <param name="deadline">The deadline of the call, which ends the wait.</param>
     internal AsyncReply<LeaseAdmission> AdmitArguments(long bytes, ServedDeadline? deadline = null)
@@ -2285,13 +2448,31 @@ internal sealed class ConnectionLeases
                     (ushort)ExceptionCode.ParserLimitExceeded,
                     $"The leased arguments of the call are {bytes} bytes, above MaximumArgumentLoad ({maximum})."));
 
+            var processMaximum = ProcessMaximum;
+
+            if (processMaximum > 0 && bytes > processMaximum)
+                return Failed<LeaseAdmission>(new AsyncException(ErrorType.Management,
+                    (ushort)ExceptionCode.ParserLimitExceeded,
+                    $"The leased arguments of the call are {bytes} bytes, above MaximumArgumentLoad of this process ({processMaximum})."));
+
             if (session.Ended)
                 return Failed<LeaseAdmission>(TransferFailed("The connection has closed."));
 
-            if (admissions.Count == 0 && (maximum <= 0 || admittedArgumentBytes + bytes <= maximum))
-                return new AsyncReply<LeaseAdmission>(Grant(bytes));
+            var entry = new AdmissionEntry
+            {
+                Bytes = bytes,
+                Reply = new AsyncReply<LeaseAdmission>(),
+                Owner = this,
+                Session = session,
+            };
 
-            var entry = new AdmissionEntry { Bytes = bytes, Reply = new AsyncReply<LeaseAdmission>() };
+            admissions.AddLast(entry);
+            AdmitWaiting();
+
+            if (entry.Granted)
+                return entry.Reply;
+
+            // One timer over both waits, from the start of the first.
             var stall = connection.LeaseStallTimeout;
 
             if (stall > TimeSpan.Zero)
@@ -2299,30 +2480,29 @@ internal sealed class ConnectionLeases
                 {
                     using (Lock())
                     {
-                        if (!admissions.Remove(entry))
+                        if (!StopWaiting(entry))
                             return;
 
                         Later(() => entry.Reply.TriggerError(new AsyncException(ErrorType.Management,
                             (ushort)ExceptionCode.Timeout,
                             $"The call waited {Milliseconds(stall)} ms for {bytes} bytes of argument load.")));
-                        AdmitWaiting();
                     }
                 }, stall);
 
-            admissions.AddLast(entry);
+            // Admitted by the process meanwhile, on another thread: the timer has nothing to do.
+            if (entry.Granted)
+                entry.Timer?.Dispose();
 
             if (deadline != null)
                 Later(() => deadline.WhenPassed(() =>
                 {
                     using (Lock())
                     {
-                        if (!admissions.Remove(entry))
+                        if (!StopWaiting(entry))
                             return;
 
-                        entry.Timer?.Dispose();
                         Later(() => entry.Reply.TriggerError(
                             TransferFailed("The call ended while it waited for its argument load.")));
-                        AdmitWaiting();
                     }
                 }));
 
@@ -2330,42 +2510,99 @@ internal sealed class ConnectionLeases
         }
     }
 
-    /// <summary>Under the lock.</summary>
-    LeaseAdmission Grant(long bytes)
+    /// <summary>
+    /// Takes a call out of the queue it waits in, of the connection or of the process, and gives
+    /// back what its connection counted for it; false when it no longer waits. Under the lock.
+    /// </summary>
+    bool StopWaiting(AdmissionEntry entry)
     {
-        var token = session;
-        admittedArgumentBytes += bytes;
+        List<AdmissionEntry>? granted = null;
 
-        return new LeaseAdmission(bytes, () =>
-        {
-            using (Lock())
-            {
-                if (!ReferenceEquals(token, session))
-                    return;
+        if (!admissions.Remove(entry) && !ProcessLoads.Remove(entry, ProcessMaximum, out granted))
+            return false;
 
-                admittedArgumentBytes = Math.Max(0, admittedArgumentBytes - bytes);
-                AdmitWaiting();
-            }
-        });
+        entry.Timer?.Dispose();
+
+        if (entry.Counted && ReferenceEquals(entry.Session, session))
+            admittedArgumentBytes = Math.Max(0, admittedArgumentBytes - entry.Bytes);
+
+        entry.Counted = false;
+
+        // Whoever waited behind it may fit now, here and in the process.
+        AdmitWaiting();
+
+        if (granted != null && granted.Count > 0)
+            Later(() => Grant(granted));
+
+        return true;
     }
 
-    /// <summary>Under the lock.</summary>
+    /// <summary>
+    /// Admits the calls at the head of this connection's queue, counts them here and passes them to
+    /// the process, whose admissions are triggered once the lock is released. Under the lock.
+    /// </summary>
     void AdmitWaiting()
     {
         var maximum = connection.MaximumArgumentLoad;
+        List<AdmissionEntry>? passed = null;
 
         while (admissions.Count > 0)
         {
             var next = admissions.First!.Value;
 
             if (maximum > 0 && admittedArgumentBytes + next.Bytes > maximum)
-                return;
+                break;
 
             admissions.RemoveFirst();
-            next.Timer?.Dispose();
-            var admission = Grant(next.Bytes);
-            Later(() => next.Reply.Trigger(admission));
+            admittedArgumentBytes += next.Bytes;
+            next.Counted = true;
+            (passed ??= new()).Add(next);
         }
+
+        if (passed == null)
+            return;
+
+        var granted = ProcessLoads.Enqueue(passed, ProcessMaximum);
+
+        if (granted.Count > 0)
+            Later(() => Grant(granted));
+    }
+
+    /// <summary>Triggers the calls the process admitted, each with its admission. Under no lock.</summary>
+    static void Grant(List<AdmissionEntry> granted)
+    {
+        foreach (var entry in granted)
+        {
+            entry.Timer?.Dispose();
+            entry.Reply.Trigger(entry.Owner.Admission(entry));
+        }
+    }
+
+    /// <summary>
+    /// The admission of a call admitted by its connection and by the process: its release gives
+    /// the bytes back to both, unless the session closed, which gave back all of them.
+    /// </summary>
+    LeaseAdmission Admission(AdmissionEntry entry)
+    {
+        var token = entry.Session;
+        var bytes = entry.Bytes;
+
+        return new LeaseAdmission(bytes, () =>
+        {
+            using (Lock())
+            {
+                if (ReferenceEquals(token, session))
+                {
+                    admittedArgumentBytes = Math.Max(0, admittedArgumentBytes - bytes);
+                    AdmitWaiting();
+                }
+
+                var granted = ProcessLoads.Release(token, bytes, ProcessMaximum);
+
+                if (granted.Count > 0)
+                    Later(() => Grant(granted));
+            }
+        });
     }
 
     /// <summary>
@@ -2549,7 +2786,11 @@ internal sealed class ConnectionLeases
             windowQueue.Clear();
             windowOutstanding = 0;
 
-            foreach (var entry in admissions)
+            // The calls of the session leave both counts: those that wait, here or for the
+            // process, fail; what the process admitted for those in progress is given back.
+            var (removed, granted) = ProcessLoads.Close(closing, ProcessMaximum);
+
+            foreach (var entry in admissions.Concat(removed))
             {
                 entry.Timer?.Dispose();
                 Later(() => entry.Reply.TriggerError(closed));
@@ -2557,6 +2798,9 @@ internal sealed class ConnectionLeases
 
             admissions.Clear();
             admittedArgumentBytes = 0;
+
+            if (granted.Count > 0)
+                Later(() => Grant(granted));
         }
     }
 }

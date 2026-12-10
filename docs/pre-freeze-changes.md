@@ -1,7 +1,7 @@
 # Three changes before the freeze
 
 Status: implemented in all four libraries, not committed. esiur-ts produced the fixture (1197
-entries); `tensor-arguments.md` and `tensor-quantized.md` are the design of record.
+entries then, 1200 since `review-follow-ups.md`); `tensor-arguments.md` and `tensor-quantized.md` are the design of record.
 Three things here turned out different in the implementation, and the two design documents have
 them as built: the fixture change is wider than "What changes" of section 2 says
 (`quantizedRejects`, the `wellKnown` definition and the two `QuantizedTensor` entries of

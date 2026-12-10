@@ -624,7 +624,11 @@ public static class DataDeserializer
         // The built-in record keeps a field that does not fit its property as it was sent, so the
         // rules judge what the peer sent (docs/tensor-quantized.md, "Validation").
         if (ReferenceEquals(recordTypeDef, WellKnownTypeDefs.QuantizedTensor))
+        {
+            // The note that makes a receiver walk the value it is in.
+            WellKnownTypeDefs.NoteRecordDecoded();
             return QuantizedTensor.FromFields(results);
+        }
 
         Type recordType = recordTypeDef is LocalTypeDef localTypeDef ? localTypeDef.DefinedType
                   : recordTypeDef is RemoteTypeDef remoteTypeDef ? remoteTypeDef.ProxyType : null;
@@ -743,7 +747,11 @@ public static class DataDeserializer
         }
 
         if (ReferenceEquals(recordTypeDef, WellKnownTypeDefs.QuantizedTensor))
+        {
+            // The note that makes a receiver walk the value it is in.
+            WellKnownTypeDefs.NoteRecordDecoded();
             return QuantizedTensor.FromFields(list);
+        }
 
         if (recordTypeDef.DefinedType != null)
         {

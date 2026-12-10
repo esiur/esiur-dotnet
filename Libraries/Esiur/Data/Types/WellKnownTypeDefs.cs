@@ -92,6 +92,22 @@ public static class WellKnownTypeDefs
     /// <summary>Whether <paramref name="typeDef"/> is one of the built-in well-known definitions.</summary>
     public static bool IsWellKnown(TypeDef? typeDef) => typeDef is WellKnownTypeDef;
 
+    // The note of a decoded well-known record (docs/tensor-quantized.md, "Validation", "A record
+    // inside another value"): the parser counts each one it decodes, and a receiver that reads the
+    // count before and after it decodes a message knows whether the message held one; only then
+    // does it walk the value. Messages decoded at the same time can each see the other's record,
+    // which costs a walk and never misses a record.
+    static long recordsDecoded;
+
+    /// <summary>
+    /// The number of well-known records the parser has decoded so far, in this process. A message
+    /// whose decoding left it unchanged holds none.
+    /// </summary>
+    public static long RecordsDecoded => System.Threading.Interlocked.Read(ref recordsDecoded);
+
+    /// <summary>Notes that the parser decoded a well-known record.</summary>
+    internal static void NoteRecordDecoded() => System.Threading.Interlocked.Increment(ref recordsDecoded);
+
     /// <summary>The definitions of the table.</summary>
     public static IEnumerable<LocalTypeDef> All
     {
