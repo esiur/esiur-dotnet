@@ -10,18 +10,21 @@ public class CallDeadlineClockTests
     [Fact]
     public async Task ADeadline_AnswersOnce_NeverBeforeItsTime_ThenTellsWhoAsked()
     {
-        var answers = new List<(int Milliseconds, double At)>();
+        var answers = new List<(AsyncException Error, double At)>();
         var told = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var arrived = CallDeadline.Now;
-        var deadline = new ServedDeadline(arrived, milliseconds =>
+        var deadline = new ServedDeadline(arrived, error =>
         {
             lock (answers)
-                answers.Add((milliseconds, CallDeadline.Now));
+                answers.Add((error, CallDeadline.Now));
         });
 
         Assert.Null(deadline.TimeLeft);
         Assert.False(deadline.IsSet);
-        deadline.WhenPassed(() => throw new InvalidOperationException("It has no deadline yet."));
+        // Told before it has a deadline too: a cancel ends a call that has none
+        // (docs/call-deadline.md, "Cancel").
+        var early = 0;
+        deadline.WhenPassed(() => Interlocked.Increment(ref early));
 
         deadline.Start(150);
         deadline.WhenPassed(() => throw new InvalidOperationException("One that throws does not stop the others."));
@@ -39,8 +42,11 @@ public class CallDeadlineClockTests
         Assert.Equal(TimeSpan.Zero, deadline.TimeLeft);
 
         var answer = Assert.Single(answers);
-        Assert.Equal(150, answer.Milliseconds);
+        Assert.Equal(ExceptionCode.DeadlineExceeded, answer.Error.Code);
+        Assert.Equal(LeaseErrors.DeadlineExceeded(150), answer.Error.Message);
         Assert.True(answer.At >= arrived + 150);
+        Assert.Equal(1, early);
+        Assert.False(deadline.Cancelled);
 
         // Asked once it has passed: at once.
         var late = false;
@@ -64,7 +70,8 @@ public class CallDeadlineClockTests
         Assert.Equal(0, answers);
 
         // 0 has passed as it arrives.
-        var none = new ServedDeadline(CallDeadline.Now, milliseconds => answers = milliseconds + 100);
+        var none = new ServedDeadline(CallDeadline.Now,
+            error => answers = error.Message == LeaseErrors.DeadlineExceeded(0) ? 100 : -1);
         none.Start(0);
         Assert.True(none.Passed);
         Assert.Equal(100, answers);
@@ -74,12 +81,12 @@ public class CallDeadlineClockTests
     public void LatenessIsJudgedByTheClock_NotByTheTimer()
     {
         // Read off the connection 300 ms ago; whether or not the timer had its turn.
-        var answers = new List<int>();
-        var deadline = new ServedDeadline(CallDeadline.Now - 300, answers.Add);
+        var answers = new List<string>();
+        var deadline = new ServedDeadline(CallDeadline.Now - 300, error => answers.Add(error.Message));
         deadline.Start(250);
 
         Assert.False(deadline.TryEnd());
-        Assert.Equal(new[] { 250 }, answers);
+        Assert.Equal(new[] { LeaseErrors.DeadlineExceeded(250) }, answers);
     }
 
     [Fact]
@@ -153,6 +160,154 @@ public class CallDeadlineClockTests
         Assert.False(deadline.Check());
         Assert.True(deadline.TryEnd());
         Assert.Equal((0, 0), (answers, told));
+    }
+
+    // ---- a cancel (docs/call-deadline.md, "Cancel") ------------------------------------------
+
+    [Fact]
+    public async Task ACancel_EndsTheCallOnce_AndTheDeadlineDoesNotEndItAgain()
+    {
+        var answers = new List<AsyncException>();
+        var done = 0;
+        var told = 0;
+        var served = new ServedDeadline(CallDeadline.Now, error =>
+        {
+            lock (answers)
+                answers.Add(error);
+        }, () => Interlocked.Increment(ref done));
+        served.Start(250);
+        // What is told runs after the answer and after the call is no longer in progress.
+        served.WhenPassed(() =>
+        {
+            lock (answers)
+                Assert.Single(answers);
+            Assert.Equal(1, done);
+            Interlocked.Increment(ref told);
+        });
+
+        Assert.True(served.Cancel());
+        var error = Assert.Single(answers);
+        Assert.Equal(ErrorType.Management, error.Type);
+        Assert.Equal(ExceptionCode.Cancelled, error.Code);
+        Assert.Equal(51, (int)error.Code);
+        Assert.Equal("The call was cancelled.", error.Message);
+        Assert.True(served.Passed && served.Cancelled && served.Check());
+        Assert.Equal((1, 1), (done, told));
+        Assert.False(served.TryEnd());
+        Assert.False(served.Answered());
+        Assert.False(served.SendPart(() => throw new InvalidOperationException("Nothing follows the answer.")));
+
+        await Task.Delay(400);
+        Assert.False(served.Cancel());
+        Assert.Single(answers);
+        Assert.Equal((1, 1), (done, told));
+    }
+
+    [Fact]
+    public void ACallWithoutADeadline_IsCancelledToo()
+    {
+        var answers = new List<ExceptionCode>();
+        var told = 0;
+        var served = new ServedDeadline(CallDeadline.Now, error => answers.Add(error.Code));
+        served.WhenPassed(() => told++);
+
+        Assert.True(served.Cancel());
+        Assert.Equal(new[] { ExceptionCode.Cancelled }, answers);
+        Assert.Equal(1, told);
+        Assert.Null(served.TimeLeft);
+
+        // A deadline read after the cancel sets no timer, and answers nothing.
+        served.Start(0);
+        served.Start(50);
+        Assert.Single(answers);
+        Assert.True(served.Cancelled);
+    }
+
+    [Fact]
+    public void ADeadlineThatIsDueByTheClock_WinsOverACancel_BehindALateTimer()
+    {
+        var answers = new List<ExceptionCode>();
+        var served = new ServedDeadline(CallDeadline.Now, error => answers.Add(error.Code));
+        served.Start(30);
+
+        // The timer is late: it has not had its turn.
+        var timer = (DeadlineTimer)typeof(ServedDeadline)
+            .GetField("timer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(served)!;
+        timer.Stop();
+        Thread.Sleep(60);
+
+        Assert.False(served.Cancel());
+        Assert.Equal(new[] { ExceptionCode.DeadlineExceeded }, answers);
+        Assert.True(served.Passed);
+        Assert.False(served.Cancelled);
+    }
+
+    [Fact]
+    public void ACallThatEndedAnotherWay_IsNotCancelled_AndIsDoneOnce()
+    {
+        var answers = 0;
+        var done = 0;
+        var served = new ServedDeadline(CallDeadline.Now, _ => answers++, () => done++);
+        served.WhenPassed(() => answers++);
+
+        Assert.True(served.TryEnd());
+        Assert.True(served.TryEnd());
+        Assert.Equal(1, done);
+        Assert.False(served.Cancel());
+
+        var answered = new ServedDeadline(CallDeadline.Now, _ => answers++, () => done++);
+        Assert.True(answered.SendPart(() => Assert.True(answered.Answered())));
+        Assert.False(answered.Cancel());
+
+        Assert.Equal((0, 2), (answers, done));
+    }
+
+    [Fact]
+    public void ACancelThatIsRefusedUnderTheLock_DoesNothing()
+    {
+        var answers = 0;
+        var served = new ServedDeadline(CallDeadline.Now, _ => answers++);
+        Assert.False(served.Cancel(() => true));
+        Assert.False(served.Passed);
+        Assert.True(served.Cancel(() => false));
+        Assert.Equal(1, answers);
+    }
+
+    [Fact]
+    public async Task OfAResultACancelAndADeadlineAtOnce_ExactlyOneAnswers()
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            var answers = 0;
+            var served = new ServedDeadline(CallDeadline.Now, _ => Interlocked.Increment(ref answers));
+            served.Start(60_000);
+            var start = new ManualResetEventSlim();
+
+            var tasks = new[]
+            {
+                Task.Run(() =>
+                {
+                    start.Wait();
+                    served.Cancel();
+                }),
+                Task.Run(() =>
+                {
+                    start.Wait();
+                    served.Pass();
+                }),
+                Task.Run(() =>
+                {
+                    start.Wait();
+                    if (served.TryEnd())
+                        Interlocked.Increment(ref answers);
+                }),
+            };
+
+            start.Set();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, answers);
+        }
     }
 
     [Fact]

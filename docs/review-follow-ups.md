@@ -1,8 +1,8 @@
 # The other findings of the review
 
-Status: implemented in all four libraries, except item 2. The owner accepted all seven
-recommendations on 2026-12-10. Items 3, 4, 5 and 7 and the sentence of item 1 are done; item 2
-waits for step 2 of I, as "Order" says. The seven findings of the review of 2026-12-10 that
+Status: implemented in all four libraries. The owner accepted all seven
+recommendations on 2026-12-10. Item 2 was brought forward from step 2 of I at the owner's request
+(`call-deadline.md`, "Cancel"). The seven findings of the review of 2026-12-10 that
 `pre-freeze-changes.md` left out. For each: what is wrong, whether it has to be settled before
 4.0.0, and what is recommended. Looked at again, three of the seven need no change, and only two
 need anything before the freeze.
@@ -87,6 +87,14 @@ it waits, loads or runs. The other three libraries were not read for this.
   its argument leases as giving up does, and sends `TerminateExecution`. The caller does not wait
   for either answer.
 * **A stream** keeps its ending: `Completed` for the stream, as today.
+
+### Status
+
+Implemented in all four libraries: `TerminateExecution` for any call at the node, exception code
+51, and at the caller `EpCallOptions.signal` (TypeScript), `EpCallOptions.CancellationToken`
+(.NET), cancelling the task (Python) and a cancelled `ctx` (Go). `call-deadline.md`, "Cancel",
+describes both sides, lists the decisions the TypeScript port made that this section left open,
+and says where the other ports differ.
 
 ### Before 4.0.0?
 
@@ -226,5 +234,5 @@ caller sends such a request, and it gets an error either way.
 
 ## Order
 
-Before 4.0.0: 5, the two statements of 7 and the reservation of 4. With step 2 of I: 2. At any
-time: 3. Nothing: 1 and 6.
+Before 4.0.0: 5, the two statements of 7 and the reservation of 4. With step 2 of I: 2, which
+esiur-ts has implemented ahead of it. At any time: 3. Nothing: 1 and 6.

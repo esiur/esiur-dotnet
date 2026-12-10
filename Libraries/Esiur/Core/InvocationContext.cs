@@ -33,12 +33,19 @@ namespace Esiur.Core
 
         internal volatile bool Ended;
 
+        /// <summary>
+        /// Whether the <c>Stream</c> reply was sent: from then on <c>TerminateExecution</c> ends
+        /// the stream, and before it cancels the call (docs/call-deadline.md, "Cancel").
+        /// </summary>
+        internal volatile bool StreamStarted;
+
         ServedDeadline _deadline;
 
         /// <summary>
-        /// Gets a token that is cancelled when the caller terminates this execution, and when the
-        /// deadline of the call passes (docs/call-deadline.md): the call is then answered, and the
-        /// result of a function that runs on is dropped.
+        /// Gets a token that is cancelled when the caller terminates this execution or cancels the
+        /// call, and when the deadline of the call passes (docs/call-deadline.md): the call is then
+        /// answered, <c>Cancelled</c> or <c>DeadlineExceeded</c>, and the result of a function that
+        /// runs on is dropped.
         /// </summary>
         public CancellationToken CancellationToken => _cancellation.Token;
 
@@ -48,6 +55,9 @@ namespace Esiur.Core
         /// passes it on as <see cref="EpCallOptions.Deadline"/>.
         /// </summary>
         public TimeSpan? TimeLeft => _deadline?.TimeLeft;
+
+        /// <summary>Whether a cancel of the caller, not the deadline, ended the call.</summary>
+        internal bool Cancelled => _deadline?.Cancelled == true;
 
         /// <summary>
         /// Gets whether a pausable execution is currently halted.

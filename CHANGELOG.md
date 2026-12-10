@@ -158,6 +158,16 @@
   and `EpResource._Invoke` and `_InvokeStream` with options take it; the methods of a generated
   proxy do not. A relay sends on what is left. The fixture gains `callDeadlines` (20 entries, 1166
   in all).
+- **Cancelling a call** (`docs/call-deadline.md`, "Cancel"). `EpCallOptions.CancellationToken`
+  cancels a call, wherever `Deadline` is taken: it fails at once with the new exception code
+  `Cancelled` (51, Management, "The call was cancelled."), its argument leases end as when a
+  caller gives up, and a call that was sent and is not answered is ended at the node with
+  `TerminateExecution`, whose answer is not waited for. A token cancelled already sends nothing. A
+  node now accepts `TerminateExecution` for any call in progress on the connection, not only a
+  stream: it asks the managers for `ActionType.TerminateExecution`, then ends the call as its
+  deadline would, answered `Cancelled` before the request is answered `Completed`; a call still
+  read, delayed, waiting for admission or loading its arguments never runs. A running stream still
+  ends `Completed`. A relay passes a cancel on to the call it sent on.
 - **`InvocationContext`** tells a function of it: `CancellationToken` is cancelled at the deadline
   of a call that is not a stream too, and `TimeLeft` is what is left. After it, `Chunk`, `Progress`
   and `Warning` throw as they do after the end of a stream.

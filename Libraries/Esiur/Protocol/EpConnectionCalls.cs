@@ -44,7 +44,16 @@ public sealed class EpCallOptions
     public TimeSpan? Deadline { get; set; }
 
     /// <summary>
-    /// A relay: a handle of another connection is composed as a forwarding lease and not loaded,
+    /// Cancels the call (docs/call-deadline.md, "Cancel"). When it is cancelled before the call is
+    /// answered, the call fails here at once with Management <c>Cancelled</c>, its argument leases
+    /// end as they do when a caller gives up, and the node is sent a <c>TerminateExecution</c> for
+    /// it if the request was sent, whose answer is not waited for. A token that is already
+    /// cancelled fails the call and sends nothing. A stream that has started is ended this way too.
+    /// </summary>
+    public CancellationToken CancellationToken { get; set; }
+
+    /// <summary>
+    /// A relay:a handle of another connection is composed as a forwarding lease and not loaded,
     /// and the result's handles are kept unloaded (docs/tensor-arguments.md, "Relay").
     /// </summary>
     internal bool Forward { get; set; }
@@ -117,6 +126,9 @@ partial class EpConnection
         internal double DeadlineEndsAt;
 
         internal DeadlineTimer? DeadlineTimer;
+
+        /// <summary>Whether the request was sent: a call cancelled before it sends nothing.</summary>
+        internal volatile bool Sent;
 
         internal void StopDeadline() => DeadlineTimer?.Stop();
     }
@@ -280,6 +292,10 @@ partial class EpConnection
         try
         {
             deadline = CallDeadline.MillisecondsOf(call.Options.Deadline);
+
+            // A call cancelled before it is sent sends nothing (docs/call-deadline.md, "Cancel").
+            if (call.Options.CancellationToken.IsCancellationRequested)
+                throw CallDeadline.Cancelled();
         }
         catch (AsyncException ex)
         {
@@ -349,6 +365,9 @@ partial class EpConnection
         if (deadline != null && !IgnoreDeadlines)
             StartCallDeadline(callbackId, reply, state);
 
+        if (call.Options.CancellationToken.CanBeCanceled)
+            WatchCallToken(callbackId, reply, state, call.Options.CancellationToken);
+
         object?[]? ready;
         AsyncReply<object?[]>? loading;
         try
@@ -404,6 +423,49 @@ partial class EpConnection
 
         reply.Then(_ => state.StopDeadline());
         reply.Error(_ => state.StopDeadline());
+    }
+
+    /// <summary>
+    /// Cancels a call when <paramref name="token"/> is cancelled before it resolves
+    /// (docs/call-deadline.md, "Cancel"): it fails here with <c>Cancelled</c> and is given up, as at
+    /// its deadline, and a call that was sent and is not answered is ended at the node with
+    /// <c>TerminateExecution</c>. Neither answer is waited for: the call's is one to an id that is
+    /// forgotten, and that of the request, <c>NotAllowed</c> from a node that cancels only
+    /// streams, is ignored.
+    /// </summary>
+    void WatchCallToken(uint callbackId, AsyncReply reply, CallState state, CancellationToken token)
+    {
+        var registration = token.Register(() =>
+        {
+            var pending = ReferenceEquals(_requests[callbackId], reply);
+
+            try
+            {
+                reply.TriggerError(CallDeadline.Cancelled());
+            }
+            finally
+            {
+                // A stream that was terminated here has no error to take, and is given up all the same.
+                if (TakeRequest(callbackId, reply))
+                    GiveUpCall(callbackId);
+            }
+
+            if (!pending || !state.Sent || !IsConnected)
+                return;
+
+            try
+            {
+                SendRequest(EpPacketRequest.TerminateExecution, callbackId).Error(_ => { });
+            }
+            catch (Exception ex)
+            {
+                // The connection cannot send: the node is told nothing, as at a close.
+                Global.Log(ex);
+            }
+        });
+
+        reply.Then(_ => registration.Dispose());
+        reply.Error(_ => registration.Dispose());
     }
 
     /// <summary>The call's argument leases end, and its pins with them, on every path that fails it.</summary>
@@ -516,6 +578,7 @@ partial class EpConnection
         if (metrics != null)
             Interlocked.Increment(ref metrics.SentRequests);
 
+        state.Sent = true;
         Send(packet);
     }
 

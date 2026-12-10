@@ -59,5 +59,7 @@ public enum ExceptionCode : ushort
     /// <summary>A leased value could not be read: a read failed, the lease ended, a wrong age, an unknown id.</summary>
     TransferFailed,
     /// <summary>The deadline of a call passed before its reply (docs/call-deadline.md).</summary>
-    DeadlineExceeded
+    DeadlineExceeded,
+    /// <summary>The caller cancelled the call with <c>TerminateExecution</c> (docs/call-deadline.md, "Cancel").</summary>
+    Cancelled
 }

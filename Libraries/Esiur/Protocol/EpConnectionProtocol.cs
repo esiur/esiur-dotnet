@@ -84,6 +84,10 @@ partial class EpConnection
     {
         delay = TimeSpan.Zero;
 
+        // What the managers of a cancel of the call are asked about (docs/call-deadline.md, "Cancel").
+        if (deadline != null && action == ActionType.Execute)
+            deadline.Target = (resource, member);
+
         if (IsRateControlBlocked)
         {
             SendCallError(
@@ -309,6 +313,14 @@ partial class EpConnection
 
     readonly object _invocationsLock = new object();
     readonly Dictionary<uint, InvocationContext> _invocations = new Dictionary<uint, InvocationContext>();
+
+    /// <summary>
+    /// The calls this node serves that are in progress, by callback id: from when the request is
+    /// read until the call is answered, or ended by its deadline or a cancel. What a
+    /// <c>TerminateExecution</c> that names a call that is not a running stream cancels
+    /// (docs/call-deadline.md, "Cancel"). Under <see cref="_invocationsLock"/>.
+    /// </summary>
+    readonly Dictionary<uint, ServedDeadline> _servedCalls = new Dictionary<uint, ServedDeadline>();
 
     volatile int _callbackCounter = 0;
 
@@ -863,6 +875,10 @@ partial class EpConnection
 
     void SendError(ErrorType type, uint callbackId, ushort errorCodeOrWarningLevel, string message = "")
     {
+        // An error answers a call this node serves: it can no longer be cancelled.
+        if (type != ErrorType.Warning)
+            ForgetServedCall(callbackId, null);
+
         if (type == ErrorType.Management)
             SendReply(EpPacketReply.PermissionError, callbackId, errorCodeOrWarningLevel, message);
         else if (type == ErrorType.Exception)
@@ -2365,12 +2381,11 @@ partial class EpConnection
         reading.Then(call =>
         {
             if (call.Deadline is int milliseconds && !IgnoreDeadlines)
-            {
                 deadline.Start(milliseconds);
 
-                if (deadline.Passed)
-                    return;
-            }
+            // Answered at its deadline, or cancelled while it was read (docs/call-deadline.md, "Cancel").
+            if (deadline.Passed)
+                return;
 
             try
             {
@@ -2386,15 +2401,16 @@ partial class EpConnection
 
     /// <summary>
     /// The deadline of a call being read off the connection, whose clock runs from now on. A call
-    /// whose connection closed first is not answered at it.
+    /// whose connection closed first is not answered at it. The call is in progress, and can be
+    /// cancelled, until it is answered or ends (docs/call-deadline.md, "Cancel").
     /// </summary>
     ServedDeadline ArrivedCall(uint callback, object session)
-        => new ServedDeadline(_receivedAt, milliseconds =>
+    {
+        ServedDeadline deadline = null;
+        deadline = new ServedDeadline(_receivedAt, error =>
         {
             if (!LeaseTables.IsSession(session))
                 return;
-
-            var error = CallDeadline.Exceeded(milliseconds);
 
             try
             {
@@ -2404,7 +2420,31 @@ partial class EpConnection
             {
                 // The connection is gone, and the request with it.
             }
-        });
+        }, () => ForgetServedCall(callback, deadline));
+
+        lock (_invocationsLock)
+            _servedCalls[callback] = deadline;
+
+        return deadline;
+    }
+
+    /// <summary>
+    /// The call <paramref name="callback"/> is no longer in progress; when <paramref name="expected"/>
+    /// is given, only if it is still that call.
+    /// </summary>
+    void ForgetServedCall(uint callback, ServedDeadline expected)
+    {
+        lock (_invocationsLock)
+            if (_servedCalls.TryGetValue(callback, out var served)
+                && (expected == null || ReferenceEquals(served, expected)))
+                _servedCalls.Remove(callback);
+    }
+
+    ServedDeadline GetServedCall(uint callback)
+    {
+        lock (_invocationsLock)
+            return _servedCalls.TryGetValue(callback, out var served) ? served : null;
+    }
 
     /// <summary>
     /// Reads the <c>Arguments</c> of a call, in either form, with a <see cref="LeaseRef"/> where a
@@ -2614,6 +2654,7 @@ partial class EpConnection
                                     Forward = true,
                                     CountAgainst = this,
                                     Deadline = timeLeft,
+                                    CancellationToken = RelayCancel(deadline),
                                 });
                             }
                             catch (Exception ex)
@@ -2651,6 +2692,22 @@ partial class EpConnection
                 SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.ParseError, summary.Item2);
             });
         });
+    }
+
+    /// <summary>
+    /// What cancels the call a relay sends on: a cancel of the call it serves, and nothing else. At
+    /// its deadline the next node has a deadline of its own, and the end of a stream is not a cancel
+    /// (docs/call-deadline.md, "Cancel").
+    /// </summary>
+    static System.Threading.CancellationToken RelayCancel(ServedDeadline deadline)
+    {
+        var cancel = new System.Threading.CancellationTokenSource();
+        deadline.WhenPassed(() =>
+        {
+            if (deadline.Cancelled)
+                cancel.Cancel();
+        });
+        return cancel.Token;
     }
 
     void InvokeDynamicFunction(
@@ -3110,19 +3167,19 @@ partial class EpConnection
             if (ft.StreamMode == StreamMode.Pull && context.SetAsyncEnumerable(rt))
             {
                 RegisterInvocation(callback, context, served.Deadline);
-                served.Deadline.SendPart(() => SendReply(EpPacketReply.Stream, callback));
+                served.Deadline.SendPart(() => StartStream(callback, context));
             }
             else if (ft.StreamMode == StreamMode.Push && rt is System.Collections.IEnumerable enumerable)
             {
                 context.SetEnumerable(enumerable);
                 RegisterInvocation(callback, context, served.Deadline);
-                served.Deadline.SendPart(() => SendReply(EpPacketReply.Stream, callback));
+                served.Deadline.SendPart(() => StartStream(callback, context));
                 PumpEnumerable(callback, context);
             }
             else if (ft.StreamMode == StreamMode.Push && rt is AsyncReply streamSource)
             {
                 RegisterInvocation(callback, context, served.Deadline);
-                served.Deadline.SendPart(() => SendReply(EpPacketReply.Stream, callback));
+                served.Deadline.SendPart(() => StartStream(callback, context));
 
                 streamSource.Then(_ => CompleteInvocation(callback, context))
                     .Error(ex => FailInvocation(callback, context, ex))
@@ -3239,6 +3296,17 @@ partial class EpConnection
         });
     }
 
+    /// <summary>
+    /// Sends the <c>Stream</c> reply, within <see cref="ServedDeadline.SendPart"/>: from here on
+    /// <c>TerminateExecution</c> ends the stream <c>Completed</c>, and before it cancels the call
+    /// (docs/call-deadline.md, "Cancel").
+    /// </summary>
+    void StartStream(uint callback, InvocationContext context)
+    {
+        SendReply(EpPacketReply.Stream, callback);
+        context.StreamStarted = true;
+    }
+
     static async Task TerminateQuietly(InvocationContext context)
     {
         try
@@ -3265,6 +3333,10 @@ partial class EpConnection
         {
             contexts = _invocations.Values.ToArray();
             _invocations.Clear();
+
+            // The calls of the closed session go on as they did (docs/call-deadline.md, "A closed
+            // connection"); a TerminateExecution of the next session does not reach them.
+            _servedCalls.Clear();
         }
 
         foreach (var context in contexts)
@@ -3438,21 +3510,34 @@ partial class EpConnection
         });
     }
 
+    /// <summary>
+    /// TerminateExecution: stops a stream and releases its source, or cancels any other call in
+    /// progress (docs/call-deadline.md, "Cancel"). A running stream ends <c>Completed</c>, as it
+    /// always has. Any other call, and a call of a stream function that has not sent its
+    /// <c>Stream</c> reply, ends as at its deadline, answered <c>Cancelled</c>; then the request
+    /// itself is answered <c>Completed</c>. A call that is not in progress, or that ended while the
+    /// managers judged the request, is answered <c>NotAllowed</c>.
+    /// </summary>
     void EpRequestTerminateExecution(uint callback, PlainTdu tdu)
     {
         var executionCallback = ParseExecutionCallback(tdu);
 
         var activeContext = GetInvocation(executionCallback);
-        if (activeContext == null)
+        var served = GetServedCall(executionCallback);
+        if (activeContext == null && served == null)
         {
             SendError(ErrorType.Management, callback, (ushort)ExceptionCode.NotAllowed,
                 "The target execution is not active.");
             return;
         }
 
+        var (resource, member) = activeContext != null
+            ? (activeContext.Resource, activeContext.Function)
+            : served.Target;
+
         if (!TryApplyManagers(
-                activeContext.Function,
-                activeContext.Resource,
+                member,
+                resource,
                 ActionType.TerminateExecution,
                 callback,
                 ErrorType.Management,
@@ -3460,7 +3545,30 @@ partial class EpConnection
                 out _))
             return;
 
-        if (!TakeInvocation(executionCallback, activeContext, out var context))
+        bool StreamStarted() => GetInvocation(executionCallback)?.StreamStarted == true;
+
+        // What the request names now: the call may have started its stream, or ended, meanwhile.
+        if (!StreamStarted())
+        {
+            // Answers the call Cancelled, stops its argument reads and tells its function; false
+            // for a call that was answered meanwhile, or whose stream has started.
+            served = GetServedCall(executionCallback);
+            if (served != null && served.Cancel(StreamStarted))
+            {
+                SendReply(EpPacketReply.Completed, callback);
+                return;
+            }
+
+            if (!StreamStarted())
+            {
+                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.NotAllowed,
+                    "The target execution is not active.");
+                return;
+            }
+        }
+
+        // A stream that ended meanwhile has sent its ending reply.
+        if (!TakeInvocation(executionCallback, null, out var context))
         {
             SendError(ErrorType.Management, callback, (ushort)ExceptionCode.NotAllowed,
                 "The target execution is not active.");

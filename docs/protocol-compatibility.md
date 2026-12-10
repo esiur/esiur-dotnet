@@ -107,6 +107,14 @@ The leases of `tensor-arguments.md` put these items in the baseline:
   it.
 - **Exception code** 50 `DeadlineExceeded`, a Management error.
 
+The cancel of `call-deadline.md` ("Cancel", item 2 of `review-follow-ups.md`) adds no request and
+needs no feature number:
+
+- **`TerminateExecution` (0x1D)** is accepted for any call in progress, not only a stream. A call
+  that is not a running stream is answered `Cancelled` and the request `Completed`. A node that
+  cancels only streams answers `NotAllowed`, which the caller ignores.
+- **Exception code** 51 `Cancelled`, a Management error ("The call was cancelled.").
+
 ## What a peer does with what it does not know
 
 | Received | Rule |
@@ -204,6 +212,7 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Leased arguments and results, `GetLeaseRegion`, `LeaseEnded` (baseline) | yes | yes | yes | yes |
 | Ragged tensors (TRU `0x4A`), ragged heads and leases, regions of the values tensor (baseline) | yes | yes | yes | yes |
 | Call deadlines: sends `Deadline` and ends a call at it (baseline) | yes | yes | yes | yes |
+| Cancels any call with `TerminateExecution`, code 51 `Cancelled` | yes | yes | yes | yes |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
 | Sends `KeepAlive` | no (timer not started) | no | no | no |
