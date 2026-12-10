@@ -731,7 +731,8 @@ public class TensorLeaseIntegrationTests
 
         // So does a call in progress that names it as a return to owner.
         var done = pair.ServerLeases.NameInCall(new[] { id });
-        Assert.Same(tensor, pair.ServerLeases.ResolveReturned(id));
+        // The lease serves the copy made when it was registered (`LeaseCopies` `Results`).
+        Assert.Equal(tensor.ToArray(), Floats(pair.ServerLeases.ResolveReturned(id)!));
         await Task.Delay(250);
         Assert.True(pair.ServerLeases.OwnsLease(id));
 
@@ -784,15 +785,75 @@ public class TensorLeaseIntegrationTests
     }
 
     [Fact]
-    public async Task OwnerBounds_CopyATensorWhenItIsLeased_WithLeaseCopies()
+    public async Task OwnerBounds_CopyAResultLeaseWhenItIsRegistered_UnlessLeaseCopiesIsNone()
     {
         await using var pair = await StartPair();
-        pair.Server.LeaseCopies = true;
+        Assert.Equal(LeaseCopies.Results, pair.Server.LeaseCopies);
+
+        // The default: a lease is a snapshot of the tensor as it was when it was registered.
         var tensor = Counting(2, 3);
         var id = pair.ServerLeases.RegisterOwnedLease(tensor, LeaseOwnership.Result);
 
         tensor.Span.Fill(-1);
         Assert.Equal(new float[] { 0, 1, 2, 3, 4, 5 }, Floats(RegionOf(await Await(ReadRaw(pair, id, new[] { 0, 0 }, new[] { 2, 3 })))));
+
+        // A node that gets its own lease back is given the copy, which is what the lease serves.
+        var returned = Assert.IsType<Tensor<float>>(pair.ServerLeases.ResolveReturned(id));
+        Assert.NotSame(tensor, returned);
+        Assert.Equal(new float[] { 0, 1, 2, 3, 4, 5 }, returned.ToArray());
+
+        // The copy counts as the reference did.
+        Assert.Equal(24, pair.ServerLeases.OwnedResultBytes);
+
+        // None is the operator's statement that nothing changes a returned tensor: by reference.
+        pair.Server.LeaseCopies = LeaseCopies.None;
+        var kept = Counting(2, 3);
+        var byReference = pair.ServerLeases.RegisterOwnedLease(kept, LeaseOwnership.Result);
+        Assert.Same(kept, pair.ServerLeases.ResolveReturned(byReference));
+
+        kept.Span.Fill(-1);
+        Assert.Equal(new float[] { -1, -1, -1, -1, -1, -1 },
+            Floats(RegionOf(await Await(ReadRaw(pair, byReference, new[] { 0, 0 }, new[] { 2, 3 })))));
+    }
+
+    [Fact]
+    public async Task OwnerBounds_CopyAnArgumentLeaseOnlyWhenLeaseCopiesIsAll_AndARaggedValueWhole()
+    {
+        await using var pair = await StartPair();
+        var leases = pair.ServerLeases;
+
+        // Whether the lease of a tensor serves that tensor itself.
+        bool ByReference(Tensor tensor, LeaseOwnership ownership)
+        {
+            var id = leases.RegisterOwnedLease(tensor, ownership);
+            var served = ReferenceEquals(tensor, Assert.Single(leases.OwnedTensors));
+            leases.EndOwnedLeases(new[] { id });
+            return served;
+        }
+
+        var call = LeaseOwnership.OfCall(new object());
+
+        Assert.True(ByReference(Counting(2, 3), call));
+        Assert.False(ByReference(Counting(2, 3), LeaseOwnership.Result));
+
+        pair.Server.LeaseCopies = LeaseCopies.All;
+        Assert.False(ByReference(Counting(2, 3), call));
+        Assert.False(ByReference(Counting(2, 3), LeaseOwnership.Result));
+
+        pair.Server.LeaseCopies = LeaseCopies.None;
+        Assert.True(ByReference(Counting(2, 3), call));
+        Assert.True(ByReference(Counting(2, 3), LeaseOwnership.Result));
+
+        // A ragged result is copied whole, offsets and elements; a ragged argument is not.
+        pair.Server.LeaseCopies = LeaseCopies.Results;
+        var ragged = RaggedTensor<float>.FromRows(new float[] { 1 }, new float[] { 2, 3 });
+        var raggedResult = leases.RegisterOwnedLease(ragged, LeaseOwnership.Result);
+        Assert.NotSame(ragged.Values, Assert.Single(leases.OwnedTensors));
+        Assert.NotSame(ragged, leases.ResolveReturned(raggedResult));
+        leases.EndOwnedLeases(new[] { raggedResult });
+
+        leases.RegisterOwnedLease(ragged, call);
+        Assert.Same(ragged.Values, Assert.Single(leases.OwnedTensors));
     }
 
     [Fact]
@@ -1178,7 +1239,7 @@ public class TensorLeaseIntegrationTests
         Assert.Equal(1024, connection.MaximumLeases);
         Assert.Equal(TimeSpan.FromSeconds(60), connection.LeaseIdleTimeout);
         Assert.Equal(64, connection.MaximumPendingLeaseReads);
-        Assert.False(connection.LeaseCopies);
+        Assert.Equal(LeaseCopies.Results, connection.LeaseCopies);
         Assert.Equal(4, connection.LeaseReadWindow);
         Assert.Equal(TimeSpan.FromSeconds(30), connection.LeaseStallTimeout);
         Assert.Equal(0, connection.InlineTensorLimit);
@@ -1191,14 +1252,14 @@ public class TensorLeaseIntegrationTests
             LeaseIdleTimeout = TimeSpan.FromMilliseconds(5),
             LeaseStallTimeout = TimeSpan.FromMilliseconds(7),
             LeaseReadWindow = 2,
-            LeaseCopies = true,
+            LeaseCopies = LeaseCopies.All,
         });
         Assert.Equal(1000, connection.InlineTensorLimit);
         Assert.Equal(3, connection.MaximumLeases);
         Assert.Equal(TimeSpan.FromMilliseconds(5), connection.LeaseIdleTimeout);
         Assert.Equal(TimeSpan.FromMilliseconds(7), connection.LeaseStallTimeout);
         Assert.Equal(2, connection.LeaseReadWindow);
-        Assert.True(connection.LeaseCopies);
+        Assert.Equal(LeaseCopies.All, connection.LeaseCopies);
         Assert.Equal(64, connection.MaximumPendingLeaseReads); // left as it was
 
         // A server's value is the default of the connections it accepts, which may set their own.

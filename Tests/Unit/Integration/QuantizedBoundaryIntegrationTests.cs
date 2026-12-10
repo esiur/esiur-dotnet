@@ -93,10 +93,9 @@ public static class QuantizedLive
 
         return new QuantizedTensor
         {
-            Axis = value.Axis,
-            BlockSize = value.BlockSize,
+            Blocks = value.Blocks,
             Packing = value.Packing,
-            Scale = new Tensor<float>(value.Scale!.ToArray().Select(x => x * 2).ToArray(), value.Scale.Shape.ToArray()),
+            Scale = new Tensor<float>(((Tensor<float>)value.Scale!).ToArray().Select(x => x * 2).ToArray(), value.Scale.Shape.ToArray()),
             Values = values,
             Width = value.Width,
             ZeroPoint = value.ZeroPoint,
@@ -225,7 +224,7 @@ public class QuantizedBoundaryIntegrationTests
 
     static QuantizedTensor PerChannel(int rows = 2, int columns = 3) => new()
     {
-        Axis = 0,
+        Blocks = QuantizedTensor.PerAxis(2, 0),
         Scale = new Tensor<float>(Enumerable.Range(0, rows).Select(i => 0.5f / (i + 1)).ToArray(), rows),
         Values = new Tensor<sbyte>(Enumerable.Range(0, rows * columns).Select(i => (sbyte)(i % 251 - 125)).ToArray(), rows, columns),
     };
@@ -236,8 +235,7 @@ public class QuantizedBoundaryIntegrationTests
     static void AssertSame(QuantizedTensor expected, object? actual)
     {
         var record = Assert.IsType<QuantizedTensor>(actual);
-        Assert.Equal(expected.Axis, record.Axis);
-        Assert.Equal(expected.BlockSize, record.BlockSize);
+        Assert.Equal(expected.Blocks, record.Blocks);
         Assert.Equal(expected.Packing, record.Packing);
         Assert.Equal(expected.Width, record.Width);
         Assert.Equal(Bytes(expected.Scale), Bytes(record.Scale));
@@ -565,7 +563,7 @@ public class QuantizedBoundaryIntegrationTests
         var leased = Assert.IsType<LeasedRecord>(((object[])call.Arguments)[0]);
         Assert.Same(WellKnownTypeDefs.QuantizedTensor, leased.TypeDef);
         Assert.IsType<LeaseRef>(leased["Values"]);
-        Assert.Equal(new int?[] { 4 }, call.Leases.Select(lease => lease.Member).ToArray());
+        Assert.Equal(new int?[] { 3 }, call.Leases.Select(lease => lease.Member).ToArray());
 
         // The node bound the whole record, and the caller got the whole record back (position 8).
         AssertSame(record, q.Node.Received);
@@ -595,7 +593,7 @@ public class QuantizedBoundaryIntegrationTests
 
     // A record whose Values is Float32: refused by rule 1 from the head alone.
     static LeasedRecord Refused(uint lease, TensorHead head) => new(WellKnownTypeDefs.QuantizedTensor,
-        null, 0u, (byte)0, new Tensor<float>(new[] { 1f }, Array.Empty<int>()), new LeaseRef(lease, head), 0u, null);
+        null, (byte)0, new Tensor<float>(new[] { 1f }, Array.Empty<int>()), new LeaseRef(lease, head), 0u, null);
 
     const string Rule1 = "QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32.";
 
@@ -775,7 +773,7 @@ public class QuantizedBoundaryIntegrationTests
 
     [Theory]
     [MemberData(nameof(FieldRecords))]
-    public async Task AnIntegerFieldOfAnotherType_IsJudgedByValueAtTheNode_DirectlyAndThroughARelay(string name)
+    public async Task AnIntegerField_IsJudgedByTheTypeItWasSentAs_AtTheNode_DirectlyAndThroughARelay(string name)
     {
         var entry = Fixture.GetProperty("quantizedFields").EnumerateArray().Single(x => x.GetProperty("name").GetString() == name);
         var message = entry.GetProperty("message").ValueKind == JsonValueKind.String
@@ -788,8 +786,8 @@ public class QuantizedBoundaryIntegrationTests
 
         if (message == null)
         {
-            // Accepted: the node takes the record with its fields read by value, as it would with
-            // the declared types, and answers with it.
+            // Accepted: the field came as an integer type, so the node takes the record with it
+            // read by value, as it would with the declared type, and answers with it.
             var echoed = Assert.IsType<QuantizedTensor>(await Await(q.Client.SendRequest(EpPacketRequest.InvokeFunction,
                 q.Remote.ResourceInstanceId, q.Function("Take"), new object[] { record }, null!)));
             Assert.Null(QuantizedTensor.DescribeInvalid(echoed));
@@ -883,7 +881,7 @@ public class QuantizedBoundaryIntegrationTests
         };
         var e5m2 = new QuantizedTensor
         {
-            Axis = 1,
+            Blocks = QuantizedTensor.PerAxis(2, 1),
             Scale = new Tensor<float>(new[] { 0.5f, 3f, 1e-3f, 7f, 0.125f }, 5),
             Values = new Tensor<Float8E5M2>(new byte[] { 0x3C, 0x7E, 0x80, 0x7B, 0x01 }.Select(Float8E5M2.FromBits).ToArray(), 1, 5),
         };
@@ -891,14 +889,14 @@ public class QuantizedBoundaryIntegrationTests
         var first = Assert.IsType<QuantizedTensor>(await Await(q.Remote._Invoke(q.Function("NegateAndDouble"), new object[] { e4m3 })));
         Assert.Equal(new byte[] { 0xB8, 0xFF, 0x00, 0xFE, 0x81 },
             Assert.IsType<Tensor<Float8E4M3>>(first.Values).ToArray().Select(x => x.Bits).ToArray());
-        Assert.Equal(new[] { 0.5f }, first.Scale!.ToArray());
-        Assert.Null(first.Axis);
+        Assert.Equal(new[] { 0.5f }, Assert.IsType<Tensor<float>>(first.Scale).ToArray());
+        Assert.Null(first.Blocks);
 
         var second = Assert.IsType<QuantizedTensor>(await Await(q.Remote._Invoke(q.Function("NegateAndDouble"), new object[] { e5m2 })));
         Assert.Equal(new byte[] { 0xBC, 0xFE, 0x00, 0xFB, 0x81 },
             Assert.IsType<Tensor<Float8E5M2>>(second.Values).ToArray().Select(x => x.Bits).ToArray());
-        Assert.Equal(new[] { 1f, 6f, 2e-3f, 14f, 0.25f }, second.Scale!.ToArray());
-        Assert.Equal((byte?)1, second.Axis);
+        Assert.Equal(new[] { 1f, 6f, 2e-3f, 14f, 0.25f }, Assert.IsType<Tensor<float>>(second.Scale).ToArray());
+        Assert.Equal(new uint[] { 0, 1 }, second.Blocks);
     }
 
     [Fact]
@@ -908,7 +906,7 @@ public class QuantizedBoundaryIntegrationTests
 
         q.Node.Small = new Tensor<Float8E4M3>(new byte[] { 0x38, 0xC0, 0x7E, 0x7F }.Select(Float8E4M3.FromBits).ToArray(), 4);
         q.Node.Wide = new Tensor<Float8E5M2>(new byte[] { 0x3C, 0xC0, 0x7B, 0x7C, 0x7E }.Select(Float8E5M2.FromBits).ToArray(), 5);
-        var record = Read("882b4601ffffffffffffff0008000800880749" + "0a000000803e880f491a020200000002000000" + "38c0307e080000");
+        var record = Read("88294601ffffffffffffff000800880749" + "0a000000803e880f491a020200000002000000" + "38c0307e080000");
         q.Node.Weights = record;
 
         await TensorCallIntegrationTests.WaitUntil(() => q.Value("Small") is Tensor<Float8E4M3>

@@ -510,6 +510,11 @@ public static class DataDeserializer
         var length = tdu.PayloadLength;
         var ends = offset + (uint)length;
 
+        // Where each field of the built-in record is, when it is written with its own type: its
+        // integer fields are judged by the type they were sent as (QuantizedTensor.NoteField).
+        var places = ReferenceEquals(recordTypeDef, WellKnownTypeDefs.QuantizedTensor)
+            ? new (uint Offset, ulong Length)?[recordTypeDef.Properties.Length]
+            : null;
 
         for (var i = 0; i < recordTypeDef.Properties.Length; i++)
         {
@@ -518,6 +523,9 @@ public static class DataDeserializer
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
 
+            if (places != null && current.Identifier != TduIdentifier.TypeContinuation
+                && current.Identifier != TduIdentifier.TypeOfTarget)
+                places[i] = (offset, current.TotalLength);
 
             if (current.Identifier == TduIdentifier.TypeContinuation)
             {
@@ -555,6 +563,11 @@ public static class DataDeserializer
         list.Seal();
 
         var results = await list;
+
+        if (places != null)
+            for (var i = 0; i < results.Length; i++)
+                if (places[i] is { } place)
+                    results[i] = QuantizedTensor.NoteField(i, results[i], tdu.Data, place.Offset, place.Length);
 
         return CreateRecord(recordTypeDef, results);
 
@@ -678,6 +691,9 @@ public static class DataDeserializer
         var length = tdu.PayloadLength;
         var ends = offset + (uint)length;
 
+        // The integer fields of the built-in record are judged by the type they were sent as
+        // (QuantizedTensor.NoteField).
+        var quantized = ReferenceEquals(recordTypeDef, WellKnownTypeDefs.QuantizedTensor);
 
         for (var i = 0; i < recordTypeDef.Properties.Length; i++)
         {
@@ -686,6 +702,9 @@ public static class DataDeserializer
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
 
+            // Written with its own type, not that of the field before it or of the declaration.
+            var ownType = current.Identifier != TduIdentifier.TypeContinuation
+                && current.Identifier != TduIdentifier.TypeOfTarget;
 
             if (current.Identifier == TduIdentifier.TypeContinuation)
             {
@@ -706,6 +725,9 @@ public static class DataDeserializer
             }
 
             var reply = Codec.ParseSync(current, warehouse);
+
+            if (quantized && ownType)
+                reply = QuantizedTensor.NoteField(i, reply, tdu.Data, offset, current.TotalLength);
 
             list.Add(reply);
 

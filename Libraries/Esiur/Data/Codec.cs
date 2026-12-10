@@ -644,6 +644,16 @@ public static class Codec
         {
             return Leases.ComposeComposite(leasedComposite, warehouse, connection);
         }
+        else if (valueOrSource is WireField wireField)
+        {
+            // A field of a built-in record kept as a peer sent it: the bytes it arrived in.
+            return new Tdu
+            {
+                Identifier = (TduIdentifier)wireField.Bytes[0],
+                Class = (TduClass)(wireField.Bytes[0] >> 6),
+                Composed = wireField.Bytes,
+            };
+        }
         else if (Tensor.IsRectangularArrayType(type))
         {
             // T[,] and T[,,] travel as tensors. The elements are copied once on the way; a

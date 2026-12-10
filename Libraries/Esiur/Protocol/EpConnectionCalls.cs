@@ -886,7 +886,10 @@ partial class EpConnection
             object?[] fields;
             try
             {
-                fields = typeDef.Properties
+                // A built-in record that holds its fields as a peer sent them keeps them when a
+                // field of it is leased, as the composer keeps them when none is.
+                fields = (record as QuantizedTensor)?.WireFields?.ToArray()
+                    ?? typeDef.Properties
                     .Select(property => record is Record dynamicRecord
                         ? dynamicRecord[property.Name]
                         : property.PropertyInfo?.GetValue(record, null))

@@ -185,7 +185,7 @@ esiur-python.
 ## C. Ragged tensors (wire if the design chooses a TRU, medium)
 
 **Status: implemented** in all four libraries; the design is `tensor-ragged.md` (TRU `0x4A`, the
-ragged tensor form decision 1 chose; the fixture has 1166 entries with the sections added since).
+ragged tensor form decision 1 chose; the fixture has 1197 entries with the sections added and changed since).
 
 **Why.** A batch of token sequences has rows of different length. Today a caller pads or sends rows
 one by one.

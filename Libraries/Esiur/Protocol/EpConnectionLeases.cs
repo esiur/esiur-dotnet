@@ -70,10 +70,11 @@ partial class EpConnection
     public int MaximumPendingLeaseReads { get; set; } = 64;
 
     /// <summary>
-    /// Owner: copy a tensor when it is leased. Without it (the default) a leased tensor is served
-    /// by reference and must not change while it is leased.
+    /// Owner: which leases are copied when they are registered, so that a lease is a snapshot
+    /// (docs/tensor-arguments.md, "Owner: serving a lease"). <see cref="Protocol.LeaseCopies.Results"/>
+    /// (the default) copies a result lease and serves an argument lease by reference.
     /// </summary>
-    public bool LeaseCopies { get; set; }
+    public LeaseCopies LeaseCopies { get; set; } = LeaseCopies.Results;
 
     /// <summary>
     /// Holder: lease reads outstanding on this connection, shared by every load and handle read.
@@ -272,6 +273,31 @@ internal sealed class LeaseSession
         get => ended;
         set => ended = value;
     }
+}
+
+/// <summary>
+/// Which leases an owner copies when it registers them (<see cref="EpConnection.LeaseCopies"/>;
+/// docs/tensor-arguments.md, "Owner: serving a lease"). A lease is a snapshot: every read of it
+/// gives the bytes the tensor had when the lease was registered. The owner keeps that by copying,
+/// or by not changing the tensor.
+/// </summary>
+public enum LeaseCopies
+{
+    /// <summary>
+    /// Every lease serves the tensor by reference. A statement by the operator: no function of
+    /// this node returns a tensor that anything else can change. Where that is false, reads are
+    /// torn and nothing detects it.
+    /// </summary>
+    None = 0,
+
+    /// <summary>
+    /// The default: a result lease is copied when it is registered; an argument lease serves the
+    /// caller's own tensor by reference, and ends with the call.
+    /// </summary>
+    Results = 1,
+
+    /// <summary>Argument leases are copied too.</summary>
+    All = 2,
 }
 
 /// <summary>
@@ -650,6 +676,12 @@ internal sealed class ConnectionLeases
         get { using (Lock()) return owned.Count; }
     }
 
+    /// <summary>The tensors this side serves the leases it owns from, in the order of their ids. For tests.</summary>
+    internal Tensor?[] OwnedTensors
+    {
+        get { using (Lock()) return owned.OrderBy(entry => entry.Key).Select(entry => entry.Value.Tensor).ToArray(); }
+    }
+
     /// <summary>Leases this side holds and has neither released nor seen end.</summary>
     internal int HeldCount
     {
@@ -733,8 +765,9 @@ internal sealed class ConnectionLeases
     /// <summary>
     /// Registers leases this side owns, before the message naming them is queued, since a read can
     /// arrive as soon as the head has (docs/tensor-arguments.md, "Sender: head or inline"). A
-    /// source is a <see cref="Tensor"/>, kept by reference unless <c>LeaseCopies</c> is set; a
-    /// rectangular array of an element type, converted once; or a <see cref="TensorLease"/> this
+    /// source is a <see cref="Tensor"/>, copied or kept by reference as <c>LeaseCopies</c> says
+    /// for a result or an argument lease; a rectangular array of an element type, converted once
+    /// and not copied again; or a <see cref="TensorLease"/> this
     /// side holds on another connection (a relay's forwarding lease). Either all are registered or
     /// none.
     /// </summary>
@@ -848,8 +881,12 @@ internal sealed class ConnectionLeases
             {
                 // A copy is made once, when the lease is created (docs/tensor-arguments.md,
                 // "LeaseCopies"), and every copy before any table changes: one that fails leaves
-                // nothing registered.
-                if (connection.LeaseCopies)
+                // nothing registered. A result lease (one no call owns) is copied unless the
+                // setting is None, an argument lease only when it is All. A rectangular array
+                // was converted above, and that conversion is its copy: `sources[i]` is then no
+                // tensor, and it is not copied twice. A forwarding lease holds no elements.
+                var copies = connection.LeaseCopies;
+                if (copies == LeaseCopies.All || (copies == LeaseCopies.Results && idle))
                     for (var i = 0; i < count; i++)
                         if (sources[i] is Tensor tensor)
                             tensors[i] = tensor.CopyRegion(new int[tensor.Rank], tensor.ShapeArray);

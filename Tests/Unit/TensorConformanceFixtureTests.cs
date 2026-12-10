@@ -1230,6 +1230,10 @@ public partial class TensorConformanceFixtureTests
         if (value.TryGetProperty("uint32", out var uint32))
             return uint32.GetUInt32();
 
+        // `Blocks` of a QuantizedTensor: a TypedList<UInt32>.
+        if (value.TryGetProperty("uint32List", out var uint32List))
+            return uint32List.EnumerateArray().Select(x => x.GetUInt32()).ToArray();
+
         return JournalValue(value);
     }
 
@@ -1280,6 +1284,12 @@ public partial class TensorConformanceFixtureTests
             var values = Assert.IsAssignableFrom<System.Collections.IEnumerable>(actual);
             Assert.Equal(int32List.EnumerateArray().Select(x => x.GetInt32()).ToArray(),
                 values.Cast<object>().Select(x => Convert.ToInt32(x, System.Globalization.CultureInfo.InvariantCulture)).ToArray());
+        }
+        else if (expected.TryGetProperty("uint32List", out var uint32List))
+        {
+            var values = Assert.IsAssignableFrom<System.Collections.IEnumerable>(actual);
+            Assert.Equal(uint32List.EnumerateArray().Select(x => x.GetUInt32()).ToArray(),
+                values.Cast<object>().Select(x => Convert.ToUInt32(x, System.Globalization.CultureInfo.InvariantCulture)).ToArray());
         }
         else if (expected.TryGetProperty("null", out _))
         {

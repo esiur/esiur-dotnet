@@ -1083,6 +1083,13 @@ public static class DataSerializer
     /// </summary>
     internal static void AddMember(TduBuffer rt, in Tdu tdu, object value, Tru declared, Warehouse warehouse)
     {
+        // A field kept as a peer sent it is its own bytes, whatever the declaration says.
+        if (value is WireField)
+        {
+            rt.Add(tdu);
+            return;
+        }
+
         var tru = tdu.Head ? null : Tru.FromType(value?.GetType(), warehouse);
 
         // A head is written in full, even where the declared member fixes every size.
