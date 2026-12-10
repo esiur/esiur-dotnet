@@ -61,5 +61,7 @@ public enum ExceptionCode : ushort
     /// <summary>The deadline of a call passed before its reply (docs/call-deadline.md).</summary>
     DeadlineExceeded,
     /// <summary>The caller cancelled the call with <c>TerminateExecution</c> (docs/call-deadline.md, "Cancel").</summary>
-    Cancelled
+    Cancelled,
+    /// <summary>The node is too busy to take the call; try again, or elsewhere (docs/serving.md).</summary>
+    Busy
 }

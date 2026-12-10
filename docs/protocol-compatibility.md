@@ -115,6 +115,13 @@ needs no feature number:
   cancels only streams answers `NotAllowed`, which the caller ignores.
 - **Exception code** 51 `Cancelled`, a Management error ("The call was cancelled.").
 
+The serving library (`serving.md`) changes no request either:
+
+- **Exception code** 52 `Busy`, an Execution error: the node's queue is full, or it is stopping.
+  Try again, or elsewhere.
+- **An `AsyncException` a function raises** is answered by a .NET or Python node as an Execution
+  error with its own code and its message alone.
+
 ## What a peer does with what it does not know
 
 | Received | Rule |
@@ -213,6 +220,8 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Ragged tensors (TRU `0x4A`), ragged heads and leases, regions of the values tensor (baseline) | yes | yes | yes | yes |
 | Call deadlines: sends `Deadline` and ends a call at it (baseline) | yes | yes | yes | yes |
 | Cancels any call with `TerminateExecution`, code 51 `Cancelled` | yes | yes | yes | yes |
+| Knows code 52 `Busy` | yes | yes | yes | yes |
+| Serves batched functions (`serving.md`) | yes | no | yes | no |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
 | Sends `KeepAlive` | no (timer not started) | no | no | no |

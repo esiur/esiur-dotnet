@@ -33,6 +33,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\Libraries\Esiur\Esiur.csproj" OutputItemType="Analyzer" />
     <ProjectReference Include="..\..\Integrations\Esiur.AspNetCore\Esiur.AspNetCore.csproj" />
+    <!-- The batcher of served models (docs/serving.md); its tests are in Serving/. -->
+    <ProjectReference Include="..\..\Libraries\Esiur.Serving\Esiur.Serving.csproj" />
   </ItemGroup>
 
 </Project>

@@ -2353,6 +2353,40 @@ partial class EpConnection
         return new Tuple<ushort, string>((ushort)code, $"{source}: {msg}\n{trace}");
     }
 
+    /// <summary>
+    /// What a call is answered when its function failed (docs/serving.md, "Decisions", 2). An
+    /// <see cref="AsyncException"/> the function raised itself, one with no inner exception, keeps
+    /// its code and its message alone, with no source and no stack trace; <c>ExceptionLevel</c>
+    /// still hides the code or the message. Any other error is summarized as before.
+    /// <c>Raised</c> says which of the two it was.
+    /// </summary>
+    (ushort Code, string Message, bool Raised) SummarizeFunctionError(Exception ex)
+    {
+        if (RaisedByFunction(ex) is { } raised)
+            return ((ExceptionLevel & ExceptionLevel.Code) == 0 ? (ushort)0 : (ushort)raised.Code,
+                (ExceptionLevel & ExceptionLevel.Message) == 0 ? "" : raised.Message,
+                true);
+
+        var (code, message) = SummerizeException(ex);
+        return (code, message, false);
+    }
+
+    /// <summary>
+    /// The <see cref="AsyncException"/> a function raised itself, without the wrappers that
+    /// reflection and an <see cref="AsyncReply"/> chain put around it; null for any other error.
+    /// An <see cref="AsyncReply"/> wraps every failure in an <see cref="AsyncException"/> that
+    /// has the failure as its inner exception, so one with none was raised as it is.
+    /// </summary>
+    static AsyncException RaisedByFunction(Exception ex)
+    {
+        if (ex is TargetInvocationException { InnerException: { } invoked })
+            ex = invoked;
+
+        ex = Leases.Unwrap(ex);
+
+        return ex is AsyncException { InnerException: null } raised ? raised : null;
+    }
+
 
     /// <summary>
     /// Reads the target of a call request (docs/tensor-arguments.md, "Call requests"):
@@ -2980,8 +3014,9 @@ partial class EpConnection
         }
         catch (Exception ex)
         {
-            var (code, msg) = SummerizeException(ex);
-            msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
+            var (code, msg, raised) = SummarizeFunctionError(ex);
+            if (!raised)
+                msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
 
             served.End();
 
@@ -3409,7 +3444,7 @@ partial class EpConnection
         if (!answers || exception is StreamItemRefusedException)
             return;
 
-        var (code, message) = SummerizeException(exception);
+        var (code, message, _) = SummarizeFunctionError(exception);
         SendError(ErrorType.Exception, callback, code, message);
     }
 
@@ -3504,7 +3539,7 @@ partial class EpConnection
             catch (Exception ex)
             {
                 FailInvocation(executionCallback, context, ex);
-                var (code, message) = SummerizeException(ex);
+                var (code, message, _) = SummarizeFunctionError(ex);
                 SendError(ErrorType.Exception, callback, code, message);
             }
         });

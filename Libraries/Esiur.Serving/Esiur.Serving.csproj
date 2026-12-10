@@ -1,0 +1,37 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<Description>Batching, queueing and load status for models served by the Esiur distributed resource framework</Description>
+		<Copyright>Ahmed Kh. Zamil</Copyright>
+		<PackageProjectUrl>https://www.esiur.com</PackageProjectUrl>
+		<GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+		<Version>4.0.0-preview.1</Version>
+		<Authors>Ahmed Kh. Zamil</Authors>
+		<Company>Esiur Foundation</Company>
+
+		<RepositoryUrl>https://github.com/esiur/esiur-dotnet/</RepositoryUrl>
+
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+
+		<TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<PathMap>$(MSBuildProjectDirectory)=/_/Esiur.Serving</PathMap>
+		<Title>Esiur Serving</Title>
+		<PackageId>Esiur.Serving</PackageId>
+		<AssemblyName>Esiur.Serving</AssemblyName>
+		<RootNamespace>Esiur.Serving</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- The tests control the clock of a batcher (docs/serving.md, "Tests"). -->
+		<InternalsVisibleTo Include="Esiur.Tests.Unit" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- Referenced as an analyzer too, as the examples do, so that [Resource] is generated
+		     for ServingStatus (docs/serving.md, "Packaging"). -->
+		<ProjectReference Include="..\Esiur\Esiur.csproj" OutputItemType="Analyzer" />
+	</ItemGroup>
+
+</Project>
