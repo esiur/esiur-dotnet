@@ -345,7 +345,7 @@ in the old one-value form are still read; the status line of the design says imp
 
 ## I. Inference serving library (mostly no wire, medium)
 
-**Status: steps 1 and 3 are done**, step 2 remains. The inventory of step 1 is in
+**Status: done.** Step 2 is `serving.md`. The inventory of step 1 is in
 `esiur-ts/docs/dotnet-parity-matrix.md`. Step 3 is implemented in all four libraries; its design is
 `call-deadline.md`.
 

@@ -215,6 +215,28 @@
 - **Reserved.** The item after `Size` of `GetPropertyRegion` and `GetLeaseRegion` is reserved as
   `Component`, and a ragged head with no offset list as a head whose offsets are loaded
   (`docs/protocol-compatibility.md`). Nothing is implemented.
+- **Serving models** (`docs/serving.md`). A new package, `Esiur.Serving` (`net8.0`, `net10.0`),
+  batches the calls of a function to a model. `Batcher<TInput, TResult>` runs a model of a list of
+  inputs; `Batcher.ForTensors` joins tensors along dimension 0 and cuts the result at the same
+  rows (`TensorBatch.Join`, `Split`, `Pad` and `ToRagged` are public). `RunAsync(input, context)`
+  takes the `InvocationContext` of the call and drops a call whose deadline passes, whose caller
+  cancels it or whose connection closes, while it waits or while its batch runs; a batch all of
+  whose calls have ended is signalled. `BatcherOptions`: `MaximumBatchSize` (32), `MaximumDelay`
+  (0), `QueueLimit` (256), `Concurrency` (1), `Size`, `Key` and `StatusInterval` (500 ms).
+  Priorities `Low`, `Normal` and `High` are strict; a full queue refuses the new call, or the
+  newest waiting call of the lowest priority for one of a higher. `CloseAsync` refuses new calls
+  and lets the others finish up to a time limit. `Batcher.Status` is a `ServingStatus` resource
+  with read-only `queueDepth`, `queueLimit`, `running`, `completed`, `failed`, `refused`,
+  `cancelled`, `latencyP50`, `latencyP95`, `latencyP99` and `batchSize`, set at most once an
+  interval and only when changed. No wire change.
+- **`Busy`** (52), a new exception code: the node is too busy to take the call; try again, or
+  elsewhere. A batcher answers it, as an Execution error, when its queue is full ("The queue is
+  full: 256 calls are waiting.") or it is stopping ("The service is stopping.").
+- **An error a function raises keeps its code.** An `AsyncException` a function raises itself, one
+  with no inner exception, is answered as an Execution error with its own code and its message
+  alone: no source, no stack trace, and no "Arguments:" line for a synchronous function. It used
+  to arrive with the node's source and stack trace in the message. `ExceptionLevel` still hides
+  the code or the message. Any other error is answered as before.
 
 ## 4.0.0-preview.1
 

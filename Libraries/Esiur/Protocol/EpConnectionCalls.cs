@@ -1943,7 +1943,8 @@ partial class EpConnection
         }
         else
         {
-            var (code, message) = SummerizeException(exception);
+            // An error the function raised keeps its code (docs/serving.md, "Decisions", 2).
+            var (code, message, _) = SummarizeFunctionError(exception);
             SendError(ErrorType.Exception, callback, code, message);
         }
 

@@ -134,7 +134,7 @@ How a function is told:
 |---|---|---|
 | .NET | `InvocationContext.CancellationToken` | `InvocationContext.TimeLeft` (`TimeSpan?`) |
 | TypeScript | `InvocationContext.signal` (`AbortSignal`) | `InvocationContext.timeLeft` (milliseconds, or `undefined`) |
-| Python | the task of an `async` function is cancelled | no API |
+| Python | the task of an `async` function is cancelled | `esiur.net.current_call().time_left` (seconds, or `None`) |
 | Go | `ctx` ends with `context.DeadlineExceeded` | the deadline of `ctx` |
 
 * **.NET.** A function that declares an `InvocationContext` as its last parameter gets it.
@@ -169,7 +169,7 @@ nothing on, when less than 1 is left. An error from upstream passes down as it i
 its message can be smaller than the one the caller sent.
 
 A function that itself calls another resource does not pass its deadline on by itself. .NET and
-TypeScript give the time left in the invocation context; in Go it is in `ctx`. Python gives none.
+TypeScript give the time left in the invocation context; in Go it is in `ctx`; Python gives it in `esiur.net.current_call()`.
 
 ## API
 
