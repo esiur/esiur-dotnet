@@ -1649,15 +1649,30 @@ partial class EpConnection
 
     /// <summary>
     /// Answers an attach or reattach whose snapshot could not be taken, because a property getter
-    /// threw, with an <see cref="ErrorType.Exception"/> error summarized as <c>ExceptionLevel</c>
-    /// allows. The subscription the request made is dropped; the connection stays open.
+    /// threw, with an <see cref="ErrorType.Exception"/> error, <see cref="ExceptionCode.GeneralFailure"/>
+    /// when <c>ExceptionLevel</c> has <c>Code</c>. The message names the property and the
+    /// resource; the getter's own message is added only when <c>ExceptionLevel</c> has
+    /// <c>Message</c>, and its source and stack trace are never sent. The subscription the request
+    /// made is dropped; the connection stays open.
     /// </summary>
     void FailAttachSnapshot(IResource resource, uint callback, Exception exception)
     {
         Unsubscribe(resource);
         Global.Log("EpConnection", LogType.Error,
             $"Attaching `{resource.Instance?.Link}` failed: a property could not be read. {exception}");
-        var (code, message) = SummerizeException(exception);
+
+        var message = exception is PropertyReadException read
+            ? read.Message
+            : $"A property of `{resource.Instance?.Link}` could not be read.";
+
+        var cause = exception is PropertyReadException { InnerException: { } inner } ? inner : exception;
+        if ((ExceptionLevel & ExceptionLevel.Message) != 0 && !string.IsNullOrEmpty(cause.Message))
+            message += " " + cause.Message;
+
+        var code = (ExceptionLevel & ExceptionLevel.Code) != 0
+            ? (ushort)ExceptionCode.GeneralFailure
+            : (ushort)0;
+
         SendError(ErrorType.Exception, callback, code, message);
     }
 
@@ -2379,11 +2394,16 @@ partial class EpConnection
         ex = ex.InnerException != null ? ex.InnerException : ex;
 
         var code = (ExceptionLevel & ExceptionLevel.Code) == 0 ? 0 : ex is AsyncException ae ? ae.Code : 0;
-        var msg = (ExceptionLevel & ExceptionLevel.Message) == 0 ? "" : ex.Message;
-        var source = (ExceptionLevel & ExceptionLevel.Source) == 0 ? "" : ex.Source;
-        var trace = (ExceptionLevel & ExceptionLevel.Trace) == 0 ? "" : ex.StackTrace;
+        var msg = (ExceptionLevel & ExceptionLevel.Message) == 0 ? "" : ex.Message ?? "";
+        var source = (ExceptionLevel & ExceptionLevel.Source) == 0 ? "" : ex.Source ?? "";
+        var trace = (ExceptionLevel & ExceptionLevel.Trace) == 0 ? "" : ex.StackTrace ?? "";
 
-        return new Tuple<ushort, string>((ushort)code, $"{source}: {msg}\n{trace}");
+        // Only what ExceptionLevel allows, without separators around parts it leaves out.
+        var text = source.Length > 0 ? $"{source}: {msg}" : msg;
+        if (trace.Length > 0)
+            text = text.Length > 0 ? text + "\n" + trace : trace;
+
+        return new Tuple<ushort, string>((ushort)code, text);
     }
 
     /// <summary>
@@ -3047,9 +3067,11 @@ partial class EpConnection
         }
         catch (Exception ex)
         {
-            var (code, msg, raised) = SummarizeFunctionError(ex);
-            if (!raised)
-                msg = "Arguments: " + string.Join(", ", args.Select(x => x?.ToString() ?? "[Null]").ToArray()) + "\r\n" + msg;
+            // The answer carries what ExceptionLevel allows of the error and never the arguments,
+            // which are the caller's own and may hold secrets; the full error is logged here.
+            var (code, msg, _) = SummarizeFunctionError(ex);
+            Global.Log("EpConnection:Call", LogType.Warning,
+                $"`{ft.Name}` failed: {(ex is TargetInvocationException { InnerException: { } thrown } ? thrown : ex)}");
 
             served.End();
 

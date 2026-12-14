@@ -12,6 +12,18 @@
   or reattach reply is being built answered nothing, so the caller waited forever. The request is
   now answered with an `Exception` error, summarized as `ExceptionLevel` allows; the subscription
   it made is dropped, the error is logged, and the connection stays open.
+  The message names the property and the resource (``Property `Value` of `sys/broken` could not be
+  read.``), with the getter's own message added only when `ExceptionLevel` has `Message`; the code is
+  `GeneralFailure`. It used to fall through to the generic ``The arguments of request 0x10 could not
+  be read`` when the snapshot was taken synchronously. `Instance.Serialize` and the other snapshot
+  readers throw the new `Esiur.Resource.PropertyReadException`, which names the property.
+- **A failed call no longer echoes its arguments.** An exported function that threw anything but
+  an `AsyncException` was answered with `Arguments: <every argument>` before the error, which sent
+  the caller's values back and, under the ASP.NET Core default (`ExceptionLevel.Code`), was all the
+  caller saw. The answer now holds only what `ExceptionLevel` allows: the message with `Message`
+  (`IncludeExceptionMessages()`), nothing but the code otherwise. Error texts no longer carry the
+  `": "` and line break of parts `ExceptionLevel` leaves out. The full error is logged on the node
+  (`EpConnection:Call`, `Warning`).
 - **`IAuthenticationProvider.Login` can refuse a session.** It is now asked after the handshake
   succeeded and before the session is published, and its reply is waited for: `false`, an error or
   a `null` reply refuses the session. A responder answers `ErrorTerminate` with "Authentication

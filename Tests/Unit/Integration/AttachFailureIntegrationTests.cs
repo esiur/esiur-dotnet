@@ -23,6 +23,10 @@ public class AttachFailureIntegrationTests
         var exception = await Assert.ThrowsAsync<AsyncException>(async () =>
             await Get(cluster, "sys/broken"));
         Assert.Equal(ErrorType.Exception, exception.Type);
+        Assert.Equal(ExceptionCode.GeneralFailure, exception.Code);
+        Assert.Contains("Property `Value` of `sys/broken` could not be read.", exception.Message);
+        Assert.Contains("The value cannot be read.", exception.Message);
+        Assert.DoesNotContain("0x10", exception.Message);
 
         // Asking again is answered again: nothing of the first attach was left pending.
         await Assert.ThrowsAsync<AsyncException>(async () =>
@@ -35,6 +39,23 @@ public class AttachFailureIntegrationTests
         var attached = await Get(cluster, "sys/broken");
         Assert.NotNull(attached);
         Assert.Equal(7, Convert.ToInt32(attached.Instance.GetPropertyValueOrDefault(nameof(ThrowingGetterResource.Value))));
+    }
+
+    [Fact]
+    public async Task ThrowingGetter_WithCodeOnlyExceptions_NamesThePropertyButNotTheError()
+    {
+        await using var cluster = await IntegrationCluster.StartAsync(
+            async warehouse => await warehouse.Put("sys/broken", new ThrowingGetterResource { Fail = true }),
+            serverCreated: server => server.ExceptionLevel = ExceptionLevel.Code)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        var exception = await Assert.ThrowsAsync<AsyncException>(async () =>
+            await Get(cluster, "sys/broken"));
+
+        Assert.Equal(ExceptionCode.GeneralFailure, exception.Code);
+        Assert.Contains("Property `Value` of `sys/broken` could not be read.", exception.Message);
+        Assert.DoesNotContain("The value cannot be read.", exception.Message);
+        Assert.DoesNotContain("ThrowingGetterResource", exception.Message);
     }
 
     static Task<IResource> Get(IntegrationCluster cluster, string path)

@@ -523,7 +523,7 @@ public class Instance
 
 		foreach (var pt in definition.Properties)
 		{
-			var rt = pt.PropertyInfo.GetValue(res, null);
+			var rt = ReadProperty(pt, res);
 			props.Add(new PropertyValue(rt, ages[pt.Index], modificationDates[pt.Index]));
 		}
 
@@ -567,7 +567,7 @@ public class Instance
 		{
 			if (res.Instance.GetAge(pt.Index) > age || (always != null && always.Contains(pt.Index)))
 			{
-				var rt = pt.PropertyInfo.GetValue(res, null);
+				var rt = ReadProperty(pt, res);
 				props.Add(pt.Index,
 					new PropertyValue(rt,
 					ages[pt.Index],
@@ -576,6 +576,20 @@ public class Instance
 		}
 
 		return props;
+	}
+
+	// A getter that throws is reported with the property it belongs to.
+	object ReadProperty(PropertyDef property, IResource res)
+	{
+		try
+		{
+			return property.PropertyInfo.GetValue(res, null);
+		}
+		catch (Exception ex)
+		{
+			throw new PropertyReadException(property.Name, Link,
+				ex is System.Reflection.TargetInvocationException { InnerException: { } inner } ? inner : ex);
+		}
 	}
 
 	/// <summary>Exports every property keyed by its member index.</summary>
@@ -885,7 +899,7 @@ public class Instance
 
 			object Value() => dynamicResource != null
 				? dynamicResource.GetResourceProperty(index)
-				: pt.PropertyInfo.GetValue(res, null);
+				: ReadProperty(pt, res);
 
 			if (!proxyAges.TryGetValue(index, out var proxyAge))
 			{
