@@ -44,6 +44,11 @@ arguments of a request code that is already reserved. The base version does not 
 
 Settled 2026-12-14: `Renew` does not keep the old token valid, as "Semantics" assumes.
 
+Decided by the owner on 2026-12-14, after the implementation: `Renew` keeps deriving the new secret
+from the session key, although that does not recover from a leaked verifier ("Security"). The
+limit is documented here, and the fix is left to a later protocol with key agreement ("Future: a
+token provider with key agreement"). Documentation only; no code or wire change.
+
 ## Why
 
 `password-sha3-v1` is the only way a browser can authenticate today. It needs the password at every
@@ -111,11 +116,19 @@ expiry; the node stores the verifier and never the secret.
 |---|---|---|
 | 5 | `SessionToken` | answers `Token`, and accepts the authentication protocol `token-sha3-v1` |
 
-A client sends `Token`, and offers `token-sha3-v1`, only to a peer that lists the feature.
+A client sends `Token` only to a peer that lists the feature. It cannot do the same for the offer
+of `token-sha3-v1` on a first connection: the initiator names its protocol in its first message,
+before it has seen the peer's features. It offers the protocol when the application configures it;
+a peer without it fails the handshake as an unsupported protocol, with no harm ("Compatibility").
+In practice a client holds a token only from a node that listed the feature.
 
 ### Request: `Token` (0xD)
 
-The arguments are a list whose first item is the action, a `UInt8`.
+The arguments are a list whose first item is the action, an unsigned integer from 0 to 2.
+
+The integer types named here are ranges, not wire widths: every library's composer writes the
+smallest integer type that holds a value (a lifetime of 28800 goes out as a `UInt16`, see
+"Conformance vectors"), so a reader accepts any integer type whose value is in range.
 
 | Action | Arguments | Reply |
 |---|---|---|
@@ -123,12 +136,13 @@ The arguments are a list whose first item is the action, a `UInt8`.
 | 1 `Renew` | `[1, Id]` | `[Id, Expiry]`, a new id |
 | 2 `Revoke` | `[2, Id]` | `[Count]` |
 
-* `Lifetime` is a `UInt32` of seconds, or `Null` for the node's default. The node may give less.
+* `Lifetime` is an unsigned integer of seconds, 1 to 2³²−1, or `Null` for the node's default. The
+  node may give less.
 * `Label` is a `String` or `Null`, at most 128 characters; longer is answered `ParseError`.
 * `Id` is a `String`. In `Renew` and `Revoke`, `Null` means the token this session was opened
   with; a session opened with a password that sends `Null` is answered `UserOrTokenNotFound`.
 * `Expiry` is a `DateTime`, UTC.
-* `Count` is a `UInt32`: the tokens revoked, 0 or 1.
+* `Count` is an unsigned integer: the tokens revoked, 0 or 1.
 * A list with more items is accepted and the rest ignored, so an item can be added later.
 
 The secret of the new token is not in the reply. Both sides compute it:
@@ -159,8 +173,10 @@ a connection.
 
 ### Authentication: `token-sha3-v1`
 
-Header `AuthenticationProtocol` (14) carries the name; header `Identity` (13) carries the token
-id, not the account. The mode is `InitializerIdentity`; any other mode fails the handshake.
+Header `AuthenticationProtocol` (14) carries the name. The token id goes where
+`password-sha3-v1` puts the account: item 1 of the initiator's first `AuthenticationData`
+(`[nonce, id]`). Header `Identity` (13) is not sent, by either protocol. The mode is
+`InitializerIdentity`; any other mode fails the handshake.
 
 The messages are those of `password-sha3-v1` in that mode, item for item, with two changes:
 
@@ -178,8 +194,18 @@ id, records the id in the session, and copies `Attributes` into the session's va
 
 An unknown, expired or revoked id is not refused at once. The responder goes on with a verifier
 made from the id and a key of its own (what `CreateUnknownAccountCredential` does for an unknown
-account), the challenge fails, and the initiator gets the same "Authentication error." as for a
-wrong password. A client that gets it with a token drops the token and asks for the password.
+account), and the challenge fails exactly as for a wrong password: the initiator checks the
+responder's challenge first, finds it wrong, and closes without answering, in the same two round
+trips (.NET reports "Connection closed before session establishment completed."). No
+"Authentication error." is sent in that case; the responder sends that (`ErrorTerminate`) only
+when `Login` refuses a session after a successful handshake, which for tokens happens only when the
+token was revoked or renewed between the handshake's lookup and `Login`. A client whose token
+fails drops the token and asks for the password.
+
+The responder looks the id up in the store *during* the handshake, which is synchronous in both
+libraries, so the store's `Find` blocks the connection's receive path while it runs (.NET waits at
+most `LookupTimeout`, 5 s, then takes the unknown-id path). A database-backed store must answer
+`Find` from memory or a cache.
 
 ## Semantics
 
@@ -277,6 +303,18 @@ What it does not change:
   challenge over a password.
 * **Nothing here encrypts traffic.** After a token login the data of a plain connection is as
   readable as before.
+* **Renewing does not recover from a leaked verifier.** The session key of a token session is
+  `SHA3-512(Id ‖ Verifier ‖ initiatorNonce ‖ responderNonce)`, and the id and both nonces are sent
+  in the clear. Whoever holds a token's verifier (a copy of the node's store) and recorded the
+  handshake of the session that renewed it can compute that session's key, and from it the new
+  token's secret. That holds again for the next renewal, and the next: a leaked verifier follows
+  the token through every renewal, and only revoking it, or letting it expire without renewal,
+  ends it. Issuing a fresh random secret instead of deriving one would not change this if the
+  secret were wrapped under the session key, since the key is computable from the verifier and the
+  public nonces. What helps: revocation (`RevokeAll` when a store leak is suspected), a short
+  `MaximumLifetime`, and transport encryption (TLS, `wss://`), which keeps the handshake out of a
+  listener's recording. A protocol that removes the limit is under "Future: a token provider with
+  key agreement".
 
 The unknown-id path and the uniform error keep a node from confirming which ids exist. Token ids
 are logged; secrets, verifiers and session keys are not.
@@ -297,11 +335,25 @@ are logged; secrets, verifiers and session keys are not.
 * **A request that returns the secret.** Simpler by one hash; it puts the secret on the wire of
   every plain connection.
 
+## Future: a token provider with key agreement
+
+A later protocol, under a name of its own (not `token-sha3-v1`), should issue and renew the secret
+under a key from an ephemeral key agreement made in the issuing session: ML-KEM, which esiur-dotnet
+already has for PPAP, or a Diffie-Hellman exchange such as X25519. A recording of the handshake
+together with a stolen verifier would then give nothing, because the agreed key depends on
+ephemeral private values that never leave the two peers.
+
+The owner deferred it on 2026-12-14 for two reasons: esiur-ts has no key agreement or KEM today,
+and browser WebCrypto is unavailable on plain `http://` pages (it needs a secure context), so a
+browser client would need a pure-JavaScript implementation as a new dependency. Being a new
+protocol name, it does not conflict with this one: a node can accept both, and clients move to
+the new one when their library has it.
+
 ## Compatibility
 
-* A peer of an earlier version 2 build does not list feature 5. A client does not send it `Token`
-  and does not offer `token-sha3-v1`; if it offered the name anyway the handshake would fail as an
-  unsupported protocol, with no harm.
+* A peer of an earlier version 2 build does not list feature 5. A client does not send it `Token`.
+  It may offer `token-sha3-v1` on a first connection, before it has seen the peer's features
+  ("Feature"); the handshake then fails as an unsupported protocol, with no harm.
 * **`Token` is not answered today.** `EpRequestToken` returns without a reply, so a caller waits
   until its own timeout. This is why the decision cannot wait for 4.1: after 4.0.0 is released,
   every 4.0 node would hang on a request a later client might send, and only the feature number
@@ -340,7 +392,8 @@ Coda.Mail replaces a JWT (8 hours, or 14 days with "remember me") kept in `local
 
 Each item is where this document was silent, or where it and the code disagreed; the choice is the
 one that matches how `password-sha3-v1` and the other version 2 additions behave. esiur-ts follows
-these. Items 1 to 4 correct the text above.
+these. Items 1 to 4 were corrections to the text above, which has since been changed to say
+the same.
 
 ### Corrections to the text above
 
