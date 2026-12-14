@@ -89,6 +89,16 @@ public sealed class EsiurBuilder
         return this;
     }
 
+    /// <summary>
+    /// Sets whether Esiur's own log is forwarded to the host's <c>ILogger</c> (on by default;
+    /// see <see cref="EsiurOptions.ForwardSystemLog"/>).
+    /// </summary>
+    public EsiurBuilder ForwardSystemLog(bool forward = true)
+    {
+        Services.Configure<EsiurOptions>(options => options.ForwardSystemLog = forward);
+        return this;
+    }
+
     /// <summary>Limits copied outbound WebSocket data retained per connection.</summary>
     public EsiurBuilder LimitPendingWebSocketSendBytes(long maximumBytes)
     {

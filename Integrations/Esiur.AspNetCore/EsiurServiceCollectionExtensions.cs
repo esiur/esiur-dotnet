@@ -37,6 +37,8 @@ public static class EsiurServiceCollectionExtensions
         services.AddSingleton<EpServer>(provider =>
             provider.GetRequiredService<EsiurRuntime>().Server);
         services.AddSingleton<EsiurWebSocketEndpoint>();
+        // Before the runtime, so that its start-up and shut-down entries are forwarded.
+        services.AddSingleton<IHostedService, EsiurLogBridge>();
         services.AddSingleton<IHostedService, EsiurHostedService>();
 
         return new EsiurBuilder(services);

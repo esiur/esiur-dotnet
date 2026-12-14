@@ -49,6 +49,13 @@ public sealed class EsiurOptions
         new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Forwards Esiur's own log (<c>Esiur.Misc.Global.SystemLog</c>) to the host's
+    /// <c>ILogger</c> while the host runs, under the category <c>Esiur.{source}</c>. On by
+    /// default. The log is process-wide: every forwarding host receives every entry.
+    /// </summary>
+    public bool ForwardSystemLog { get; set; } = true;
+
+    /// <summary>
     /// Called for every accepted Esiur WebSocket, after its <see cref="EpConnection"/> is
     /// created and before any EP data is read, with the HTTP upgrade request that opened
     /// it. Use it to remember request facts the connection does not carry, such as the

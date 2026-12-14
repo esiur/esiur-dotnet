@@ -58,7 +58,18 @@ public static class Global
 
     public delegate void LogEvent(string service, LogType type, string message);
 
+    /// <summary>
+    /// Raised for every entry <see cref="Log(string, LogType, string, bool)"/> writes, with its
+    /// source, its type and its message. Esiur.AspNetCore forwards it to the host's ILogger.
+    /// </summary>
     public static event LogEvent SystemLog;
+
+    /// <summary>
+    /// Whether <see cref="Log(string, LogType, string, bool)"/> also writes each entry to the
+    /// console. True by default; a host that forwards <see cref="SystemLog"/> to its own logging
+    /// can turn it off to avoid writing every entry twice.
+    /// </summary>
+    public static bool LogToConsole { get; set; } = true;
 
 
     public static string ToJson(this IResource resource)
@@ -152,8 +163,8 @@ public static class Global
 
     public static void Log(string service, LogType type, string message, bool appendHeader = true)
     {
-        //if (type != LogType.Debug)
-        Console.WriteLine(service + " " + message);
+        if (LogToConsole)
+            Console.WriteLine(service + " " + message);
 
         SystemLog?.Invoke(service, type, message);
     }

@@ -27,6 +27,12 @@
   `FindCredential` to look accounts up and `Login` to refuse sessions, and keep its identity
   bounds (`MaximumIdentityBytes`, `MaximumDomainBytes`), credential checks and unknown-account
   handling. `GetHostedAccountCredential` is sealed there.
+- **Esiur's log reaches ASP.NET Core logging.** `AddEsiur` forwards `Global.SystemLog` to the
+  host's `ILogger` while the host runs, under the category `Esiur.{source}` (`:` becomes `.`), with
+  `Debug`, `Warning` and `Error` kept as levels. `EsiurOptions.ForwardSystemLog` or
+  `EsiurBuilder.ForwardSystemLog(false)` turns it off. The log is process-wide, so every forwarding
+  host sees every entry. The core library gains `Global.LogToConsole` (default `true`) to stop
+  writing each entry to the console as well; it takes no logging dependency.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where
