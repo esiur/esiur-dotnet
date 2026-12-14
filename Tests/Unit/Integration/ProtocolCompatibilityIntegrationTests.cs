@@ -141,6 +141,23 @@ public class ProtocolCompatibilityIntegrationTests
         Assert.Equal(0, Counter(remote));
     }
 
+    [Fact]
+    public async Task Token_WithoutAStore_IsAnsweredNotSupported()
+    {
+        // Token (0xD) used to be read and never answered, so the caller waited for its own
+        // timeout (docs/session-token.md, "Compatibility").
+        var (cluster, _, _) = await StartAsync();
+        await using var __ = cluster;
+
+        var issue = await ErrorOf(() => cluster.Connection.SendRequest(EpPacketRequest.Token, (byte)0, null!, null!));
+        Assert.Equal(ExceptionCode.NotSupported, issue.Code);
+
+        var bare = await ErrorOf(() => cluster.Connection.SendRequest(EpPacketRequest.Token));
+        Assert.Equal(ExceptionCode.NotSupported, bare.Code);
+
+        Assert.True(cluster.Connection.IsConnected);
+    }
+
     // ---- replies -------------------------------------------------------------------------
 
     [Fact]

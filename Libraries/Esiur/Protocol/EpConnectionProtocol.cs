@@ -2044,9 +2044,13 @@ partial class EpConnection
 
 
 
-    void EpRequestToken(uint callback, PlainTdu tdu)
+    void EpRequestToken(uint callback, PlainTdu? tdu)
     {
-        // @TODO: To be implemented
+        // A node without a token store does not list SessionToken and answers the request,
+        // so that a caller that sends it anyway is told at once instead of waiting
+        // (docs/session-token.md, "Compatibility").
+        SendError(ErrorType.Management, callback, (ushort)ExceptionCode.NotSupported,
+            "Session tokens are not supported.");
     }
 
     void EpRequestLinkTypeDefs(uint callback, PlainTdu tdu)

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`Token` (0xD) is answered.** The reserved request was read and never answered, so a caller
+  waited until its own timeout. A node without a session-token store now answers it, with or
+  without arguments, with `NotSupported` (docs/session-token.md, "Compatibility").
 - **Resource links are `{store}/...` once.** `IStore.Link` returns the whole link, starting with
   the store's name, and `Instance.Link` returns it unchanged; it used to prepend the store's name a
   second time, so an `EntityStore` resource linked as `ent/ent/Message/5`, in attach replies too,

@@ -1455,7 +1455,9 @@ public partial class EpConnection : NetworkConnection, IStore
                 if (_packet.Tdu == null && _packet.Method == EpPacketMethod.Request)
                 {
                     // Every request is answered (docs/protocol-compatibility.md).
-                    if (Enum.IsDefined(typeof(EpPacketRequest), _packet.Request))
+                    if (_packet.Request == EpPacketRequest.Token)
+                        EpRequestToken(_packet.CallbackId, null);
+                    else if (Enum.IsDefined(typeof(EpPacketRequest), _packet.Request))
                         SendError(ErrorType.Management, _packet.CallbackId, (ushort)ExceptionCode.ParseError,
                             $"Request 0x{(byte)_packet.Request:X2} needs arguments.");
                     else
