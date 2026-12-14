@@ -7,7 +7,6 @@
     <Company>Esiur Foundation</Company>
     <Description>Esiur for Entity Framework Core</Description>
     <Product>Esiur Entity Framework Extension</Product>
-    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <PackageId>Esiur.Stores.EntityCore</PackageId>
     <Version>4.0.0-preview.1</Version>
 	<PackageReadmeFile>README.md</PackageReadmeFile>

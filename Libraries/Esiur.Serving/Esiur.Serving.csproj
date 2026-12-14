@@ -4,7 +4,6 @@
 		<Description>Batching, queueing and load status for models served by the Esiur distributed resource framework</Description>
 		<Copyright>Ahmed Kh. Zamil</Copyright>
 		<PackageProjectUrl>https://www.esiur.com</PackageProjectUrl>
-		<GeneratePackageOnBuild>true</GeneratePackageOnBuild>
 		<Version>4.0.0-preview.1</Version>
 		<Authors>Ahmed Kh. Zamil</Authors>
 		<Company>Esiur Foundation</Company>
