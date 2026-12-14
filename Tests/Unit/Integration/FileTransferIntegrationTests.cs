@@ -121,6 +121,56 @@ public partial class FileTransferModel
         return length;
     }
 
+    /// <summary>Chunks <see cref="DownloadStream"/> read from its file.</summary>
+    public int StreamedChunks;
+
+    /// <summary>Whether <see cref="DownloadStream"/> closed its file, and why it stopped.</summary>
+    public bool StreamClosed;
+
+    /// <summary>The bytes of each item of <see cref="DownloadStream"/>.</summary>
+    public const int StreamChunk = 256 * 1024;
+
+    /// <summary>
+    /// The pull-stream download of docs/file-transfer.md, decision 5: one chunk of the file per
+    /// item, read when the caller asks for it, so the node holds one chunk. The caller's cancel
+    /// stops the read (the token) and disposes the iterator, which closes the file.
+    /// </summary>
+    [Export]
+    public async IAsyncEnumerable<byte[]> DownloadStream(string name, InvocationContext context)
+    {
+        StreamClosed = false;
+        var file = new FileStream(Path.Combine(Folder, name), FileMode.Open, FileAccess.Read, FileShare.Read, 1,
+            FileOptions.Asynchronous);
+
+        try
+        {
+            while (true)
+            {
+                // A new array per item: an item is composed after it is yielded.
+                var chunk = new byte[(int)Math.Min(StreamChunk, file.Length - file.Position)];
+                if (chunk.Length == 0)
+                    yield break;
+
+                var done = 0;
+                while (done < chunk.Length)
+                {
+                    var read = await file.ReadAsync(chunk, done, chunk.Length - done, context.CancellationToken);
+                    if (read == 0)
+                        throw new EndOfStreamException("The file became shorter while it was read.");
+                    done += read;
+                }
+
+                Interlocked.Increment(ref StreamedChunks);
+                yield return chunk;
+            }
+        }
+        finally
+        {
+            file.Dispose();
+            StreamClosed = true;
+        }
+    }
+
     /// <summary>A small call, to time beside a transfer.</summary>
     [Export]
     public int Ping(int value) => value + 1;
