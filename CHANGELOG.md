@@ -33,6 +33,9 @@
   `EsiurBuilder.ForwardSystemLog(false)` turns it off. The log is process-wide, so every forwarding
   host sees every entry. The core library gains `Global.LogToConsole` (default `true`) to stop
   writing each entry to the console as well; it takes no logging dependency.
+- **`Map` from a dictionary again.** `Map<KT, VT>.FromDictionary(IDictionary<KT, VT>)` and a
+  `Map(IDictionary<KT, VT>)` constructor are back. `Map` is a `Dictionary` now, so they copy the
+  entries (and a `Dictionary`'s comparer) instead of wrapping the dictionary as 2.x did.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where

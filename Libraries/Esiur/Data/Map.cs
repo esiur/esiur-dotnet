@@ -108,6 +108,16 @@ public class Map<KT, VT> : Dictionary<KT, VT>, IMap // IEnumerable<KeyValuePair<
 
     }
 
+    /// <summary>
+    /// A map holding a copy of the entries of <paramref name="dictionary"/>, with its key
+    /// comparer when it is a <see cref="Dictionary{TKey, TValue}"/>.
+    /// </summary>
+    public Map(IDictionary<KT, VT> dictionary)
+        : base(dictionary ?? throw new ArgumentNullException(nameof(dictionary)),
+              (dictionary as Dictionary<KT, VT>)?.Comparer)
+    {
+    }
+
     //public static Map<KT,VT> FromMap(Map<KT,VT> source, Type destinationType)
     //{
     //    var rt = Activator.CreateInstance(destinationType) as Map<KT, VT>;
@@ -127,10 +137,13 @@ public class Map<KT, VT> : Dictionary<KT, VT>, IMap // IEnumerable<KeyValuePair<
         return rt;
     }
 
-    //public static Map<KT, VT> FromDictionary(Dictionary<KT, VT> dictionary)
-    //    => new Map<KT, VT>() { dic = dictionary };
-
-    //public Dictionary<KT, VT> ToDictionary() => dic;
+    /// <summary>
+    /// A map holding a copy of the entries of <paramref name="dictionary"/>. In 2.x the map
+    /// wrapped the dictionary itself; it is a <see cref="Dictionary{TKey, TValue}"/> now, so later
+    /// changes to either are not seen by the other.
+    /// </summary>
+    public static Map<KT, VT> FromDictionary(IDictionary<KT, VT> dictionary)
+        => new Map<KT, VT>(dictionary);
 
     public static Map<string,object> FromObject(object obj)
     {
