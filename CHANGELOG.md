@@ -8,6 +8,10 @@
   and `Warehouse.Get` could not resolve it. `MemoryStore.Link` now includes its name as the others
   do, and `TemporaryStore.Get` resolves the `{store}/{instance id}` its `Link` gives. A custom
   store whose `Link` returned a path without its name must now add it.
+- **An attach whose property getter throws is answered.** A getter that throws while an attach
+  or reattach reply is being built answered nothing, so the caller waited forever. The request is
+  now answered with an `Exception` error, summarized as `ExceptionLevel` allows; the subscription
+  it made is dropped, the error is logged, and the connection stays open.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where

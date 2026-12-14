@@ -1602,7 +1602,17 @@ partial class EpConnection
 
                         // A tensor the peer's limits refuse travels as a head, so that the
                         // resource attaches whatever it holds (docs/tensor-large.md).
-                        var values = r.Instance.Serialize();
+                        // A property getter that throws fails the attach, not the connection.
+                        PropertyValue[] values;
+                        try
+                        {
+                            values = r.Instance.Serialize();
+                        }
+                        catch (Exception ex)
+                        {
+                            FailAttachSnapshot(r, callback, ex);
+                            return true;
+                        }
 
                         // A reply whose ragged offsets do not fit fails to compose, as a too-large
                         // reply value does (docs/tensor-ragged.md, "Properties, heads and loading").
@@ -1635,6 +1645,20 @@ partial class EpConnection
             EndPeerAttachment(resourceId);
             SendError(ErrorType.Management, callback, (ushort)ExceptionCode.GeneralFailure, ex.Message);
         });
+    }
+
+    /// <summary>
+    /// Answers an attach or reattach whose snapshot could not be taken, because a property getter
+    /// threw, with an <see cref="ErrorType.Exception"/> error summarized as <c>ExceptionLevel</c>
+    /// allows. The subscription the request made is dropped; the connection stays open.
+    /// </summary>
+    void FailAttachSnapshot(IResource resource, uint callback, Exception exception)
+    {
+        Unsubscribe(resource);
+        Global.Log("EpConnection", LogType.Error,
+            $"Attaching `{resource.Instance?.Link}` failed: a property could not be read. {exception}");
+        var (code, message) = SummerizeException(exception);
+        SendError(ErrorType.Exception, callback, code, message);
     }
 
     void EpRequestReattachResource(uint callback, PlainTdu tdu)
@@ -1727,10 +1751,19 @@ partial class EpConnection
                         return true;
                     }
 
-                    var properties = reset
-                        ? r.Instance.SerializeMap()
-                        : r.Instance.SerializeDelta(requestedCursor.Revision, stale, proxyAges,
-                            MaximumRegionDeltaBoxes, BoxFits, out regions);
+                    Map<ushort, PropertyValue> properties;
+                    try
+                    {
+                        properties = reset
+                            ? r.Instance.SerializeMap()
+                            : r.Instance.SerializeDelta(requestedCursor.Revision, stale, proxyAges,
+                                MaximumRegionDeltaBoxes, BoxFits, out regions);
+                    }
+                    catch (Exception ex)
+                    {
+                        FailAttachSnapshot(r, callback, ex);
+                        return true;
+                    }
 
                     var values = new List<PropertyValue>(properties.Values);
                     if (!TryApplyHeads(r, callback, values, boxBytes))
