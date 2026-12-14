@@ -508,7 +508,15 @@ public class Instance
 	/// Export all properties with ResourceProperty attributed as bytes array.
 	/// </summary>
 	/// <returns></returns>
-	public PropertyValue[] Serialize()
+	public PropertyValue[] Serialize() => Serialize(null);
+
+	/// <summary>
+	/// Exports every property in member order, as <see cref="Serialize()"/>, except that a
+	/// property <paramref name="readable"/> refuses is not read: it is exported as
+	/// <see cref="Hidden"/> (a null value of age 0 with no date), so that the positions of the
+	/// others do not change.
+	/// </summary>
+	internal PropertyValue[] Serialize(Func<PropertyDef, bool> readable)
 	{
 		IResource res;
 
@@ -517,18 +525,36 @@ public class Instance
 
 
 		if (res is IDynamicResource dynamicResource)
-			return dynamicResource.SerializeResource();
+		{
+			var values = dynamicResource.SerializeResource();
+
+			if (readable != null)
+				foreach (var pt in definition.Properties)
+					if (pt.Index < values.Length && !readable(pt))
+						values[pt.Index] = Hidden();
+
+			return values;
+		}
 
 		var props = new List<PropertyValue>();
 
 		foreach (var pt in definition.Properties)
 		{
+			if (readable != null && !readable(pt))
+			{
+				props.Add(Hidden());
+				continue;
+			}
+
 			var rt = ReadProperty(pt, res);
 			props.Add(new PropertyValue(rt, ages[pt.Index], modificationDates[pt.Index]));
 		}
 
 		return props.ToArray();
 	}
+
+	/// <summary>What a property the reader may not read is exported as.</summary>
+	internal static PropertyValue Hidden() => new PropertyValue(null, 0UL, null);
 
 	/// <summary>
 	/// Export all properties with ResourceProperty attributed as bytes array after a specific age.
@@ -541,7 +567,8 @@ public class Instance
 	/// Exports the properties modified after an age, and those in <paramref name="always"/>
 	/// whatever their age.
 	/// </summary>
-	internal Map<ushort, PropertyValue> SerializeAfter(ulong age, ICollection<ushort> always)
+	internal Map<ushort, PropertyValue> SerializeAfter(ulong age, ICollection<ushort> always,
+		Func<PropertyDef, bool> readable = null)
 	{
 		IResource res;
 
@@ -551,6 +578,11 @@ public class Instance
 		if (res is IDynamicResource dynamicResource)
 		{
 			var after = dynamicResource.SerializeResourceAfter(age);
+
+			if (readable != null)
+				foreach (var pt in definition.Properties)
+					if (!readable(pt))
+						after.Remove(pt.Index);
 
 			if (always != null)
 				foreach (var index in always)
@@ -565,6 +597,9 @@ public class Instance
 
 		foreach (var pt in definition.Properties)
 		{
+			if (readable != null && !readable(pt))
+				continue;
+
 			if (res.Instance.GetAge(pt.Index) > age || (always != null && always.Contains(pt.Index)))
 			{
 				var rt = ReadProperty(pt, res);
@@ -593,12 +628,23 @@ public class Instance
 	}
 
 	/// <summary>Exports every property keyed by its member index.</summary>
-	public Map<ushort, PropertyValue> SerializeMap()
+	public Map<ushort, PropertyValue> SerializeMap() => SerializeMap(null);
+
+	/// <summary>
+	/// Exports every property keyed by its member index, leaving out those
+	/// <paramref name="readable"/> refuses, which are not read.
+	/// </summary>
+	internal Map<ushort, PropertyValue> SerializeMap(Func<PropertyDef, bool> readable)
 	{
-		var values = Serialize();
+		var values = Serialize(readable);
 		var map = new Map<ushort, PropertyValue>();
 		for (var index = 0; index < values.Length; index++)
+		{
+			var pt = definition.GetPropertyDefByIndex((ushort)index);
+			if (readable != null && pt != null && !readable(pt))
+				continue;
 			map.Add((ushort)index, values[index]);
+		}
 		return map;
 	}
 
@@ -872,12 +918,13 @@ public class Instance
 		IDictionary<ushort, ulong> proxyAges,
 		int maximumBoxes,
 		Func<IReadOnlyList<long>, bool> boxesFit,
-		out Map<ushort, object> regions)
+		out Map<ushort, object> regions,
+		Func<PropertyDef, bool> readable = null)
 	{
 		regions = null;
 
 		if (proxyAges == null || proxyAges.Count == 0)
-			return SerializeAfter(age, always);
+			return SerializeAfter(age, always, readable);
 
 		if (!resource.TryGetTarget(out var res))
 			throw new Exception("Resource no longer available.");
@@ -886,13 +933,16 @@ public class Instance
 		var props = new Map<ushort, PropertyValue>();
 
 		if (dynamicResource != null)
-			foreach (var kv in SerializeAfter(age, always))
+			foreach (var kv in SerializeAfter(age, always, readable))
 				if (!proxyAges.ContainsKey(kv.Key))
 					props.Add(kv.Key, kv.Value);
 
 		foreach (var pt in definition.Properties)
 		{
 			var index = pt.Index;
+
+			if (readable != null && !readable(pt))
+				continue;
 
 			if (index >= ages.Count)
 				continue;

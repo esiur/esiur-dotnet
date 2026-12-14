@@ -24,6 +24,11 @@
   (`IncludeExceptionMessages()`), nothing but the code otherwise. Error texts no longer carry the
   `": "` and line break of parts `ExceptionLevel` leaves out. The full error is logged on the node
   (`EpConnection:Call`, `Warning`).
+- **Attach applies read permissions per property.** An attach used to send every exported property
+  whatever the managers ruled, although later `PropertyModified` notifications were checked. Each
+  property now gets the `GetProperty` ruling for the session: in an attach reply, whose properties
+  are positional, a denied property is sent as a null value of age 0 with no date; in a reattach
+  reply, which is keyed, it is left out. Its getter does not run. No wire change.
 - **`IAuthenticationProvider.Login` can refuse a session.** It is now asked after the handshake
   succeeded and before the session is published, and its reply is waited for: `false`, an error or
   a `null` reply refuses the session. A responder answers `ErrorTerminate` with "Authentication

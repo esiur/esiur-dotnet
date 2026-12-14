@@ -1606,7 +1606,9 @@ partial class EpConnection
                         PropertyValue[] values;
                         try
                         {
-                            values = r.Instance.Serialize();
+                            // A property the managers do not let this session read is sent as
+                            // null, age 0 and no date, and its getter does not run.
+                            values = r.Instance.Serialize(Readable(r));
                         }
                         catch (Exception ex)
                         {
@@ -1646,6 +1648,13 @@ partial class EpConnection
             SendError(ErrorType.Management, callback, (ushort)ExceptionCode.GeneralFailure, ex.Message);
         });
     }
+
+    /// <summary>
+    /// Whether this session may read each property of <paramref name="resource"/>: the
+    /// <see cref="ActionType.GetProperty"/> ruling that property notifications get too.
+    /// </summary>
+    Func<PropertyDef, bool> Readable(IResource resource)
+        => property => IsOperationAllowed(resource, property, ActionType.GetProperty);
 
     /// <summary>
     /// Answers an attach or reattach whose snapshot could not be taken, because a property getter
@@ -1769,10 +1778,11 @@ partial class EpConnection
                     Map<ushort, PropertyValue> properties;
                     try
                     {
+                        // A property the managers do not let this session read is left out.
                         properties = reset
-                            ? r.Instance.SerializeMap()
+                            ? r.Instance.SerializeMap(Readable(r))
                             : r.Instance.SerializeDelta(requestedCursor.Revision, stale, proxyAges,
-                                MaximumRegionDeltaBoxes, BoxFits, out regions);
+                                MaximumRegionDeltaBoxes, BoxFits, out regions, Readable(r));
                     }
                     catch (Exception ex)
                     {
