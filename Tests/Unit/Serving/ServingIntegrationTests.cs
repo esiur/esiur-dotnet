@@ -419,7 +419,8 @@ public class ServingIntegrationTests
         Assert.Equal(ErrorType.Exception, error.Type);
         Assert.Equal((ExceptionCode)0, error.Code);
         Assert.Contains("A plain failure.", error.Message);
-        Assert.Contains("Arguments: ", error.Message);
+        // The arguments are never echoed back (CHANGELOG, "A failed call no longer echoes its arguments").
+        Assert.DoesNotContain("Arguments: ", error.Message);
         Assert.Contains(nameof(ServedClassifier.RaisePlain), error.Message);
     }
 }
