@@ -20,6 +20,13 @@
   and its reply was ignored. No wire change. `PasswordAuthenticationProvider.Login` and `Logout`
   now answer `true` by default (they answered `false`, which nothing read), so a provider that does
   not override `Login` keeps accepting every authenticated session. `Logout` stays a notification.
+- **Unknown-account credentials can be reused.** `PasswordAuthenticationProvider` has
+  `protected CreateUnknownAccountCredential(identity, domain)`: the per-identity HMAC credential
+  that makes an unknown identity fail exactly as a wrong password does. `Esiur.AspNetCore`'s
+  `CallbackPasswordAuthenticationProvider` is public and can be derived from: override
+  `FindCredential` to look accounts up and `Login` to refuse sessions, and keep its identity
+  bounds (`MaximumIdentityBytes`, `MaximumDomainBytes`), credential checks and unknown-account
+  handling. `GetHostedAccountCredential` is sealed there.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where
