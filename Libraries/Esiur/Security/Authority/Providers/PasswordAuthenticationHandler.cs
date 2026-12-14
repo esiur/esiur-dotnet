@@ -17,9 +17,10 @@ namespace Esiur.Security.Authority.Providers
     /// and dual identity modes. All challenge comparisons are constant-time and remote material
     /// is validated, so malformed peer input fails the handshake closed rather than throwing.
     /// </summary>
-    public class PasswordAuthenticationHandler : IAuthenticationHandler
+    public class PasswordAuthenticationHandler : IAuthenticationHandler, IDisposable
     {
-        public string Protocol => PasswordAuthenticationProvider.ProtocolName;
+        // The provider's name: password-sha3-v1, or a protocol that reuses this handshake.
+        public string Protocol => _provider.DefaultName;
 
         // Length, in bytes, of the random nonces exchanged during the handshake.
         // Remote nonces are validated against this to reject malformed or weak input.
@@ -71,6 +72,27 @@ namespace Esiur.Security.Authority.Providers
             return result;
         }
 
+        // The salted proof of a credential (SHA3(credential ‖ salt) for passwords). A null one
+        // fails the handshake through the catch in Process.
+        byte[] Prove(byte[] credential, byte[] salt)
+            => _provider.ProveCredential(credential, salt)
+               ?? throw new InvalidOperationException("The credential cannot be proved.");
+
+        /// <summary>
+        /// Overwrites the credentials of the handshake when the provider handed out copies
+        /// (<see cref="PasswordAuthenticationProvider.CredentialsAreCopies"/>).
+        /// </summary>
+        public void Dispose()
+        {
+            if (!_provider.CredentialsAreCopies)
+                return;
+
+            if (_initiatorPassword != null)
+                Array.Clear(_initiatorPassword, 0, _initiatorPassword.Length);
+            if (_responderPassword != null)
+                Array.Clear(_responderPassword, 0, _responderPassword.Length);
+        }
+
         public AuthenticationResult Process(object authData)
         {
             // Process runs at the trust boundary on data supplied by a remote peer.
@@ -91,6 +113,12 @@ namespace Esiur.Security.Authority.Providers
         {
             var remoteAuthData = (object[])authData;
             var localAuthData = new List<object>();
+
+            if (!_provider.SupportsMode(_mode))
+            {
+                _step = -1;
+                return new AuthenticationResult(AuthenticationRuling.Failed, null);
+            }
 
             if (_direction == AuthenticationDirection.Initiator)
             {
@@ -142,7 +170,7 @@ namespace Esiur.Security.Authority.Providers
                         }
 
                         // make salted hash of password.
-                        var hashedPassword = ComputeSha3(_initiatorPassword.Concat(_remoteSalt).ToArray());
+                        var hashedPassword = Prove(_initiatorPassword, _remoteSalt);
 
 
                         var expectedRemoteChallenge = ComputeSha3(_remoteNonce.Concat(hashedPassword)
@@ -318,7 +346,7 @@ namespace Esiur.Security.Authority.Providers
                         }
 
                         // make salted hash of password.
-                        var hashedPassword = ComputeSha3(_initiatorPassword.Concat(_remoteSalt).ToArray());
+                        var hashedPassword = Prove(_initiatorPassword, _remoteSalt);
 
                         // make hash challenge response.
                         var localChallenge = ComputeSha3(_localNonce.Concat(hashedPassword)
@@ -343,7 +371,7 @@ namespace Esiur.Security.Authority.Providers
                         var remoteChallenge = (byte[])remoteAuthData[0];
 
                         // make salted hash of password.
-                        var hashedPassword = ComputeSha3(_initiatorPassword.Concat(_remoteSalt).ToArray());
+                        var hashedPassword = Prove(_initiatorPassword, _remoteSalt);
 
                         // compare remote challenge
                         var expectedRemoteChallenge = ComputeSha3(_remoteNonce.Concat(hashedPassword)
@@ -524,7 +552,7 @@ namespace Esiur.Security.Authority.Providers
                         var remoteChallenge = (byte[])remoteAuthData[1];
 
                         // compute expected challenge response.
-                        var hashedPassword = ComputeSha3(_responderPassword.Concat(_remoteSalt).ToArray());
+                        var hashedPassword = Prove(_responderPassword, _remoteSalt);
 
                         var expectedRemoteChallenge = ComputeSha3(_remoteNonce.Concat(hashedPassword)
                                                    .Concat(_localNonce)
@@ -629,7 +657,7 @@ namespace Esiur.Security.Authority.Providers
                         var remoteChallenge = (byte[])remoteAuthData[1];
 
                         // compute expected challenge response.
-                        var hashedPassword = ComputeSha3(_responderPassword.Concat(remoteSalt).ToArray());
+                        var hashedPassword = Prove(_responderPassword, remoteSalt);
 
                         // compare remote challenge
                         var expectedRemoteChallenge = ComputeSha3(_remoteNonce.Concat(_initiatorPassword)

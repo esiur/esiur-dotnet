@@ -13,7 +13,43 @@ namespace Esiur.Security.Authority.Providers
         /// </summary>
         public const string ProtocolName = "password-sha3-v1";
 
-        public string DefaultName => ProtocolName;
+        public virtual string DefaultName => ProtocolName;
+
+        /// <summary>
+        /// Whether a handshake in <paramref name="mode"/> may run; one in another mode fails.
+        /// Every mode of <c>password-sha3-v1</c> by default.
+        /// </summary>
+        protected internal virtual bool SupportsMode(AuthenticationMode mode) => true;
+
+        /// <summary>
+        /// Whether the credentials this provider hands a handshake are copies it does not keep,
+        /// so that the handler may overwrite them when it is disposed. <c>false</c> by default: a
+        /// password provider may hand out the arrays of its own cache.
+        /// </summary>
+        protected internal virtual bool CredentialsAreCopies => false;
+
+        /// <summary>
+        /// What the side that knows the credential computes from it and the peer's salt, where
+        /// <c>password-sha3-v1</c> computes <c>SHA3-256(credential ‖ salt)</c>. <c>null</c> fails
+        /// the handshake. A protocol that reuses this handshake (<c>token-sha3-v1</c>) overrides it.
+        /// </summary>
+        protected internal virtual byte[] ProveCredential(byte[] credential, byte[] salt)
+        {
+            if (credential == null || salt == null)
+                return null;
+
+            var material = new byte[credential.Length + salt.Length];
+            try
+            {
+                Buffer.BlockCopy(credential, 0, material, 0, credential.Length);
+                Buffer.BlockCopy(salt, 0, material, credential.Length, salt.Length);
+                return PasswordAuthenticationHandler.ComputeSha3(material);
+            }
+            finally
+            {
+                Array.Clear(material, 0, material.Length);
+            }
+        }
 
         /// <summary>
         /// Creates the salted credential stored by a server for the
