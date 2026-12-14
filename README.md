@@ -8,7 +8,7 @@ Esiur is a distributed resource framework for building real-time services withou
 maintaining a separate RPC contract. A resource can expose properties, methods,
 events, records, and related resources over the self-describing EP protocol.
 
-Version 3 focuses on a smaller public API, first-class ASP.NET Core hosting,
+Version 4 (now `4.0.0-preview.1`) focuses on a smaller public API, first-class ASP.NET Core hosting,
 extensible authentication, authenticated encryption, bounded resource usage, and
 predictable lifecycle behavior. The protocol remains designed for multiple
 language implementations: wire concepts and protocol names stay consistent,
@@ -30,7 +30,7 @@ while each implementation can present idiomatic awaitables such as .NET
 
 ## Packages
 
-All first-party v3 packages share major version `3` to make compatibility clear.
+All first-party packages share major version `4` to make compatibility clear.
 
 | Package | Purpose | Target framework |
 | --- | --- | --- |
@@ -219,7 +219,7 @@ Esiur environment.
 
 ## Resource revisions and historical events
 
-Esiur 3 uses one ordered cursor for every observable change made by a resource:
+Esiur uses one ordered cursor for every observable change made by a resource:
 
 ```text
 (generation UUID, resource-wide revision)
@@ -258,8 +258,9 @@ The bundled memory, temporary, and current EntityCore adapters use a bounded
 10,000-entry process-local journal per resource. A deployment requiring replay
 across producer restarts must use a durable implementation of that interface.
 
-This changes the EP v3 attach, reattach, subscribe, notification, and journal
-request shapes. All communicating v3 peers must be upgraded together.
+These cursors are part of the attach, reattach, subscribe, notification, and
+journal request shapes of EP protocol version 2. All communicating peers must
+speak the same protocol version.
 
 ## Authentication and encryption
 
@@ -299,7 +300,7 @@ plaintext bytes after use and protect the stored verifier like a password: it
 is sufficient to authenticate through the `password-sha3-v1` protocol if
 stolen.
 
-Esiur v3 currently includes these canonical protocol names:
+Esiur 4 currently includes these canonical protocol names:
 
 | Protocol | Role |
 | --- | --- |
@@ -318,7 +319,7 @@ must implement atomic compare-and-rotate behavior.
 
 Applications with custom protocols can implement `IAuthenticationProvider` and
 register the provider through `UseAuthentication`. Protocol names are exact and
-case-sensitive; v3 does not negotiate legacy aliases.
+case-sensitive; Esiur does not negotiate legacy aliases.
 
 ## Entity Framework Core 10
 
@@ -384,17 +385,21 @@ translation without requiring external database servers.
 ## Generate typed client models
 
 EP is self-describing, so clients can work dynamically or generate strongly
-typed models. Install the v3 CLI as a .NET tool:
+typed models. Install the CLI as a .NET tool:
 
 ```shell
 dotnet tool install --global Esiur.CLI --version 4.0.0-preview.1
-esiur get-template "ep://localhost/sys/counter" --dir Generated
+esiur --endpoint "ep://localhost" generate typescript sys/counter --out counter.ts
 ```
 
-Use `--async-setters` to generate asynchronous property setters. The CLI also
-accepts `--username` and `--password`, but command-line secrets may be visible
-to other processes or shell history; prefer a safer credential workflow when
-the environment is shared.
+`esiur generate typescript <path> [--out <file>]` writes TypeScript stubs for a
+remote resource's definition (TypeScript is the only generator target today);
+without `--out` it writes to standard output. The CLI also browses and inspects
+resources (`query`, `describe`, `get`) and keeps connection profiles (`login`,
+`profile`); passwords are prompted for or read with `--password-stdin`, never
+taken on the command line. See [`Tools/Esiur.CLI/README.md`](Tools/Esiur.CLI/README.md)
+or `esiur --help`. In C#, the `[Resource]` source generator and dynamic proxies
+cover typed access without a generation step.
 
 ## Runtime limits and security defaults
 
@@ -446,19 +451,58 @@ PPAP registration rotation, encrypted records, resource attachment limits,
 connection admission, WebSockets, ASP.NET Core hosting, Warehouse lifecycle,
 and EF Core provider integration.
 
-## Version 3 compatibility
+### Building packages locally
 
-Version 3 is an intentional compatibility boundary:
+`dotnet pack` builds each project before packing it:
 
-- All distributed first-party packages use major version `3`.
+```shell
+dotnet pack Libraries/Esiur/Esiur.csproj -c Release -o artifacts/nuget
+dotnet pack Integrations/Esiur.AspNetCore/Esiur.AspNetCore.csproj -c Release -o artifacts/nuget
+dotnet pack Stores/Esiur.Stores.EntityCore/Esiur.Stores.EntityCore.csproj -c Release -o artifacts/nuget
+```
+
+Add `-p:Version=4.0.0-local.1` to give a local build its own version, and use
+the output folder as a package source (`dotnet add package Esiur --source
+artifacts/nuget --version 4.0.0-local.1`). `dotnet build` no longer writes
+packages; the projects used to set `GeneratePackageOnBuild`, which made
+`dotnet pack` skip compiling and pack whatever was left in `bin`.
+
+## Version 4 compatibility
+
+Version 4 is an intentional compatibility boundary:
+
+- All distributed first-party packages use major version `4`.
+- Peers speak EP protocol version 2 and refuse a peer of another protocol
+  version during the handshake ([`docs/protocol-compatibility.md`](docs/protocol-compatibility.md)).
 - ASP.NET Core applications use `AddEsiur` and `MapEsiur` instead of the legacy integration.
 - Authentication and encryption providers negotiate canonical protocol names without aliases.
 - EntityCore targets .NET 10 and EF Core 10.
-- Legacy packet and hosting APIs removed during the v3 cleanup are not retained as compatibility shims.
+- Legacy packet and hosting APIs are not retained as compatibility shims.
 
-Within the v3 family, minor and patch package versions may advance
+Within the 4.x family, minor and patch package versions may advance
 independently. Consumers should keep the same major version across Esiur
-packages.
+packages. [`CHANGELOG.md`](CHANGELOG.md) lists the changes of each release.
+
+## Migrating from 2.x
+
+| 2.x | 4.x |
+| --- | --- |
+| The static `Warehouse` | A `Warehouse` instance: `var warehouse = new Warehouse();` then `warehouse.Put`, `warehouse.Get`, `warehouse.Open`, `warehouse.Close`. Use one per isolated runtime. |
+| `Warehouse.PutTemplate`, `TypeTemplate` | `warehouse.RegisterLocalTypeDef`, `TypeDef` (`LocalTypeDef` for local types); `warehouse.GetLocalTypeDefByType(type)` finds one. |
+| `DistributedServer`, `DistributedConnection`, `DistributedResource` | `EpServer`, `EpConnection`, `EpResource` |
+| `IResource.Trigger(ResourceTrigger)` | `IResource.Handle(ResourceOperation, IResourceContext)` |
+| `IMembership` on the server | Authentication providers (`IAuthenticationProvider`, `PasswordAuthenticationProvider`, PPAP) registered with `warehouse.RegisterAuthenticationProvider` and allowed by `EpServer.AllowedAuthenticationProviders`; anonymous sessions only with `EpServer.AllowUnauthorizedAccess`. A provider's `Login(Session)` can refuse a session. |
+| `iip://host/path`, WebSocket subprotocol `iip` | `ep://host/path`, WebSocket subprotocol `EP` (exact case) |
+| Default port `10518` | Default port `51018` |
+| ASP.NET Core `app.UseEsiur(...)` middleware | `builder.Services.AddEsiur(...)` and `app.MapEsiur("/esiur")` (see [`Integrations/Esiur.AspNetCore`](Integrations/Esiur.AspNetCore/README.md)); an EF Core store with `services.AddEntityStore<TContext>(...)` |
+| `Map<KT, VT>.FromDictionary(dictionary)` | Still there, and `new Map<KT, VT>(dictionary)`; both copy the entries, as `Map` is a `Dictionary` now. |
+| `[Annotation("a", "b", ...)]` with several lines | `[Annotation(key, value)]` is a key and a value now; use one `[Annotation(key, value)]` per key (`AllowMultiple`), or a single `[Annotation("line 1\nline 2")]`. Two unkeyed annotations on one member collide. |
+
+Values encoded by the 2.x codec cannot be read by 4.x, and record type ids are
+assigned per process, so they are not stable across processes or restarts. Do
+not use the Esiur codec as a database or file storage format: store data in
+your own schema (for example through `Esiur.Stores.EntityCore`) and let Esiur
+carry it on the wire.
 
 ## License
 

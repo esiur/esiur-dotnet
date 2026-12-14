@@ -46,6 +46,15 @@
   `InvalidOperationException` that says so instead of a `NullReferenceException`. A store with no
   getter and the `manageLifecycle: false` validation now say what to do. Both READMEs describe it;
   the EntityCore one names version 4.0.0-preview.1.
+- **`dotnet pack` packs current binaries.** The packable projects (`Esiur`, `Esiur.Serving`,
+  `Esiur.AspNetCore`, `Esiur.Stores.EntityCore`, `Esiur.Stores.MongoDB`) no longer set
+  `GeneratePackageOnBuild`: with it, NuGet's pack targets leave `Build` out of `dotnet pack`, which
+  then packed whatever was in `bin` (a stale package). `dotnet build` no longer writes packages.
+  The README has a "Building packages locally" note.
+- **README.** It describes version 4, documents `esiur generate typescript` in place of the removed
+  `get-template`, and has a "Migrating from 2.x" section (instance `Warehouse`, `TypeDef`,
+  `EpServer`/`EpConnection`, `Handle`, authentication providers, `ep://` and `EP`, port 51018,
+  `AddEsiur`/`MapEsiur`, `Map.FromDictionary`, annotations, and why the codec is no storage format).
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where
