@@ -58,6 +58,10 @@ public class MemoryStore : IStore, IResourceJournalStore
         return null;
     }
 
+    // The path below this store a resource was put at, without the store's name.
+    string RelativePath(IResource resource)
+        => resource.Instance?.Store == this ? resource.Instance.Variables["link"] as string : null;
+
     public AsyncReply<IResource> Get(string path)
     {
 
@@ -146,12 +150,12 @@ public class MemoryStore : IStore, IResourceJournalStore
     {
         var parentLink = ReferenceEquals(resource, this)
             ? string.Empty
-            : (Link(resource) ?? string.Empty).Trim('/');
+            : (RelativePath(resource) ?? string.Empty).Trim('/');
         var prefix = parentLink.Length == 0 ? string.Empty : parentLink + "/";
 
         var children = resources
             .Where(entry => entry.Value is T)
-            .Select(entry => new { Resource = (T)entry.Value, Link = Link(entry.Value)?.Trim('/') })
+            .Select(entry => new { Resource = (T)entry.Value, Link = RelativePath(entry.Value)?.Trim('/') })
             .Where(entry => entry.Link is not null && entry.Link.StartsWith(prefix, StringComparison.Ordinal))
             .Where(entry =>
             {

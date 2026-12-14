@@ -34,6 +34,19 @@ public sealed class ResourceLinkTests
     }
 
     [Fact]
+    public async Task MemoryStoreChildren_AreFoundByPathBelowTheStore()
+    {
+        var warehouse = new Warehouse();
+        var store = await warehouse.Put("sys", new MemoryStore());
+        var child = await warehouse.Put("sys/child", new Esiur.Resource.Resource());
+        await warehouse.Put("sys/child/grandchild", new Esiur.Resource.Resource());
+
+        var children = await store.Instance.Children<IResource>();
+
+        Assert.Equal(new IResource[] { child }, children);
+    }
+
+    [Fact]
     public async Task StoreLink_IsItsName()
     {
         var warehouse = new Warehouse();
