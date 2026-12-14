@@ -173,6 +173,21 @@ The `ep://` URL identifies the logical connection and resource path;
 `WebSocketUri` identifies the transport endpoint. Esiur automatically requests
 the case-sensitive `EP` WebSocket subprotocol.
 
+Each `Get` of an `ep://` URL opens its own connection; Esiur does not reuse an
+open one, because the context (identity, authentication, encryption, transport)
+decides what a connection may do. To resolve several resources, open the
+connection once and ask it for each path, which also stays within the server's
+per-address connection limits:
+
+```csharp
+var connection = await client.Get<EpConnection>(
+    "ep://localhost:8080",
+    new EpConnectionContext { WebSocketUri = new Uri("ws://localhost:8080/esiur") });
+
+dynamic counter = await connection.Get("sys/counter");
+dynamic other = await connection.Get("sys/other");
+```
+
 For native TCP, omit `WebSocketUri`. Esiur uses port `51018` when the logical
 URL omits a port:
 

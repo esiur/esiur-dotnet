@@ -933,6 +933,14 @@ public class Warehouse
     /// Get a resource by its path.
     /// Resource path is sperated by '/' character, e.g. "system/http".
     /// </summary>
+    /// <remarks>
+    /// A URL such as <c>ep://host/sys/service</c> opens a new connection every time, even when one
+    /// to the same host is open, because the context (identity, authentication, encryption,
+    /// transport) decides what the connection may do and is not compared. If the lookup of the
+    /// path fails, that connection is removed. To resolve several paths over one connection, get
+    /// the connection once, <c>Get&lt;EpConnection&gt;("ep://host", context)</c>, and call its
+    /// <c>Get(path)</c>; the server's per-address connection limits count connections, not paths.
+    /// </remarks>
     /// <param name="path"></param>
     /// <returns>Resource instance.</returns>
     public async AsyncReply<T> Get<T>(string path, IResourceContext resourceContext = null)

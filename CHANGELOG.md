@@ -39,6 +39,11 @@
 - **The attached-resource limit is checked without walking every resource.** The check used the
   live count of all attached resources on every attach; it now compares the number of entries, an
   upper bound, and prunes collected entries only when that bound reaches the limit.
+- **Documented: one connection per `ep://` URL `Get`.** `Warehouse.Get("ep://host/path")` keeps
+  opening a new connection each time; reusing an open one would have to match the identity,
+  authentication, encryption and transport of the context, and a failed path lookup removes the
+  connection. The XML docs and the README now say so and show `Get<EpConnection>("ep://host")`
+  followed by `connection.Get(path)` as the way to resolve several paths over one connection.
 - **`IAuthenticationProvider.Login` can refuse a session.** It is now asked after the handshake
   succeeded and before the session is published, and its reply is waited for: `false`, an error or
   a `null` reply refuses the session. A responder answers `ErrorTerminate` with "Authentication
