@@ -57,6 +57,13 @@ public class EsiurProxyRewrite : IModelFinalizingConvention
         var id = properties.First();
 
         var options = dbContextOptions.FindExtension<EsiurExtensionOptions>();
+
+        if (options.Store.Instance == null || !options.Store.Initialized)
+            throw new InvalidOperationException(
+                $"`{entityType.ClrType.Name}` is an Esiur resource and cannot be loaded before its "
+                + "EntityStore is in an open Warehouse (under ASP.NET Core, before the host started "
+                + "Esiur).");
+
         var manager = options.Store.Instance.Managers.Count > 0 ? options.Store.Instance.Managers.First() : null;
 
         var cache = options.Store.GetById(entityType.ClrType, id);

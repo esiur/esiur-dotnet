@@ -53,13 +53,21 @@ public class EsiurExtensionOptions : IDbContextOptionsExtension
 
     DbContextOptionsExtensionInfo _info;
     EntityStore _store;
-    Warehouse _warehouse;
 
     public DbContextOptionsExtensionInfo Info => _info;
 
     public EntityStore Store => _store;
 
-    public Warehouse Warehouse => _warehouse;
+    /// <summary>
+    /// The Warehouse that holds <see cref="Store"/>. Read when it is needed, not when the options
+    /// are built, so that a DbContext's options may be built before the store is put in a
+    /// Warehouse (as under ASP.NET Core hosting, where the host puts it when it starts).
+    /// </summary>
+    public Warehouse Warehouse => _store.Instance?.Warehouse
+        ?? throw new InvalidOperationException(
+            "The EntityStore is not in a Warehouse yet. Resources are materialized only after the "
+            + "store was put in a Warehouse and the Warehouse was opened (under ASP.NET Core, once "
+            + "the host started Esiur).");
 
     public void ApplyServices(IServiceCollection services)
     {
@@ -86,8 +94,7 @@ public class EsiurExtensionOptions : IDbContextOptionsExtension
     public EsiurExtensionOptions(EntityStore store)
     {
         _info = new ExtensionInfo(this);
-        _store = store;
-        _warehouse = store.Instance.Warehouse;
+        _store = store ?? throw new ArgumentNullException(nameof(store));
     }
 
 

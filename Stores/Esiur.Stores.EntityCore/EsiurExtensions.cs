@@ -63,8 +63,10 @@ public static class EsiurExtensions
         if (store == null)
             throw new Exception("Store not set, please call 'UseEsiur' on your DbContextOptionsBuilder.");
 
-        if (!store.Initialized)
-            throw new Exception("Store not initialized. Make sure the Warehouse is open");
+        if (store.Instance == null || !store.Initialized)
+            throw new InvalidOperationException(
+                "The EntityStore is not initialized: put it in a Warehouse and open the Warehouse "
+                + "(under ASP.NET Core, wait until the host started Esiur).");
 
         var manager = store.Instance.Managers.FirstOrDefault();// > 0 ? store.Instance.Managers.First() : null;
 

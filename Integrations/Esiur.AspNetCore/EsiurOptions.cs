@@ -193,7 +193,9 @@ internal sealed class EsiurOptionsValidator : IValidateOptions<EsiurOptions>
         {
             failures.Add(
                 "When ManageWarehouseLifecycle is false, attach and initialize the server and " +
-                "resources before registering Esiur with ASP.NET Core.");
+                "resources before registering Esiur with ASP.NET Core; AddResource and " +
+                "AddMemoryStore are not available. To let the host put a store such as an " +
+                "EntityStore in the Warehouse, keep the default lifecycle and use AddResource.");
         }
 
         if (options.Server?.AllowedAuthenticationProviders is null)

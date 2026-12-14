@@ -76,6 +76,48 @@ it during graceful shutdown. Shutdown stops admission and drains or aborts activ
 WebSockets before resource termination begins. Configuration is validated when
 the host starts.
 
+## Hosting an Entity Framework Core store
+
+An `EntityStore` (package `Esiur.Stores.EntityCore`) is a root store like
+`sys`: register it with `AddEntityStore<TContext>` and let the host put it in
+the Warehouse with `AddResource`, under the name its links start with:
+
+```csharp
+using Esiur.Stores.EntityCore;
+using Microsoft.EntityFrameworkCore;
+
+builder.Services.AddEntityStore<MailDbContext>((services, options) =>
+    options.UseNpgsql(builder.Configuration.GetConnectionString("Mail")));
+
+builder.Services.AddEsiur(esiur => esiur
+    .AddMemoryStore("sys")
+    .AddResource("ent", services => services.GetRequiredService<EntityStore>())
+    .UsePasswordAuthentication(/* ... */));
+```
+
+`AddEntityStore` registers an `IDbContextFactory<MailDbContext>` whose options
+end with `UseEsiur(store)`, and wires the store's DbContext getter. The host
+puts the store in the Warehouse and opens it when it starts; links of its
+resources are `ent/{TypeName}/{id}` and `Warehouse.Get` resolves them. A
+context can be created before that (for migrations, for example), but loading
+or adding a resource needs the open Warehouse and fails with a clear error
+before it. Keep the default `ManageWarehouseLifecycle`: with
+`UseWarehouse(warehouse, manageLifecycle: false)` the host adds no resources,
+so the store, the server and the Warehouse must all be set up and opened by
+the application first.
+
+## Logging
+
+While the host runs, Esiur's own log (`Esiur.Misc.Global.SystemLog`) is
+forwarded to the host's `ILogger` under the category `Esiur.{source}`, for
+example `Esiur.EpConnection` or `Esiur.EpConnection.Login`, at the levels
+`Debug`, `Warning` and `Error`. Filter it like any other category
+(`"Logging": { "LogLevel": { "Esiur": "Warning" } }`). Turn it off with
+`ForwardSystemLog(false)`. The core library also writes every entry to the
+console; set `Global.LogToConsole = false` to stop that once the host's logging
+receives them. The log is process-wide: a host forwards the entries of every
+Warehouse in the process.
+
 ## Browser origin policy
 
 Call `UseWebSockets` before the mapped endpoint. The Esiur endpoint accepts
@@ -167,6 +209,16 @@ still make known and unknown lookups take comparable time and apply handshake
 rate limits; the shortcut cannot hide timing differences in the application's
 credential store. Identities and domains are limited to 512 UTF-8 bytes before
 the application callback runs.
+
+To customize the shortcut, derive from the public
+`CallbackPasswordAuthenticationProvider`: override `FindCredential` for the
+lookup and `Login` to refuse a session after a successful handshake (an
+answer of `false` closes it with the error wrong credentials get), and
+register it with `UseAuthentication(provider)`. The identity bounds and the
+unknown-account handling stay as they are. A provider derived directly from
+`PasswordAuthenticationProvider` can call the protected
+`CreateUnknownAccountCredential(identity, domain)` for the same unknown-account
+material.
 
 Create each stored value once during account enrollment with
 `PasswordAuthenticationProvider.CreateCredential(passwordBytes)`, persist its

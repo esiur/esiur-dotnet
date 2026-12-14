@@ -36,6 +36,16 @@
 - **`Map` from a dictionary again.** `Map<KT, VT>.FromDictionary(IDictionary<KT, VT>)` and a
   `Map(IDictionary<KT, VT>)` constructor are back. `Map` is a `Dictionary` now, so they copy the
   entries (and a `Dictionary`'s comparer) instead of wrapping the dictionary as 2.x did.
+- **Hosting an `EntityStore` under `AddEsiur`.** `services.AddEntityStore<TContext>((sp, options)
+  => ...)` registers a singleton `EntityStore` and an `IDbContextFactory<TContext>` whose options
+  end with `UseEsiur(store)`, and sets the store's DbContext getter when the store is resolved; the
+  host puts it in the Warehouse with `AddResource("ent", sp => sp.GetRequiredService<EntityStore>())`
+  and opens it. `UseEsiur(store)` no longer needs the store to be in a Warehouse already
+  (`EsiurExtensionOptions.Warehouse` is read when used), so a context can be built before the host
+  starts; loading or adding a resource before the store is in an open Warehouse fails with an
+  `InvalidOperationException` that says so instead of a `NullReferenceException`. A store with no
+  getter and the `manageLifecycle: false` validation now say what to do. Both READMEs describe it;
+  the EntityCore one names version 4.0.0-preview.1.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where

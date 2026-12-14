@@ -18,11 +18,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\Stores\Esiur.Stores.EntityCore\Esiur.Stores.EntityCore.csproj" />
+    <ProjectReference Include="..\..\..\Integrations\Esiur.AspNetCore\Esiur.AspNetCore.csproj" />
   </ItemGroup>
 
 </Project>

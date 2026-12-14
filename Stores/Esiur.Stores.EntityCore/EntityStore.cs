@@ -259,7 +259,10 @@ public class EntityStore : IStore, IResourceJournalStore
         {
 
             if (Getter == null)
-                throw new Exception("Getter is not set for the store.");
+                throw new InvalidOperationException(
+                    $"EntityStore `{Instance?.Name}` has no DbContext getter. Set "
+                    + "EntityStore.Getter, pass one to UseEsiur(store, getter), or register the store "
+                    + "with services.AddEntityStore<TContext>(...).");
             //  DbContextProvider = () => Activator.CreateInstance(Options.Options.ContextType, Options.Options) as DbContext;
 
 
