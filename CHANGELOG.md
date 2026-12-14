@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Session tokens** (docs/session-token.md). A client signs in once with its password, asks for a
+  token (`EpConnection.RequestToken(lifetime, label)`), and reconnects with the authentication
+  protocol `token-sha3-v1` and a `SessionTokenCredentialProvider` from then on, without the
+  password. The secret is derived on both sides from the session key
+  (`SHA3-256("esiur-session-token-v1" ‖ SessionKey ‖ IdBytes)`) and never sent; the node keeps a
+  verifier in an `ISessionTokenStore` (`InMemorySessionTokenStore` is included). The request
+  `Token` (0xD) has the actions `Issue`, `Renew` and `Revoke`; revoking closes the sessions opened
+  with the token. Policy is `SessionTokenOptions` (8 h default, 30 d maximum, optional idle
+  timeout, 16 per account with least-recently-used eviction, `CanIssue`, 10 requests a minute per
+  connection). A node lists feature 5 `SessionToken` when a `SessionTokenAuthenticationProvider` is
+  registered and `token-sha3-v1` allowed (`EpServer.SessionTokenProvider`); `Esiur.AspNetCore` adds
+  `UseSessionTokens(store, options => ...)`. On a token session `RemoteIdentity` is the account,
+  `Session.TokenId` the token, and its attributes are in `Session.Variables`. A wire addition under
+  a feature number; the base version does not change.
+- **`PasswordAuthenticationHandler` serves protocols that reuse its handshake.** Its `Protocol` is
+  its provider's `DefaultName`, now virtual, and the provider has `SupportsMode`,
+  `ProveCredential` and `CredentialsAreCopies` for a protocol such as `token-sha3-v1`. Nothing
+  changes for `password-sha3-v1`.
+- **`EpConnectionContext.AuthenticationProvider`** gives a connection its own credential provider
+  in place of the one its warehouse has registered under `AuthenticationProtocol`.
+- **A client with no credential to offer fails its open.** When the authentication provider has no
+  credential at connect time, the open fails with `AccessDenied` ("Authentication initialization
+  failed.") and a reconnect does not try again; the exception used to be thrown out of the socket's
+  connect callback.
 - **`Token` (0xD) is answered.** The reserved request was read and never answered, so a caller
   waited until its own timeout. A node without a session-token store now answers it, with or
   without arguments, with `NotSupported` (docs/session-token.md, "Compatibility").

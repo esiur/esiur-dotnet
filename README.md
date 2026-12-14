@@ -320,6 +320,7 @@ Esiur 4 currently includes these canonical protocol names:
 | Protocol | Role |
 | --- | --- |
 | `password-sha3-v1` | Simple password challenge-response for initializer, responder, or dual identity authentication |
+| `token-sha3-v1` | A session token in place of the password, after one password sign-in (initializer identity) |
 | `ppap-mlkem768-v1` | ML-KEM-768 authentication with password-derived or static identities |
 | `aes-gcm` | AES-256-GCM record protection derived from the authenticated session key |
 
@@ -331,6 +332,51 @@ encapsulation key. Successful rotation is performed only through a dedicated
 exchange after encryption is active, preventing the registration nonce from
 becoming a permanent network identifier. Persistent PPAP registration stores
 must implement atomic compare-and-rotate behavior.
+
+### Session tokens
+
+A client that must stay signed in across reconnects and page reloads without
+keeping the password signs in once, asks for a session token, and connects with
+the token from then on ([docs/session-token.md](docs/session-token.md)). The
+token's secret never crosses the wire: both sides derive it from the session key
+of the password session, and the node keeps only a verifier. Tokens expire,
+can be renewed, and can be revoked one by one or all at once for an account;
+revoking closes the sessions opened with them.
+
+```csharp
+// Node: next to the password provider (ASP.NET Core: esiur.UseSessionTokens(store)).
+var tokens = new SessionTokenAuthenticationProvider(
+    new InMemorySessionTokenStore(),
+    new SessionTokenOptions { MaximumLifetime = TimeSpan.FromDays(14) });
+warehouse.RegisterAuthenticationProvider(tokens);
+server.AllowedAuthenticationProviders = new[]
+{
+    PasswordAuthenticationProvider.ProtocolName,
+    SessionTokenAuthenticationProvider.ProtocolName,
+};
+
+// Client, once, on a password session:
+SessionToken token = await connection.RequestToken(TimeSpan.FromHours(8), "laptop");
+// keep token.Id, token.Secret and token.Expiry; forget the password
+
+// Client, from then on:
+var ep = await client.Get<EpConnection>("ep://example.com", new EpConnectionContext
+{
+    AuthenticationMode = AuthenticationMode.InitializerIdentity,
+    Domain = "example.com",
+    AuthenticationProvider = new SessionTokenCredentialProvider(token),
+    AutoReconnect = true,
+});
+
+SessionToken renewed = await ep.RenewToken();   // the old one stops working
+await ep.RevokeToken();                         // sign out: the node closes the session
+```
+
+On the node a token session's `RemoteIdentity` is the account, `Session.TokenId`
+is the token, and the token's attributes (`SetAttributes`) are in
+`Session.Variables`. Call `tokens.RevokeAll(identity, domain)` when a password
+changes. The store is as sensitive as a password table, and a durable one must
+answer `Find` from memory or a cache: it runs during the handshake.
 
 Applications with custom protocols can implement `IAuthenticationProvider` and
 register the provider through `UseAuthentication`. Protocol names are exact and
