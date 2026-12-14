@@ -38,6 +38,12 @@ public interface IStore : IResource
 {
     AsyncReply<IResource> Get(string path); 
     AsyncReply<bool> Put(IResource resource, string path);
+    /// <summary>
+    /// The permanent link of a resource this store holds: a path that starts with this store's
+    /// name (<c>{store}/...</c>) and that <see cref="Warehouse.Get{T}(string, IResourceContext)"/>
+    /// resolves back to the resource. The warehouse passes <see cref="Get(string)"/> the part
+    /// after the store's name. <see cref="Instance.Link"/> returns this value unchanged.
+    /// </summary>
     string Link(IResource resource);
     //bool Record(IResource resource, string propertyName, object value, ulong? age, DateTime? dateTime);
     bool Modify(IResource resource, PropertyDef propertyDef, object value, ulong? age, DateTime? dateTime);

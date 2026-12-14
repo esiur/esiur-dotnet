@@ -48,6 +48,12 @@ public class TemporaryStore : IStore, IResourceJournalStore
 
     public AsyncReply<IResource> Get(string path)
     {
+        // Link gives {store}/{instance id}; resolve that before falling back to names.
+        if (uint.TryParse(path, out var id)
+            && resources.TryGetValue(id, out var byId)
+            && byId.IsAlive)
+            return new AsyncReply<IResource>(byId.Target as IResource);
+
         foreach (var r in resources)
             if (r.Value.IsAlive && (r.Value.Target as IResource).Instance.Name == path)
                 return new AsyncReply<IResource>(r.Value.Target as IResource);

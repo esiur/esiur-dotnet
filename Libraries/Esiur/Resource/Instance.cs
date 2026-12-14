@@ -1324,7 +1324,9 @@ public class Instance
 	public bool IsDestroyed { get; private set; }
 
 	/// <summary>
-	/// The unique and permanent link to the resource.
+	/// The unique and permanent link to the resource: the path that
+	/// <see cref="Warehouse.Get{T}(string, IResourceContext)"/> resolves back to it. It is the
+	/// store's <see cref="IStore.Link(IResource)"/>, which starts with the store's name.
 	/// </summary>
 	public string Link
 	{
@@ -1336,7 +1338,7 @@ public class Instance
 				if (res == res.Instance.store)
 					return name; // root store
 				else
-					return store.Instance.name + "/" + store.Link(res);
+					return store.Link(res);
 			}
 			else
 				return null;

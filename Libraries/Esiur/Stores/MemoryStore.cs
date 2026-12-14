@@ -51,10 +51,10 @@ public class MemoryStore : IStore, IResourceJournalStore
 
     public string Link(IResource resource)
     {
+        // A link starts with the store's name (IStore.Link), so Warehouse.Get resolves it.
         if (resource.Instance.Store == this)
-            return (string)resource.Instance.Variables["link"];
+            return this.Instance.Name + "/" + (string)resource.Instance.Variables["link"];
 
-        //    return this.Instance.Name + "/$" + resource.Instance.Id;
         return null;
     }
 
@@ -74,7 +74,7 @@ public class MemoryStore : IStore, IResourceJournalStore
         else
         {
             foreach (var r in resources)
-                if (Link(r.Value) == path)//.Value.Instance.Name == path)
+                if ((string)r.Value.Instance.Variables["link"] == path)
                     return new AsyncReply<IResource>(r.Value);
         }
 

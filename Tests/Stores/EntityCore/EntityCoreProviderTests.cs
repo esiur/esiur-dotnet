@@ -46,6 +46,10 @@ public sealed class EntityCoreProviderTests
             Assert.Same(added, loaded);
             Assert.Equal("SQLite resource", loaded.Name);
             Assert.NotNull(await warehouse.Get<IResource>($"database/{nameof(ProviderResource)}/{added.Id}"));
+
+            // The link is {store}/{TypeName}/{id}, once, and resolves to the same instance.
+            Assert.Equal($"database/{nameof(ProviderResource)}/{added.Id}", loaded.Instance!.Link);
+            Assert.Same(loaded, await warehouse.Get<IResource>(loaded.Instance.Link));
         }
         finally
         {

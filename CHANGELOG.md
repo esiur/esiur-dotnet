@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Resource links are `{store}/...` once.** `IStore.Link` returns the whole link, starting with
+  the store's name, and `Instance.Link` returns it unchanged; it used to prepend the store's name a
+  second time, so an `EntityStore` resource linked as `ent/ent/Message/5`, in attach replies too,
+  and `Warehouse.Get` could not resolve it. `MemoryStore.Link` now includes its name as the others
+  do, and `TemporaryStore.Get` resolves the `{store}/{instance id}` its `Link` gives. A custom
+  store whose `Link` returned a path without its name must now add it.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where
