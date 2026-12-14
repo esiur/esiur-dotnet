@@ -273,6 +273,10 @@ partial class EpConnection
     KeyList<uint, WeakReference<EpResource>> _suspendedResources = new KeyList<uint, WeakReference<EpResource>>();
     KeyList<uint, FetchRequestInfo<EpResource, uint>> _resourceRequests = new KeyList<uint, FetchRequestInfo<EpResource, uint>>();
 
+    // Top-level attaches waiting for a pending slot, in order, and their replies by id.
+    readonly Queue<uint> _attachmentQueue = new Queue<uint>();
+    readonly Dictionary<uint, AsyncReply<EpResource>> _queuedAttachments = new Dictionary<uint, AsyncReply<EpResource>>();
+
     // Wait-for graph for in-flight resource fetches: maps a resource id to the set of in-flight
     // child resource ids its attachment is currently blocked on. Used to detect genuine cycles
     // (e.g. two concurrent fetches A<->B) so a placeholder can break the deadlock, while
@@ -4727,10 +4731,72 @@ partial class EpConnection
         AsyncReply<EpResource> reply,
         Exception exception)
     {
-        _resourceRequests.Remove(id);
+        ReleaseResourceRequest(id);
         _neededResources.Remove(id);
         ClearResourceFetchNode(id);
         reply.TriggerError(exception);
+    }
+
+    /// <summary>
+    /// Ends the pending attach of <paramref name="id"/> and starts queued attaches that now
+    /// fit under <c>MaximumPendingAttachmentsPerConnection</c>.
+    /// </summary>
+    void ReleaseResourceRequest(uint id)
+    {
+        _resourceRequests.Remove(id);
+        StartQueuedAttachments();
+    }
+
+    void StartQueuedAttachments()
+    {
+        while (true)
+        {
+            uint id;
+            AsyncReply<EpResource> queued;
+
+            lock (_resourceRequests.SyncRoot)
+            {
+                var limit = ParsingWarehouse.Configuration.ResourceAttachments
+                    .MaximumPendingAttachmentsPerConnection;
+
+                if (_attachmentQueue.Count == 0
+                    || (limit > 0 && _resourceRequests.Count >= limit))
+                    return;
+
+                id = _attachmentQueue.Dequeue();
+                queued = _queuedAttachments[id];
+                _queuedAttachments.Remove(id);
+            }
+
+            FetchResource(id, null)
+                .Then(resource => queued.Trigger(resource))
+                .Error(ex => queued.TriggerError(ex));
+        }
+    }
+
+    /// <summary>Fails every queued attach, when the connection closes.</summary>
+    internal void FailQueuedAttachments(Exception exception)
+    {
+        AsyncReply<EpResource>[] queued;
+
+        lock (_resourceRequests.SyncRoot)
+        {
+            queued = _queuedAttachments.Values.ToArray();
+            _queuedAttachments.Clear();
+            _attachmentQueue.Clear();
+        }
+
+        foreach (var reply in queued)
+        {
+            try
+            {
+                reply.TriggerError(exception);
+            }
+            catch (Exception ex)
+            {
+                Global.Log(ex);
+            }
+        }
     }
 
     private bool TryReserveResourceAttachment(
@@ -4748,38 +4814,40 @@ partial class EpConnection
                 return false;
             }
 
-            var configuration = ParsingWarehouse.Configuration.ResourceAttachments;
-
-            if (configuration.MaximumPendingAttachmentsPerConnection > 0
-                && _resourceRequests.Count >= configuration.MaximumPendingAttachmentsPerConnection)
+            if (_queuedAttachments.TryGetValue(id, out var waiting))
             {
-                alternative = AttachmentLimitError(
-                    "The pending resource attachment limit for this connection was reached.");
+                alternative = waiting;
                 return false;
             }
 
-            var attachedCount = 0;
-            lock (_attachedResources.SyncRoot)
-            {
-                var stale = new List<uint>();
-                foreach (var pair in _attachedResources)
-                {
-                    if (pair.Value != null && pair.Value.TryGetTarget(out _))
-                        attachedCount++;
-                    else
-                        stale.Add(pair.Key);
-                }
+            var configuration = ParsingWarehouse.Configuration.ResourceAttachments;
+            var maximumAttached = configuration.MaximumAttachedResourcesPerConnection;
 
-                foreach (var staleId in stale)
-                    _attachedResources.Remove(staleId);
-            }
-
-            if (configuration.MaximumAttachedResourcesPerConnection > 0
-                && attachedCount + _resourceRequests.Count
-                    >= configuration.MaximumAttachedResourcesPerConnection)
+            // The entries are an upper bound of the live resources (an entry outlives its
+            // resource until it is pruned), so they are walked only when the bound reaches the
+            // limit, not on every attach. Queued attaches count as they will attach.
+            if (maximumAttached > 0
+                && _attachedResources.Count + _resourceRequests.Count + _queuedAttachments.Count
+                    >= maximumAttached
+                && LiveAttachedResources() + _resourceRequests.Count + _queuedAttachments.Count
+                    >= maximumAttached)
             {
                 alternative = AttachmentLimitError(
                     "The resource attachment limit for this connection was reached.");
+                return false;
+            }
+
+            // A top-level attach beyond the pending limit waits for a slot, in order. An attach
+            // within a chain (a resource a pending attach refers to) goes ahead: the attach that
+            // holds the slot waits for it, so queueing it could never end.
+            if (configuration.MaximumPendingAttachmentsPerConnection > 0
+                && _resourceRequests.Count >= configuration.MaximumPendingAttachmentsPerConnection
+                && requestSequence.Length <= 1)
+            {
+                var queued = new AsyncReply<EpResource>();
+                _queuedAttachments.Add(id, queued);
+                _attachmentQueue.Enqueue(id);
+                alternative = queued;
                 return false;
             }
 
@@ -4788,6 +4856,28 @@ partial class EpConnection
                 new FetchRequestInfo<EpResource, uint>(reply, requestSequence));
             alternative = null;
             return true;
+        }
+    }
+
+    // Prunes entries whose resource was collected and counts the others.
+    int LiveAttachedResources()
+    {
+        lock (_attachedResources.SyncRoot)
+        {
+            var live = 0;
+            var stale = new List<uint>();
+            foreach (var pair in _attachedResources)
+            {
+                if (pair.Value != null && pair.Value.TryGetTarget(out _))
+                    live++;
+                else
+                    stale.Add(pair.Key);
+            }
+
+            foreach (var staleId in stale)
+                _attachedResources.Remove(staleId);
+
+            return live;
         }
     }
 
@@ -4943,7 +5033,7 @@ partial class EpConnection
                                 // merely slow processing (these counters keep advancing).
                                 Global.Counters["EpResourceAttached"]++;
                                 AttachedResourceCount++;
-                                _resourceRequests.Remove(id);
+                                ReleaseResourceRequest(id);
                                 // move from needed to attached.
                                 _neededResources.Remove(id);
                                 _attachedResources[id] = new WeakReference<EpResource>(dr);
@@ -5313,12 +5403,12 @@ partial class EpConnection
                     if (!resource._Reattach(delta, remoteCursor, regionDeltas))
                     {
                         // No prior state to merge into — perform a full attach instead.
-                        _resourceRequests.Remove(resolvedId);
+                        ReleaseResourceRequest(resolvedId);
                         FetchResource(resolvedId, null).Then(r => reply.Trigger(r)).Error(ex => reply.TriggerError(ex));
                         return;
                     }
 
-                    _resourceRequests.Remove(resolvedId);
+                    ReleaseResourceRequest(resolvedId);
                     _neededResources.Remove(resolvedId);
                     _attachedResources[resolvedId] = new WeakReference<EpResource>(resource);
                     ClearResourceFetchNode(resolvedId);
@@ -5335,7 +5425,7 @@ partial class EpConnection
                 })
                 .Error(ex =>
                 {
-                    _resourceRequests.Remove(resolvedId);
+                    ReleaseResourceRequest(resolvedId);
                     ClearResourceFetchNode(resolvedId);
                     reply.TriggerError(ex);
                 });

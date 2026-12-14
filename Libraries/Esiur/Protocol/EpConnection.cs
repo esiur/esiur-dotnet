@@ -4016,6 +4016,8 @@ public partial class EpConnection : NetworkConnection, IStore
             }
         }
 
+        FailQueuedAttachments(new AsyncException(ErrorType.Management, 0, "Connection closed"));
+
         foreach (var x in _resourceRequests.Values)
         {
             try

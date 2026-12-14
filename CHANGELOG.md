@@ -29,6 +29,16 @@
   property now gets the `GetProperty` ruling for the session: in an attach reply, whose properties
   are positional, a denied property is sent as a null value of age 0 with no date; in a reattach
   reply, which is keyed, it is left out. Its getter does not run. No wire change.
+- **Attaches beyond the pending limit wait instead of failing.** A client that fetched more
+  resources at once than `MaximumPendingAttachmentsPerConnection` (128), for example the references
+  in one call result, failed the whole call with `AttachmentLimitExceeded`. A top-level attach
+  beyond the limit now waits in order for a pending slot. An attach within a chain (a resource a
+  pending attach refers to) goes ahead, as the attach holding the slot waits for it; queued and
+  pending attaches still count towards `MaximumAttachedResourcesPerConnection`, which still refuses.
+  Queued attaches fail when the connection closes.
+- **The attached-resource limit is checked without walking every resource.** The check used the
+  live count of all attached resources on every attach; it now compares the number of entries, an
+  upper bound, and prunes collected entries only when that bound reaches the limit.
 - **`IAuthenticationProvider.Login` can refuse a session.** It is now asked after the handshake
   succeeded and before the session is published, and its reply is waited for: `false`, an error or
   a `null` reply refuses the session. A responder answers `ErrorTerminate` with "Authentication
