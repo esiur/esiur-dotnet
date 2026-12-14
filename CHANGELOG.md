@@ -12,6 +12,14 @@
   or reattach reply is being built answered nothing, so the caller waited forever. The request is
   now answered with an `Exception` error, summarized as `ExceptionLevel` allows; the subscription
   it made is dropped, the error is logged, and the connection stays open.
+- **`IAuthenticationProvider.Login` can refuse a session.** It is now asked after the handshake
+  succeeded and before the session is published, and its reply is waited for: `false`, an error or
+  a `null` reply refuses the session. A responder answers `ErrorTerminate` with "Authentication
+  error.", as for wrong credentials (the provider's reason is only logged); the pending open fails
+  with `AccessDenied` and the connection closes. It used to run after the session was established
+  and its reply was ignored. No wire change. `PasswordAuthenticationProvider.Login` and `Logout`
+  now answer `true` by default (they answered `false`, which nothing read), so a provider that does
+  not override `Login` keeps accepting every authenticated session. `Logout` stays a notification.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. `Esiur.Data.BFloat16` holds the bits and
   converts to and from `float` and `double` (round to nearest even, once; NaN payloads kept where

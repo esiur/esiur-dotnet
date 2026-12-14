@@ -2370,10 +2370,87 @@ public partial class EpConnection : NetworkConnection, IStore
 
 
 
+    /// <summary>
+    /// The handshake succeeded. The authentication provider's
+    /// <see cref="IAuthenticationProvider.Login(Session)"/> is asked first; the session is
+    /// published (and <paramref name="beforeReady"/> sends the completion frame) only when it
+    /// answers <c>true</c>. A <c>false</c> answer, an error or no reply refuses the session: a
+    /// responder answers <see cref="EpAuthPacketMethod.ErrorTerminate"/>, as for wrong
+    /// credentials, and both sides fail the pending open and close.
+    /// </summary>
     void AuthenticatonCompleted(Action beforeReady = null)
     {
         var generation = Volatile.Read(ref _authenticationAttemptGeneration);
+        var provider = _session.AuthenticationHandler?.Provider;
 
+        if (provider == null)
+        {
+            PublishAuthentication(generation, beforeReady);
+            return;
+        }
+
+        AsyncReply<bool> login;
+
+        try
+        {
+            login = provider.Login(_session);
+        }
+        catch (Exception ex)
+        {
+            RefuseLogin(generation, provider, ex);
+            return;
+        }
+
+        if (login == null)
+        {
+            RefuseLogin(generation, provider, null);
+            return;
+        }
+
+        login.Then(accepted =>
+        {
+            if (accepted)
+                PublishAuthentication(generation, beforeReady);
+            else
+                RefuseLogin(generation, provider, null);
+        }).Error(ex => RefuseLogin(generation, provider, ex));
+    }
+
+    void RefuseLogin(long generation, IAuthenticationProvider provider, Exception error)
+    {
+        // An attempt that already expired or closed has nothing left to refuse.
+        if (generation != Volatile.Read(ref _authenticationAttemptGeneration) || !IsConnected)
+            return;
+
+        // The provider's reason stays in local diagnostics; the peer is told what it is told
+        // for wrong credentials, so a refusal is no oracle about the account.
+        const string peerMessage = "Authentication error.";
+        Global.Log("EpConnection:Login", LogType.Warning,
+            $"`{provider.DefaultName}` refused the session of `{_session.RemoteIdentity}`."
+            + (error != null ? " " + error : ""));
+
+        _invalidCredentials = true;
+        _session.Authenticated = false;
+
+        if (_authDirection == AuthenticationDirection.Responder)
+        {
+            try
+            {
+                SendAuthMessage(EpAuthPacketMethod.ErrorTerminate, peerMessage);
+            }
+            catch (Exception ex)
+            {
+                Global.Log("EpConnection:Login", LogType.Warning, ex.Message);
+            }
+        }
+
+        FailPendingOpen(new AsyncException(ErrorType.Management,
+            (ushort)ExceptionCode.AccessDenied, "The session was refused by the authentication provider."));
+        Task.Delay(100).ContinueWith(_ => Close());
+    }
+
+    void PublishAuthentication(long generation, Action beforeReady)
+    {
         if (this.Instance == null)
         {
             Server.Instance.Warehouse.Put(
@@ -2407,11 +2484,8 @@ public partial class EpConnection : NetworkConnection, IStore
                     CancelAuthenticationDeadline();
                     Status = EpConnectionStatus.Connected;
                     CompletePendingOpen();
-                    OnReady?.Invoke(this);
-
-                    _session.AuthenticationHandler?.Provider?.Login(_session);
-                    //Server?.Membership?.Login(_session);
                     LoginDate = DateTime.Now;
+                    OnReady?.Invoke(this);
 
                 }).Error(x =>
                 {
@@ -2442,9 +2516,7 @@ public partial class EpConnection : NetworkConnection, IStore
 
             CancelAuthenticationDeadline();
             Status = EpConnectionStatus.Connected;
-
-            _session.AuthenticationHandler?.Provider?.Login(_session);
-
+            LoginDate = DateTime.Now;
 
             OnReady?.Invoke(this);
 

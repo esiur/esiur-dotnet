@@ -209,7 +209,8 @@ internal sealed class IntegrationCluster : IAsyncDisposable
         bool anonymous = false,
         int resourceJournalCapacity = 10000,
         Action<EpServer> serverCreated = null,
-        Func<Warehouse, Task> populateClient = null)
+        Func<Warehouse, Task> populateClient = null,
+        IAuthenticationProvider clientAuthenticationProvider = null)
     {
         var port = NextAvailablePort();
 
@@ -249,11 +250,12 @@ internal sealed class IntegrationCluster : IAsyncDisposable
 
         var cluster = new IntegrationCluster(serverWh, server, port);
 
-        cluster.ClientWarehouse.RegisterAuthenticationProvider(oneStepAuthentication
+        cluster.ClientWarehouse.RegisterAuthenticationProvider(clientAuthenticationProvider
+            ?? (oneStepAuthentication
             ? new OneStepAuthenticationProvider(
                 mismatchedSessionKeys ? (byte)0x80 : (byte)0,
                 requireKeyRotation)
-            : new TestClientAuthProvider());
+            : new TestClientAuthProvider()));
         if (populateClient is not null)
             await populateClient(cluster.ClientWarehouse);
         if (encrypted)

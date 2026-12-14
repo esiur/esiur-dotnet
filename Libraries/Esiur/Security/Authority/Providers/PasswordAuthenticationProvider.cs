@@ -76,14 +76,21 @@ namespace Esiur.Security.Authority.Providers
             return null;
         }
 
+        /// <summary>
+        /// Asked after the handshake succeeded and before the session is usable; answer
+        /// <c>false</c> (or fail) to refuse it. The default accepts every authenticated session.
+        /// </summary>
         public virtual AsyncReply<bool> Login(Session session)
         {
-            return new AsyncReply<bool>(false);
+            return new AsyncReply<bool>(true);
         }
 
+        /// <summary>
+        /// Told when an established session ends. The reply is not waited for.
+        /// </summary>
         public virtual AsyncReply<bool> Logout(Session session)
         {
-            return new AsyncReply<bool>(false);
+            return new AsyncReply<bool>(true);
         }
     }
 }
