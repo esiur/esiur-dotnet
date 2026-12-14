@@ -77,6 +77,89 @@ public partial class FileTransferModel
         }
     }
 
+    /// <summary>The sources the functions made, in order.</summary>
+    public readonly List<TensorSource> Made = new();
+
+    /// <summary>Calls of <see cref="Gated"/> wait for it while set.</summary>
+    public TaskCompletionSource? Gate;
+
+    /// <summary>The stream <see cref="Shrinking"/> serves, which the test shortens.</summary>
+    public MemoryStream? ShrinkingStream;
+
+    TensorSource Keep(TensorSource source)
+    {
+        lock (Made)
+            Made.Add(source);
+        return source;
+    }
+
+    /// <summary>The leased download of docs/file-transfer.md, decision 5: a file served from disk.</summary>
+    [Export]
+    public TensorSource Download(string name) => Keep(TensorLease.FromFile(Path.Combine(Folder, name)));
+
+    /// <summary>The same, once <see cref="Gate"/> opens.</summary>
+    [Export]
+    public async AsyncReply<TensorSource> Gated(string name)
+    {
+        var gate = Gate;
+        if (gate != null)
+            await gate.Task;
+        return Download(name);
+    }
+
+    /// <summary><paramref name="length"/> bytes of <see cref="FileTransferIntegrationTests.Pattern"/>, served from a stream.</summary>
+    [Export]
+    public TensorSource Bytes(int length)
+        => Keep(TensorLease.FromStream(new MemoryStream(FileTransferIntegrationTests.Pattern(length)), length));
+
+    /// <summary>The same bytes as <see cref="Bytes"/>, as a tensor in memory.</summary>
+    [Export]
+    public Tensor<byte> BytesInMemory(int length)
+        => new Tensor<byte>(FileTransferIntegrationTests.Pattern(length), length);
+
+    /// <summary>A source whose every read throws, with a path in the message.</summary>
+    [Export]
+    public TensorSource Broken(int length) => Keep(TensorLease.FromStream(new FailingStream(length), length));
+
+    /// <summary>A source over a stream the test shortens after it was leased.</summary>
+    [Export]
+    public TensorSource Shrinking(int length)
+    {
+        ShrinkingStream = new MemoryStream();
+        ShrinkingStream.Write(FileTransferIntegrationTests.Pattern(length), 0, length);
+        ShrinkingStream.Position = 0;
+        return Keep(TensorLease.FromStream(ShrinkingStream, length));
+    }
+
+    /// <summary>A record whose source can be leased and whose other field cannot be read.</summary>
+    [Export]
+    public BrokenFileRecord BrokenRecord(string name)
+        => new BrokenFileRecord { Content = Download(name) };
+
+    /// <summary>A handle given back as the result: a return to owner.</summary>
+    [Export]
+    public TensorLease<byte> Echo(TensorLease<byte> content) => content;
+
+    /// <summary><c>sha256:length</c> of a tensor parameter, loaded.</summary>
+    [Export]
+    public string Hash(Tensor<byte> content) => Describe(content.Span);
+
+    /// <summary><c>sha256:length</c> of a lease parameter, read in one region.</summary>
+    [Export]
+    public async AsyncReply<string> HashLease(TensorLease<byte> content)
+    {
+        var whole = await content.GetRegion(new[] { 0 }, new[] { (int)content.Head.Shape[0] });
+        return Describe(whole.Span);
+    }
+
+    /// <summary>An upload with a small limit.</summary>
+    [Export]
+    public async AsyncReply<string> Small([MaximumBytes(1024)] TensorLease<byte> content)
+    {
+        var whole = await content.GetRegion(new[] { 0 }, new[] { (int)content.Head.Shape[0] });
+        return Describe(whole.Span);
+    }
+
     /// <summary><c>sha256:length</c> of a file.</summary>
     public static string Describe(string path)
     {
@@ -88,6 +171,36 @@ public partial class FileTransferModel
     /// <summary><c>sha256:length</c> of bytes in memory.</summary>
     public static string Describe(ReadOnlySpan<byte> bytes)
         => $"{Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant()}:{bytes.Length}";
+}
+
+[Export]
+public class BrokenFileRecord : IRecord
+{
+    [Export("content")]
+    public TensorSource Content { get; set; } = null!;
+
+    [Export("name")]
+    public string Name => throw new InvalidOperationException("The name cannot be read.");
+}
+
+/// <summary>A stream whose reads throw an exception that names a path, which must not reach a peer.</summary>
+public sealed class FailingStream : Stream
+{
+    readonly long length;
+
+    public FailingStream(long length) => this.length = length;
+
+    public override bool CanRead => true;
+    public override bool CanSeek => true;
+    public override bool CanWrite => false;
+    public override long Length => length;
+    public override long Position { get; set; }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count)
+        => throw new IOException(@"C:\secret\mail\attachment.bin could not be read.");
+    public override long Seek(long offset, SeekOrigin origin) => Position = offset;
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }
 
 // Files as arguments and return values (docs/file-transfer.md) between a client and a node over
@@ -141,9 +254,15 @@ public class FileTransferIntegrationTests
         var cluster = await IntegrationCluster.StartAsync(
             async warehouse =>
             {
+                warehouse.GetLocalTypeDefByType(typeof(BrokenFileRecord));
                 model = await warehouse.Put("sys/files", new FileTransferModel { Folder = folder });
             },
-            encrypted: encrypted).WaitAsync(TensorCallIntegrationTests.Timeout);
+            encrypted: encrypted,
+            populateClient: warehouse =>
+            {
+                warehouse.GetLocalTypeDefByType(typeof(BrokenFileRecord));
+                return Task.CompletedTask;
+            }).WaitAsync(TensorCallIntegrationTests.Timeout);
 
         await WaitUntil(() => cluster.Server.Connections.Count == 1
             && cluster.Server.Connections.First().IsLeaseSessionOpen
@@ -170,7 +289,7 @@ public class FileTransferIntegrationTests
         return bytes;
     }
 
-    static Tensor<byte> FileTensor(byte[] bytes) => new Tensor<byte>(bytes, new[] { bytes.Length });
+    internal static Tensor<byte> FileTensor(byte[] bytes) => new Tensor<byte>(bytes, new[] { bytes.Length });
 
     // ---- decision 2: today's path ------------------------------------------------------------
 

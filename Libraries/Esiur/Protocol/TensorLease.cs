@@ -1,5 +1,7 @@
 ﻿#nullable enable
 using System;
+using System.IO;
+using System.Threading;
 using Esiur.Core;
 using Esiur.Data;
 
@@ -85,13 +87,45 @@ public abstract class TensorLease : IDisposable
     /// of a live session; an argument lease ends with its call and sends nothing. A loaded copy
     /// stays readable. Releasing twice, or a dead handle, does nothing.
     /// </summary>
-    public void Release() => Record.Owner.Release(Record);
+    public void Release()
+    {
+        // A local handle over a source of this side lets the source go once.
+        if (Record.Source != null)
+        {
+            if (Interlocked.Exchange(ref Record.SourceReleased, 1) == 0)
+                Record.Source.Release();
+            return;
+        }
+
+        Record.Owner.Release(Record);
+    }
 
     /// <summary>Releases the lease (<see cref="Release"/>).</summary>
     public void Dispose() => Release();
 
     /// <summary><c>Lease 2: Tensor&lt;Float32&gt;[2048,1024]</c>, or <c>Lease 2: Ragged&lt;Float32&gt;[2,~,1024]</c>.</summary>
     public override string ToString() => $"Lease {Record.Id}: {Record.Head}";
+
+    /// <summary>
+    /// A file to send as a rank-1 <c>UInt8</c> tensor without loading it (docs/file-transfer.md):
+    /// the return value of a function, or an argument of a call this side makes. The file is
+    /// opened now, once, for reading with <see cref="FileShare.Read"/>, and its length is the
+    /// tensor's. Whoever calls this vouches that the file does not change while it is leased;
+    /// the path must come from the application, never from a peer. See <see cref="TensorSource"/>
+    /// for when the file is closed.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The file is above 2^31 - 1 bytes.</exception>
+    public static TensorSource FromFile(string path) => TensorSource.OpenFile(path);
+
+    /// <summary>
+    /// <paramref name="length"/> bytes of a readable, seekable stream from its position now, sent
+    /// as a rank-1 <c>UInt8</c> tensor and read on demand (see <see cref="FromFile"/>). The stream
+    /// is disposed when the source closes, unless <paramref name="leaveOpen"/>; with it, the
+    /// caller may dispose the stream once <see cref="TensorSource.IsClosed"/> is true. Whoever
+    /// calls this vouches that those bytes do not change while they are leased.
+    /// </summary>
+    public static TensorSource FromStream(Stream stream, long length, bool leaveOpen = false)
+        => TensorSource.OverStream(stream, length, leaveOpen);
 
     /// <summary>The handle of a lease, typed by the element type of its head.</summary>
     internal static TensorLease Create(HeldLease record) => record.Head.Ragged != null ? CreateRagged(record) : record.Head.ElementType switch
@@ -162,6 +196,21 @@ public abstract class TensorLease : IDisposable
         {
             State = HeldLeaseState.Local,
             Loaded = tensor,
+        };
+
+        return Create(record);
+    }
+
+    /// <summary>
+    /// A handle that holds no lease, over a source of this side's own that a peer returned to it:
+    /// reads go to the source, and the handle keeps it open until it is released.
+    /// </summary>
+    internal static TensorLease Local(TensorSource source, ConnectionLeases owner)
+    {
+        var record = new HeldLease(0, source.Head!, LeaseKind.Argument, new LeaseSession(), owner)
+        {
+            State = HeldLeaseState.Local,
+            Source = source,
         };
 
         return Create(record);

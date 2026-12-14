@@ -165,6 +165,29 @@ public partial class LeaseCallModel
         yield return TensorCallIntegrationTests.Counting(1, 4);
     }
 
+    /// <summary>The sources <see cref="SourceOf"/> made.</summary>
+    public readonly List<TensorSource> Sources = new();
+
+    /// <summary>A UInt8 tensor read on demand from a stream (docs/file-transfer.md).</summary>
+    [Export]
+    public TensorSource SourceOf(int length)
+    {
+        var source = TensorLease.FromStream(new MemoryStream(FileTransferIntegrationTests.Pattern(length)), length);
+        lock (Sources)
+            Sources.Add(source);
+        return source;
+    }
+
+    [Export]
+    public long ByteSum(Tensor<byte> x)
+    {
+        Count(x);
+        long total = 0;
+        foreach (var value in x.Span)
+            total += value;
+        return total;
+    }
+
     [Export]
     public double Fail(Tensor<float> x)
     {

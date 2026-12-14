@@ -395,6 +395,12 @@ namespace Esiur.Data
                     return new TruTypeDef(nullable, typeDef);
                 }
             }
+            else if (type == typeof(Esiur.Protocol.TensorSource))
+            {
+                // A source is a UInt8 tensor read on demand (docs/file-transfer.md); on the wire
+                // and in the type definition it is a tensor of UInt8 like any other.
+                return new TruTensor(TruIdentifier.UInt8, nullable);
+            }
             else if (type.IsGenericType
                 && (type.GetGenericTypeDefinition() == typeof(Tensor<>)
                     || type.GetGenericTypeDefinition() == typeof(Esiur.Protocol.TensorLease<>)))

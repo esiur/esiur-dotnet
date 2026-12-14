@@ -113,6 +113,12 @@ partial class EpConnection
         internal List<TensorLease> Pinned = new List<TensorLease>();
 
         /// <summary>
+        /// The sources among the arguments: closed when the call ends if no lease took them over
+        /// (docs/file-transfer.md, "Decisions made in the .NET implementation").
+        /// </summary>
+        internal List<TensorSource> Sources = new List<TensorSource>();
+
+        /// <summary>
         /// Whether the call ended or was given up; set under the lock of the state. A call composed
         /// after its loads checks it under the same lock, so a give-up either ends the leases it
         /// registered or stops it from registering any and from being sent.
@@ -299,7 +305,8 @@ partial class EpConnection
         }
         catch (AsyncException ex)
         {
-            // Nothing is sent.
+            // Nothing is sent, and a source among the arguments is closed as for any call that fails.
+            DisposeArgumentSources(call.Arguments);
             var refusedReply = makeReply(0);
             refusedReply.TriggerError(ex);
             return refusedReply;
@@ -351,6 +358,8 @@ partial class EpConnection
                 foreach (var slot in PositionsOf(value).Slots)
                     if (slot.Value is TensorLease handle && LeaseTables.IsSessionHandle(handle))
                         pinned.Add(handle);
+                    else if (slot.Value is TensorSource source)
+                        state.Sources.Add(source);
         }
         catch (Exception ex)
         {
@@ -599,6 +608,7 @@ partial class EpConnection
         state.StopDeadline();
         LeaseTables.EndCallLeases(state.Key, giveUp: true);
         UnpinCall(state);
+        DisposeSources(state.Sources);
     }
 
     /// <summary>The call ended with a reply or a failure: its argument leases end, with no packet.</summary>
@@ -623,6 +633,97 @@ partial class EpConnection
 
         LeaseTables.EndCallLeases(state.Key);
         UnpinCall(state);
+        DisposeSources(state.Sources);
+    }
+
+    /// <summary>
+    /// Closes the sources a message took and leased nothing of: a source belongs to the first
+    /// message that carries it (<see cref="TensorSource"/>, "Lifetime"). One a lease took over is
+    /// left to that lease.
+    /// </summary>
+    static void DisposeSources(IEnumerable<TensorSource> sources)
+    {
+        foreach (var source in sources)
+        {
+            try
+            {
+                source.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Global.Log("EpConnection:Leases", LogType.Warning, ex.Message);
+            }
+        }
+    }
+
+    /// <summary>The sources in positions 5 and 6 of a call's arguments, in either form, closed.</summary>
+    void DisposeArgumentSources(object arguments)
+    {
+        var values = arguments is Map<byte, object> map ? map.Values.Cast<object?>()
+            : arguments is object[] list ? list.Cast<object?>()
+            : new[] { (object?)arguments };
+
+        foreach (var value in values)
+            DisposeSources(value);
+    }
+
+    /// <summary><see cref="DisposeSources(IEnumerable{TensorSource})"/> for the sources in positions 7 and 8 of a result.</summary>
+    void DisposeSources(object? value) => DisposeSources(SourcesIn(value));
+
+    /// <summary>
+    /// The sources in positions 5 to 8 of a value: the value, or a field of a record or an element
+    /// of a tuple. Each field is read on its own, so a record whose other field throws, which
+    /// cannot be composed, still gives up its source.
+    /// </summary>
+    static List<TensorSource> SourcesIn(object? value)
+    {
+        var found = new List<TensorSource>();
+
+        void Add(object? member)
+        {
+            if (member is TensorSource source)
+                found.Add(source);
+        }
+
+        if (value == null)
+            return found;
+
+        if (value is TensorSource direct)
+        {
+            found.Add(direct);
+            return found;
+        }
+
+        var type = value.GetType();
+        IEnumerable<Func<object?>> members;
+
+        if (value is LeasedComposite composite)
+            members = composite.Values.Select(member => (Func<object?>)(() => member));
+        else if (value is Record dynamic)
+            members = dynamic.Values.ToArray().Select(member => (Func<object?>)(() => member));
+        else if (value is IRecord)
+            members = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(property => property.GetIndexParameters().Length == 0
+                    && property.PropertyType.IsAssignableFrom(typeof(TensorSource)))
+                .Select(property => (Func<object?>)(() => property.GetValue(value)));
+        else if (IsValueTuple(type))
+            members = type.GetFields().Select(field => (Func<object?>)(() => field.GetValue(value)));
+        else
+            return found;
+
+        foreach (var member in members)
+        {
+            try
+            {
+                Add(member());
+            }
+            catch
+            {
+                // A field that cannot be read holds no source this side can find.
+            }
+        }
+
+        return found;
     }
 
     void UnpinCall(CallState state)
@@ -748,10 +849,33 @@ partial class EpConnection
         var tensors = new List<(LeaseSlot Slot, object Tensor)>();
         var forwarded = new List<LeaseSlot>();
         var returned = new List<TensorLease>();
+        var sourced = new List<LeaseSlot>();
 
         foreach (var position in positions)
             foreach (var slot in position.Slots)
             {
+                if (slot.Value is TensorSource source)
+                {
+                    // A source is always a head, whatever its size: composing a message cannot
+                    // wait for a read. One with no element is never leased: it is an empty tensor,
+                    // inline, and the source is closed unless a lease of it is live
+                    // (docs/file-transfer.md, "Decisions made in the .NET implementation").
+                    if (source.Length == 0)
+                    {
+                        if (source.IsClosed)
+                            throw LeaseTransferFailed("The source is closed; it cannot be sent.");
+
+                        slot.Replacement = new Tensor<byte>(Array.Empty<byte>(), 0);
+                        source.Dispose();
+                    }
+                    else
+                    {
+                        sourced.Add(slot);
+                    }
+
+                    continue;
+                }
+
                 if (!(slot.Value is TensorLease handle))
                 {
                     tensors.Add((slot, slot.Value));
@@ -794,10 +918,12 @@ partial class EpConnection
         var plan = Leases.PlanLeases(
             tensors.Select(entry => TensorBytes(entry.Tensor))
                 .Concat(forwarded.Select(_ => 0L))
-                .Concat(returned.Select(_ => 0L)).ToArray(),
+                .Concat(returned.Select(_ => 0L))
+                .Concat(sourced.Select(_ => 0L)).ToArray(),
             tensors.Select(entry => OffsetBytes(entry.Tensor))
                 .Concat(forwarded.Select(slot => ((TensorLease)slot.Value).Head.Ragged?.ContentLength ?? 0L))
-                .Concat(returned.Select(handle => handle.Head.Ragged?.ContentLength ?? 0L)).ToArray(),
+                .Concat(returned.Select(handle => handle.Head.Ragged?.ContentLength ?? 0L))
+                .Concat(sourced.Select(_ => 0L)).ToArray(),
             new LeaseChoiceLimits
             {
                 MaximumAllocationSize = limits?.RemoteMaximumAllocationSize ?? 0,
@@ -829,6 +955,12 @@ partial class EpConnection
         }
 
         foreach (var slot in forwarded)
+        {
+            sources.Add(slot.Value);
+            targets.Add(slot);
+        }
+
+        foreach (var slot in sourced)
         {
             sources.Add(slot.Value);
             targets.Add(slot);
@@ -867,14 +999,15 @@ partial class EpConnection
         internal LeaseSlot(object value)
         {
             // A handle that holds no lease is the tensor it wraps, wherever it is sent.
+            // A local handle over a source of this side is that source.
             if (value is TensorLease { IsLocal: true } local)
-                value = ConnectionLeases.WholeOf(local.Head, local.Record.Loaded!);
+                value = local.Record.Source ?? ConnectionLeases.WholeOf(local.Head, local.Record.Loaded!);
 
             Value = value;
             Replacement = value;
         }
 
-        /// <summary>What the code gave: a <see cref="Tensor"/>, a <see cref="RaggedTensor"/>, a rectangular array or a <see cref="TensorLease"/>.</summary>
+        /// <summary>What the code gave: a <see cref="Tensor"/>, a <see cref="RaggedTensor"/>, a rectangular array, a <see cref="TensorSource"/> or a <see cref="TensorLease"/>.</summary>
         internal readonly object Value;
 
         /// <summary>What stands there when the value is rebuilt: the value itself until it is decided.</summary>
@@ -901,7 +1034,7 @@ partial class EpConnection
     }
 
     static bool IsLeasable(object? value)
-        => value is Tensor || value is TensorLease || value is RaggedTensor
+        => value is Tensor || value is TensorLease || value is RaggedTensor || value is TensorSource
            || (value != null && !(value is Tensor) && Tensor.IsRectangularArrayType(value.GetType()));
 
     static bool IsValueTuple(Type type)
@@ -1311,6 +1444,13 @@ partial class EpConnection
             req.TriggerError(AsAsyncException(ex));
             return;
         }
+        finally
+        {
+            // A local handle over a source of this side, read and done with.
+            foreach (var (_, source) in forwarded)
+                if (source.IsLocal)
+                    source.Release();
+        }
 
         object? result;
         try
@@ -1494,6 +1634,10 @@ partial class EpConnection
         var bound = new Dictionary<LeaseRef, object?>();
         var returned = new List<uint>();
 
+        // A source of this side returned to it is read through a local handle, which keeps the
+        // source open until the call ends.
+        var localSources = new List<TensorLease>();
+
         foreach (var reference in read.Leases)
         {
             if (!reference.Returned)
@@ -1501,14 +1645,29 @@ partial class EpConnection
 
             var source = LeaseTables.ResolveReturned(reference.LeaseId);
             if (source == null)
+            {
+                foreach (var local in localSources)
+                    local.Release();
+
                 return Answer(ErrorType.Management, (ushort)ExceptionCode.TransferFailed,
                     LeaseErrors.LeaseNotFound(reference.LeaseId));
+            }
+
+            if (source is TensorLease { Record.Source: not null } sourceHandle)
+                localSources.Add(sourceHandle);
 
             bound[reference] = source;
             returned.Add(reference.LeaseId);
         }
 
-        var releaseNamed = LeaseTables.NameInCall(returned);
+        var endNamed = LeaseTables.NameInCall(returned);
+
+        void releaseNamed()
+        {
+            endNamed();
+            foreach (var local in localSources)
+                local.Release();
+        }
 
         // Every head, before any read.
         bool AsHandle(LeaseRef reference)
@@ -1756,6 +1915,7 @@ partial class EpConnection
         if (!Answers(call) || !call.TryAnswer())
         {
             ReleaseForwarded(result, call);
+            DisposeSources(result);
             call.End();
             return;
         }
@@ -1765,6 +1925,7 @@ partial class EpConnection
         if (mismatch != null)
         {
             ReleaseForwarded(result, call);
+            DisposeSources(result);
             SendCallError(call.Deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
                 $"Return value of `{ft.Name}` {mismatch}");
             call.End();
@@ -1777,6 +1938,7 @@ partial class EpConnection
         var refused = call.Relay ? null : QuantizedTensor.RefusalOf(result);
         if (refused != null)
         {
+            DisposeSources(result);
             SendCallError(call.Deadline, refused.Type, callback, (ushort)refused.Code, refused.Message);
             call.End();
             return;
@@ -1791,6 +1953,7 @@ partial class EpConnection
         }
         catch (AsyncException error)
         {
+            DisposeSources(result);
             SendCallError(call.Deadline, error.Type, callback, (ushort)error.Code, error.Message);
             call.End();
             return;
@@ -1824,6 +1987,7 @@ partial class EpConnection
             }
         }).Error(error =>
         {
+            DisposeSources(result);
             if (Claims(call))
                 SendError(error.Type, callback, (ushort)error.Code, error.Message);
             call.End();
@@ -1831,6 +1995,19 @@ partial class EpConnection
     }
 
     void SendResult(uint callback, object? value, ServedCall call)
+    {
+        // A source that no lease took over is closed, however the answer went.
+        try
+        {
+            SendResultCore(callback, value, call);
+        }
+        finally
+        {
+            DisposeSources(value);
+        }
+    }
+
+    void SendResultCore(uint callback, object? value, ServedCall call)
     {
         // Everything below answers the call.
         if (!Claims(call))

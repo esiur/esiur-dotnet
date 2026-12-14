@@ -97,6 +97,9 @@ partial class EpConnection
 
     static TensorHead HeadOf(object value)
     {
+        if (value is TensorSource source)
+            return source.Head!;
+
         if (value is Tensor tensor)
             return TensorHead.Of(tensor);
 

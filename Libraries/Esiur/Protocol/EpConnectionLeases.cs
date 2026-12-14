@@ -525,6 +525,14 @@ internal sealed class HeldLease
     internal volatile HeldLeaseState State;
     internal ushort? EndCode;
     internal volatile Tensor? Loaded;
+
+    /// <summary>
+    /// The source a local handle reads from: a lease of this side's own source returned to it
+    /// (docs/file-transfer.md, "Decisions made in the .NET implementation"). It keeps the source
+    /// open until the handle is released.
+    /// </summary>
+    internal TensorSource? Source;
+    internal int SourceReleased;
     internal LeaseTransfer? Loading;
     internal int Pins;
     internal bool ReleasePending;
@@ -619,6 +627,9 @@ internal sealed class ConnectionLeases
         /// <summary>The handle a forwarding lease reads from.</summary>
         internal TensorLease? Forward;
 
+        /// <summary>The file or stream a source lease reads from (docs/file-transfer.md).</summary>
+        internal TensorSource? Source;
+
         /// <summary>The call an argument lease belongs to; null for a lease with an idle deadline.</summary>
         internal object? Call;
 
@@ -707,6 +718,13 @@ internal sealed class ConnectionLeases
 
     Timer? drainTimer;
     bool draining;
+
+    /// <summary>
+    /// Reply bytes of the source reads in progress: admitted by the guard, not yet queued on the
+    /// socket. The guard counts them with the unsent bytes, so reads that wait on a disk do not
+    /// let more past it than the socket's half bound.
+    /// </summary>
+    long sourceReading;
 
     // ---- holder state ----
     readonly Dictionary<uint, HeldLease> held = new();
@@ -960,6 +978,7 @@ internal sealed class ConnectionLeases
             var tensors = new Tensor?[count];
             var raggeds = new RaggedTensor?[count];
             var forwards = new TensorLease?[count];
+            var sources_ = new TensorSource?[count];
             long bytes = 0;
             var counted = 0;
 
@@ -998,6 +1017,18 @@ internal sealed class ConnectionLeases
                         }
                         break;
 
+                    case TensorSource source:
+                        // Never copied, and holding no elements: 0 bytes against
+                        // MaximumLeasedBytes, one lease against MaximumLeases where a tensor of
+                        // the same kind counts (a result), none for an argument.
+                        if (source.IsClosed)
+                            throw TransferFailed("The source is closed; it cannot be leased.");
+                        heads[i] = source.Head ?? throw new ArgumentException("An empty source has no head; it is sent inline.", nameof(sources));
+                        sources_[i] = source;
+                        if (idle)
+                            counted++;
+                        break;
+
                     case Array array when Tensor.IsRectangularArrayType(array.GetType()):
                         // Made contiguous once, when the lease is created: the copy is what is leased.
                         var converted = Tensor.FromArray(array);
@@ -1011,7 +1042,7 @@ internal sealed class ConnectionLeases
                         break;
 
                     default:
-                        throw new ArgumentException("A lease serves a tensor or a lease handle.", nameof(sources));
+                        throw new ArgumentException("A lease serves a tensor, a source or a lease handle.", nameof(sources));
                 }
             }
 
@@ -1068,10 +1099,15 @@ internal sealed class ConnectionLeases
                         Tensor = tensors[i],
                         Ragged = raggeds[i],
                         Forward = forward,
+                        Source = sources_[i],
                         Call = ownership.Call,
                         Bytes = tensors[i] != null && idle ? heads[i].ByteLength + (raggeds[i]?.OffsetBytes ?? 0) : 0,
                         CountedBy = forward != null || idle ? countedBy : null,
                     };
+
+                    // A source closed since it was checked fails the whole registration.
+                    if (lease.Source != null && !lease.Source.Acquire())
+                        throw TransferFailed("The source is closed; it cannot be leased.");
 
                     owned[lease.Id] = lease;
                     registered.Add(lease);
@@ -1103,6 +1139,7 @@ internal sealed class ConnectionLeases
                     owned.Remove(lease.Id);
                     leasedBytes -= lease.Bytes;
                     lease.Unlisten?.Invoke();
+                    lease.Source?.Release();
                 }
 
                 configuration.ReleaseLeasedBytes(bytes);
@@ -1161,6 +1198,11 @@ internal sealed class ConnectionLeases
                 return null;
 
             Touch(lease);
+
+            // A source gives back a local handle that reads it, which keeps it open until the
+            // handle is released, after the call or the result that named it.
+            if (lease.Source != null)
+                return lease.Source.Acquire() ? TensorLease.Local(lease.Source, this) : null;
 
             // A ragged lease gives back the ragged value, not its values tensor.
             return (object?)lease.Ragged ?? (object?)lease.Tensor ?? lease.Forward;
@@ -1386,6 +1428,9 @@ internal sealed class ConnectionLeases
         lease.CountedBy?.ReleaseCounted(1);
         lease.Unlisten?.Invoke();
 
+        // The file or stream is closed with the last lease of it, on every way a lease ends.
+        lease.Source?.Release();
+
         // The end of a forwarding lease releases the result handle it reads. An argument handle
         // ends with the call it came with, which may still return it to its owner
         // (docs/tensor-arguments.md, "Relay"): it is left to that call.
@@ -1572,7 +1617,7 @@ internal sealed class ConnectionLeases
     /// </summary>
     bool Admits(long replyBytes)
     {
-        var unsent = connection.LeaseUnsentBytes;
+        var unsent = connection.LeaseUnsentBytes + sourceReading;
         return unsent <= 0 || unsent + replyBytes <= connection.LeaseGuardBound;
     }
 
@@ -1638,6 +1683,15 @@ internal sealed class ConnectionLeases
 
         if (counted)
             pendingReads--;
+
+        // A source is read now that the guard admits the reply, and answered when the read is
+        // done, through the rest of this method: one serving path for every lease.
+        if (lease.Source != null && read.Region == null && !lease.Ended)
+        {
+            ReadSource(read);
+            return;
+        }
+
         lease.ReadsInFlight--;
 
         if (lease.Ended)
@@ -1688,6 +1742,63 @@ internal sealed class ConnectionLeases
             sent.Then(_ => DrainAfterWrite());
 
         Touch(lease);
+    }
+
+    /// <summary>
+    /// Reads the region of a source lease outside the lock, then answers it as any read. A read
+    /// that fails at the source is answered <c>TransferFailed</c>, without the exception's text
+    /// (a path, a stream's own message), and ends the lease with <c>LeaseEnded</c>
+    /// <c>TransferFailed</c>. Under the lock.
+    /// </summary>
+    void ReadSource(WaitingRead read)
+    {
+        var lease = read.Lease;
+        var source = lease.Source!;
+        var token = session;
+        var reserved = read.ReplyBytes;
+
+        sourceReading += reserved;
+
+        Later(() => source.ReadAsync(read.Offset[0], read.Size[0]).ContinueWith(task =>
+        {
+            using (Lock())
+            {
+                if (!ReferenceEquals(token, session))
+                    return;
+
+                sourceReading -= reserved;
+
+                if (task.IsFaulted || task.IsCanceled)
+                {
+                    lease.ReadsInFlight--;
+
+                    if (lease.Ended)
+                    {
+                        AnswerError(read.CallbackId, ErrorType.Management, ExceptionCode.LeaseNotFound,
+                            LeaseErrors.LeaseNotFound(lease.Id));
+                    }
+                    else
+                    {
+                        var error = task.Exception?.GetBaseException();
+                        Global.Log("EpConnection:Leases", LogType.Warning,
+                            $"Lease {lease.Id} could not be read at its source: {error?.Message}");
+
+                        AnswerError(read.CallbackId, ErrorType.Management, ExceptionCode.TransferFailed,
+                            $"Lease {lease.Id} could not be read at its source.");
+                        EndOwned(lease);
+                        SendLeaseEnded(new[] { lease.Id }, (ushort)ExceptionCode.TransferFailed);
+                    }
+                }
+                else
+                {
+                    read.Region = new Tensor<byte>(task.Result, read.Size[0]);
+                    AnswerRead(read, counted: false);
+                }
+
+                if (waiting.Count > 0)
+                    Drain();
+            }
+        }, TaskScheduler.Default));
     }
 
     void DrainAfterWrite()
@@ -1995,6 +2106,9 @@ internal sealed class ConnectionLeases
         using (Lock())
         {
             // A dead handle fails, loaded or not (docs/tensor-arguments.md, "Sender: head or inline", rule 4).
+            if (record.Source != null)
+                return ReadLocalSource(record, 0, (int)record.Source.Length, progress);
+
             if (record.Session.Ended)
                 return Failed<Tensor>(Refusal(record)!);
 
@@ -2037,6 +2151,11 @@ internal sealed class ConnectionLeases
     {
         using (Lock())
         {
+            if (record.Source != null)
+                return TensorRegion.Fits(record.Head.Shape, offset, size)
+                    ? ReadLocalSource(record, offset[0], size[0], null)
+                    : Failed<Tensor>(new ArgumentException(LeaseErrors.LeaseRegion(record.Id, record.Head, offset, size)));
+
             if (record.Session.Ended)
                 return Failed<Tensor>(Refusal(record)!);
 
@@ -2069,6 +2188,38 @@ internal sealed class ConnectionLeases
 
             return transfer.Reply;
         }
+    }
+
+    /// <summary>
+    /// A read of a local handle over a source of this side's own: from the file or stream, with no
+    /// lease, no window and nothing kept in the handle. Fails with <c>TransferFailed</c> once the
+    /// handle is released or the source is closed.
+    /// </summary>
+    static AsyncReply<Tensor> ReadLocalSource(HeldLease record, long offset, int size, Action<long, long>? progress)
+    {
+        var reply = new AsyncReply<Tensor>();
+
+        if (Volatile.Read(ref record.SourceReleased) != 0 || record.Source!.IsClosed)
+        {
+            reply.TriggerError(TransferFailed("The source was released; it cannot be read."));
+            return reply;
+        }
+
+        record.Source.ReadAsync(offset, size).ContinueWith(task =>
+        {
+            if (task.IsFaulted || task.IsCanceled)
+            {
+                Global.Log("EpConnection:Leases", LogType.Warning,
+                    $"A source could not be read: {task.Exception?.GetBaseException().Message}");
+                reply.TriggerError(TransferFailed("The source could not be read."));
+                return;
+            }
+
+            progress?.Invoke(size, size);
+            reply.Trigger(new Tensor<byte>(task.Result, size));
+        }, TaskScheduler.Default);
+
+        return reply;
     }
 
     static AsyncException ReadStopped(HeldLease record)
@@ -2755,6 +2906,7 @@ internal sealed class ConnectionLeases
             drainTimer = null;
             waiting.Clear();
             pendingReads = 0;
+            sourceReading = 0;
 
             foreach (var lease in owned.Values.ToArray())
                 EndOwned(lease);

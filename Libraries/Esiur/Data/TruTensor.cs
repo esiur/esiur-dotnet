@@ -225,6 +225,11 @@ public sealed class TruTensor : Tru
             element = tensor.ElementType;
             shape = tensor.ShapeArray;
         }
+        else if (value is Esiur.Protocol.TensorSource source)
+        {
+            element = TruIdentifier.UInt8;
+            shape = new[] { (int)source.Length };
+        }
         else if (value is Array array && Tensor.IsRectangularArrayType(array.GetType()))
         {
             // T[,] is sent as a tensor of its own shape.
