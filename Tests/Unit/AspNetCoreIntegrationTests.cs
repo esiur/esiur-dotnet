@@ -6,6 +6,7 @@ using Esiur.Core;
 using Esiur.Net.Sockets;
 using Esiur.Protocol;
 using Esiur.Resource;
+using Esiur.Security.Authority;
 using Esiur.Security.Authority.Providers;
 using Esiur.Security.Cryptography;
 using Esiur.Stores;
@@ -664,6 +665,84 @@ public sealed class AspNetCoreIntegrationTests
         Assert.Null(provider.GetHostedAccountCredential(
             "missing",
             new string('d', 513)).Hash);
+    }
+
+    [Fact]
+    public async Task SessionTokens_IssueReconnectRenewAndRevokeOverKestrel()
+    {
+        var store = new InMemorySessionTokenStore();
+        var credential = PasswordAuthenticationProvider.CreateCredential(new byte[] { 1, 2, 3, 4, 5 });
+
+        await using var host = await StartApplicationAsync(configureEsiur: esiur => esiur
+            .UsePasswordAuthentication((identity, domain) =>
+                identity == "tester" && domain == "test" ? credential : null)
+            .UseSessionTokens(store, options => options.MaximumLifetime = TimeSpan.FromDays(14)));
+
+        var provider = host.Application.Services.GetRequiredService<SessionTokenAuthenticationProvider>();
+        Assert.Same(provider, host.Application.Services.GetRequiredService<Warehouse>()
+            .TryGetAuthenticationProvider(SessionTokenAuthenticationProvider.ProtocolName));
+        Assert.Same(provider, host.Server.SessionTokenProvider);
+        Assert.Contains(SessionTokenAuthenticationProvider.ProtocolName, host.Server.AllowedAuthenticationProviders);
+        Assert.Contains(PasswordAuthenticationProvider.ProtocolName, host.Server.AllowedAuthenticationProviders);
+
+        // Sign in once with the password, over WebSocket.
+        var passwordClient = new Warehouse();
+        passwordClient.RegisterAuthenticationProvider(new Integration.TestClientAuthProvider());
+        var password = await Task.Run(async () => await passwordClient.Get<EpConnection>(
+            $"ep://{host.HttpAddress.Host}:{host.HttpAddress.Port}",
+            new EpConnectionContext
+            {
+                AuthenticationMode = AuthenticationMode.InitializerIdentity,
+                Identity = "tester",
+                Domain = "test",
+                WebSocketUri = host.WebSocketAddress,
+            })).WaitAsync(TestTimeout);
+
+        try
+        {
+            Assert.True(password.Supports(EpFeature.SessionToken));
+
+            var token = await Task.Run(async () => await password.RequestToken(TimeSpan.FromDays(30), "browser"))
+                .WaitAsync(TestTimeout);
+            Assert.InRange(token.Expiry, DateTime.UtcNow.AddDays(14).AddMinutes(-1), DateTime.UtcNow.AddDays(14).AddMinutes(1));
+
+            // Then with the token, as a reloaded page would, with no password at hand.
+            var credentials = new SessionTokenCredentialProvider(token);
+            var tokenClient = new Warehouse();
+            var connection = await Task.Run(async () => await tokenClient.Get<EpConnection>(
+                $"ep://{host.HttpAddress.Host}:{host.HttpAddress.Port}",
+                new EpConnectionContext
+                {
+                    AuthenticationMode = AuthenticationMode.InitializerIdentity,
+                    Domain = "test",
+                    AuthenticationProvider = credentials,
+                    WebSocketUri = host.WebSocketAddress,
+                })).WaitAsync(TestTimeout);
+
+            var session = host.Server.Connections.Select(x => x.Session).Single(x => x.TokenId == token.Id);
+            Assert.Equal("tester", session.RemoteIdentity);
+
+            var renewed = await Task.Run(async () => await connection.RenewToken()).WaitAsync(TestTimeout);
+            Assert.Equal(renewed.Id, session.TokenId);
+            Assert.Same(renewed, credentials.Token);
+
+            Assert.Equal(1, await Task.Run(async () => await connection.RevokeToken()).WaitAsync(TestTimeout));
+            using var cancellation = new CancellationTokenSource(TestTimeout);
+            await WaitUntilAsync(() => !connection.IsConnected, cancellation.Token);
+            Assert.True(password.IsConnected);
+            Assert.Equal(0, store.Count);
+        }
+        finally
+        {
+            password.Destroy();
+        }
+    }
+
+    [Fact]
+    public async Task WithoutSessionTokens_TheNodeDoesNotListTheFeature()
+    {
+        await using var host = await StartApplicationAsync();
+        Assert.Null(host.Server.SessionTokenProvider);
     }
 
     [Fact]

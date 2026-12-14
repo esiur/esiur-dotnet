@@ -227,6 +227,52 @@ public sealed class EsiurBuilder
                 (identity, domain) => findCredential(services, identity, domain)));
     }
 
+    /// <summary>
+    /// Adds session tokens (docs/session-token.md): registers and allows <c>token-sha3-v1</c>
+    /// backed by <paramref name="store"/>, so that the node lists the feature <c>SessionToken</c>
+    /// and answers <c>Token</c>. Users still sign in once with another protocol, usually
+    /// <see cref="UsePasswordAuthentication(Func{string, string, PasswordHash?})"/>, and get a
+    /// token there. The <see cref="SessionTokenAuthenticationProvider"/> is a singleton service:
+    /// resolve it to revoke an account's tokens (<c>RevokeAll</c>) when its password changes, or
+    /// to set a token's attributes.
+    /// </summary>
+    /// <param name="store">Where the tokens are kept: an <see cref="InMemorySessionTokenStore"/>,
+    /// or the application's durable store. Its <c>Find</c> runs during handshakes and should
+    /// answer from memory or a cache.</param>
+    /// <param name="configure">Changes the policy: lifetimes, idle timeout, cap per account,
+    /// <c>CanIssue</c>.</param>
+    public EsiurBuilder UseSessionTokens(
+        ISessionTokenStore store,
+        Action<SessionTokenOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        return UseSessionTokens(_ => store, configure);
+    }
+
+    /// <summary>
+    /// Adds session tokens with a store made from the application's services. See
+    /// <see cref="UseSessionTokens(ISessionTokenStore, Action{SessionTokenOptions}?)"/>.
+    /// </summary>
+    public EsiurBuilder UseSessionTokens(
+        Func<IServiceProvider, ISessionTokenStore> store,
+        Action<SessionTokenOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+
+        Services.TryAddSingleton(services =>
+        {
+            var options = new SessionTokenOptions();
+            configure?.Invoke(options);
+            return new SessionTokenAuthenticationProvider(
+                store(services) ?? throw new InvalidOperationException(
+                    "The session-token store factory returned null."),
+                options);
+        });
+
+        return UseAuthentication(
+            services => services.GetRequiredService<SessionTokenAuthenticationProvider>());
+    }
+
     /// <summary>Registers and allows an encryption provider under its default name.</summary>
     public EsiurBuilder UseEncryption(IEncryptionProvider provider)
     {

@@ -237,6 +237,45 @@ server-side storage would make clients compute a different value and fail
 authentication. Memory-hard derivation therefore needs a protocol designed for
 it on both peers, such as PPAP.
 
+### Session tokens
+
+A browser or other client that should stay signed in without keeping the
+password signs in once with `password-sha3-v1`, asks for a token, and
+reconnects with `token-sha3-v1` from then on (see `docs/session-token.md` in
+the repository). Add tokens next to the password provider:
+
+```csharp
+builder.Services.AddEsiur(esiur => esiur
+    .AddMemoryStore("sys")
+    .UsePasswordAuthentication((identity, domain) => /* ... */)
+    .UseSessionTokens(new InMemorySessionTokenStore(), options =>
+    {
+        options.DefaultLifetime = TimeSpan.FromHours(8);
+        options.MaximumLifetime = TimeSpan.FromDays(14);
+        options.CanIssue = (session, request) =>
+        {
+            request.Attributes = new Map<string, object> { ["actingAs"] = session.RemoteIdentity };
+            return true;
+        };
+    }));
+```
+
+The node then lists the feature `SessionToken` and answers `Token`. The
+`SessionTokenAuthenticationProvider` is a singleton service: resolve it to call
+`RevokeAll(identity, domain)` when a password changes or an account is disabled,
+`Revoke(id)`, `List(identity, domain)` or `SetAttributes(id, attributes)`. A
+session opened with a token has the account as `RemoteIdentity`, the token id in
+`Session.TokenId`, and the token's attributes in `Session.Variables`.
+
+`InMemorySessionTokenStore` loses every token when the process stops. A durable
+store implements `ISessionTokenStore` (the factory overload
+`UseSessionTokens(services => ..., ...)` resolves it from the application's
+services); its `Find` runs during the handshake, so answer it from a cache. The
+stored verifiers sign in until they expire or are revoked: protect them as
+password hashes. Defaults: 8 hours, at most 30 days, no idle timeout, 16 tokens
+per account (the least recently used goes), sessions closed on revoke, 10
+`Token` requests a minute per connection.
+
 Omitting `AllowAnonymous` makes Esiur authentication mandatory.
 `RequireEncryption` rejects sessions that do not negotiate both authentication
 and an allowed encryption provider.
