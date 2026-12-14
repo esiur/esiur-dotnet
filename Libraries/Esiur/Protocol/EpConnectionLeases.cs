@@ -448,9 +448,13 @@ internal readonly struct LeaseOwnership
 {
     internal readonly object? Call;
 
-    LeaseOwnership(object? call)
+    /// <summary>The progress of an argument lease's call, shared by its leases; null for none.</summary>
+    internal readonly ServedProgress? Progress;
+
+    LeaseOwnership(object? call, ServedProgress? progress)
     {
         Call = call;
+        Progress = progress;
     }
 
     internal bool Idle => Call == null;
@@ -459,7 +463,36 @@ internal readonly struct LeaseOwnership
     internal static LeaseOwnership Result => default;
 
     /// <summary>An argument lease of <paramref name="call"/>.</summary>
-    internal static LeaseOwnership OfCall(object call) => new(call ?? throw new ArgumentNullException(nameof(call)));
+    internal static LeaseOwnership OfCall(object call, Action<long, long>? progress = null)
+        => new(call ?? throw new ArgumentNullException(nameof(call)), progress == null ? null : new ServedProgress(progress));
+}
+
+/// <summary>
+/// What an owner has served of the leases of one call: the end of the furthest region served
+/// from each lease, summed, against their bytes (<see cref="EpCallOptions.LeaseProgress"/>).
+/// </summary>
+internal sealed class ServedProgress
+{
+    readonly Action<long, long> report;
+    long served;
+    long total;
+
+    internal ServedProgress(Action<long, long> report)
+    {
+        this.report = report;
+    }
+
+    internal void AddTotal(long bytes) => Interlocked.Add(ref total, bytes);
+
+    /// <summary>Raises the count by what a lease's furthest end moved; reports when it moved.</summary>
+    internal void Advance(long by)
+    {
+        if (by <= 0)
+            return;
+
+        var now = Interlocked.Add(ref served, by);
+        report(now, Interlocked.Read(ref total));
+    }
 }
 
 /// <summary>
@@ -629,6 +662,12 @@ internal sealed class ConnectionLeases
 
         /// <summary>The file or stream a source lease reads from (docs/file-transfer.md).</summary>
         internal TensorSource? Source;
+
+        /// <summary>The progress of the call an argument lease belongs to, if it asked for it.</summary>
+        internal ServedProgress? Progress;
+
+        /// <summary>The end, in bytes in row-major order, of the furthest region served.</summary>
+        internal long HighestServed;
 
         /// <summary>The call an argument lease belongs to; null for a lease with an idle deadline.</summary>
         internal object? Call;
@@ -1100,6 +1139,7 @@ internal sealed class ConnectionLeases
                         Ragged = raggeds[i],
                         Forward = forward,
                         Source = sources_[i],
+                        Progress = ownership.Progress,
                         Call = ownership.Call,
                         Bytes = tensors[i] != null && idle ? heads[i].ByteLength + (raggeds[i]?.OffsetBytes ?? 0) : 0,
                         CountedBy = forward != null || idle ? countedBy : null,
@@ -1112,6 +1152,7 @@ internal sealed class ConnectionLeases
                     owned[lease.Id] = lease;
                     registered.Add(lease);
                     leasedBytes += lease.Bytes;
+                    lease.Progress?.AddTotal(heads[i].ByteLength);
 
                     if (forward != null)
                     {
@@ -1739,7 +1780,10 @@ internal sealed class ConnectionLeases
         else if (sent.Ready && sent.Result is false)
             AnswerError(callbackId, ErrorType.Exception, ExceptionCode.GeneralFailure, "The socket refused the reply.");
         else
+        {
             sent.Then(_ => DrainAfterWrite());
+            Served(lease, read.Offset, read.Size);
+        }
 
         Touch(lease);
     }
@@ -1799,6 +1843,31 @@ internal sealed class ConnectionLeases
                     Drain();
             }
         }, TaskScheduler.Default));
+    }
+
+    /// <summary>
+    /// Moves the furthest end served of a lease whose call asked for progress, and reports it once
+    /// the lock is released. Under the lock.
+    /// </summary>
+    void Served(OwnedLease lease, int[] offset, int[] size)
+    {
+        var progress = lease.Progress;
+        if (progress == null || ElementsOf(size) == 0)
+            return;
+
+        // The row-major index just past the region's last element, in bytes.
+        var shape = lease.Head.Shape;
+        long last = 0;
+        for (var i = 0; i < shape.Count; i++)
+            last = last * shape[i] + offset[i] + size[i] - 1;
+
+        var end = (last + 1) * Tensor.GetElementSize(lease.Head.ElementType);
+        var moved = end - lease.HighestServed;
+        if (moved <= 0)
+            return;
+
+        lease.HighestServed = end;
+        Later(() => progress.Advance(moved));
     }
 
     void DrainAfterWrite()

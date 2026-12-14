@@ -53,6 +53,15 @@ public sealed class EpCallOptions
     public CancellationToken CancellationToken { get; set; }
 
     /// <summary>
+    /// Told how much of the call's argument leases the node has read, as this side serves them
+    /// (docs/file-transfer.md, "Progress"): the bytes served and the bytes leased, over all the
+    /// argument leases of the call. A lease counts the end of the furthest region served from it,
+    /// so the count never goes back when the node reads a region twice. Called on the thread that
+    /// sent the reply; not called for arguments sent inline.
+    /// </summary>
+    public Action<long, long>? LeaseProgress { get; set; }
+
+    /// <summary>
     /// A relay:a handle of another connection is composed as a forwarding lease and not loaded,
     /// and the result's handles are kept unloaded (docs/tensor-arguments.md, "Relay").
     /// </summary>
@@ -523,7 +532,7 @@ partial class EpConnection
                 state.Deadline = (int)Math.Min(left, milliseconds);
             }
 
-            var prepared = PrepareLeases(values, LeaseOwnership.OfCall(state.Key), state.Options.Forward,
+            var prepared = PrepareLeases(values, LeaseOwnership.OfCall(state.Key, state.Options.LeaseProgress), state.Options.Forward,
                 state.Options.CountAgainst);
 
             // What is returned to its owner stays pinned until the call ends; the rest was pinned

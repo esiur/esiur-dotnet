@@ -77,6 +77,54 @@ public partial class FileTransferModel
         }
     }
 
+    /// <summary>
+    /// The upload of docs/file-transfer.md written with <see cref="TensorLeaseStreams.CopyToAsync"/>:
+    /// the window's reads in parallel, written in order.
+    /// </summary>
+    [Export]
+    public async AsyncReply<string> UploadCopy(string name, [MaximumBytes(UploadLimit)] TensorLease<byte> content)
+    {
+        Interlocked.Increment(ref uploads);
+        var path = Path.Combine(Folder, name);
+
+        try
+        {
+            using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.Asynchronous))
+                await content.CopyToAsync(file);
+
+            lock (Ended)
+                Ended.Add(null);
+
+            return Describe(path);
+        }
+        catch (Exception ex)
+        {
+            File.Delete(path);
+            lock (Ended)
+            {
+                Ended.Add(ex);
+                PartialLeft.Add(File.Exists(path));
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>Reads the first half, the first quarter again, then the second half; returns the length.</summary>
+    [Export]
+    public async AsyncReply<int> ReadTwice(TensorLease<byte> content)
+    {
+        var length = (int)content.Head.Shape[0];
+        await content.GetRegion(new[] { 0 }, new[] { length / 2 });
+        await content.GetRegion(new[] { 0 }, new[] { length / 4 });
+        await content.GetRegion(new[] { length / 2 }, new[] { length - length / 2 });
+        return length;
+    }
+
+    /// <summary>A small call, to time beside a transfer.</summary>
+    [Export]
+    public int Ping(int value) => value + 1;
+
     /// <summary>The sources the functions made, in order.</summary>
     public readonly List<TensorSource> Made = new();
 
