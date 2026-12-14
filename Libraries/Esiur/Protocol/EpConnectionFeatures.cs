@@ -23,11 +23,19 @@ public enum EpFeature : ushort
     Journal = 3,
     /// <summary>The peer answers <c>KeepAlive</c>.</summary>
     KeepAlive = 4,
+    /// <summary>
+    /// The peer answers <c>Token</c> and accepts the authentication protocol
+    /// <c>token-sha3-v1</c> (docs/session-token.md). Listed only by a node with a token store.
+    /// </summary>
+    SessionToken = 5,
 }
 
 partial class EpConnection
 {
-    /// <summary>The features this library lists in its session headers.</summary>
+    /// <summary>
+    /// The features this library lists in its session headers. A node with a session-token
+    /// provider also lists <see cref="EpFeature.SessionToken"/>.
+    /// </summary>
     public static IReadOnlyList<ushort> LocalFeatures { get; } = new ushort[]
     {
         (ushort)EpFeature.Reattach,

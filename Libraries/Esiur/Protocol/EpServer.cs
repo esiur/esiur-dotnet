@@ -94,6 +94,21 @@ public class EpServer : NetworkServer<EpConnection>, IResource
     public string[] AllowedEncryptionProviders { get; set; } = Array.Empty<string>();
 
     /// <summary>
+    /// The session-token provider of this node (docs/session-token.md): the one registered in
+    /// the server's warehouse under <c>token-sha3-v1</c>, when that protocol is also allowed in
+    /// <see cref="AllowedAuthenticationProviders"/>; otherwise <c>null</c>. With one, the node lists
+    /// the feature <c>SessionToken</c> and answers <c>Token</c>; without, it answers
+    /// <c>Token</c> with <c>NotSupported</c>.
+    /// </summary>
+    public Esiur.Security.Authority.Providers.SessionTokenAuthenticationProvider? SessionTokenProvider
+        => (AllowedAuthenticationProviders ?? Array.Empty<string>()).Contains(
+               Esiur.Security.Authority.Providers.SessionTokenAuthenticationProvider.ProtocolName, StringComparer.Ordinal)
+            ? Instance?.Warehouse?.TryGetAuthenticationProvider(
+                  Esiur.Security.Authority.Providers.SessionTokenAuthenticationProvider.ProtocolName)
+              as Esiur.Security.Authority.Providers.SessionTokenAuthenticationProvider
+            : null;
+
+    /// <summary>
     /// Rejects incoming sessions that do not request authenticated encryption.
     /// </summary>
     public bool RequireEncryption { get; set; }

@@ -486,7 +486,18 @@ public partial class EpConnection : NetworkConnection, IStore
             var initAuthResult = _session.AuthenticationHandler.Process(null);
 
             if (initAuthResult.Ruling == AuthenticationRuling.Failed)
-                throw new InvalidOperationException("Authentication initialization failed.");
+            {
+                // No credential to offer (a provider without the password, a token that was
+                // revoked or cleared): the open fails as for wrong credentials, and a reconnect
+                // does not try again.
+                _invalidCredentials = true;
+                FailPendingOpen(new AsyncException(
+                    ErrorType.Management,
+                    (ushort)ExceptionCode.AccessDenied,
+                    "Authentication initialization failed."));
+                Close();
+                return;
+            }
 
             if (initAuthResult.Ruling == AuthenticationRuling.Succeeded)
             {
@@ -511,7 +522,10 @@ public partial class EpConnection : NetworkConnection, IStore
     {
         var configuration = ParsingWarehouse.Configuration;
         _session.LocalHeaders.Version = ProtocolVersion;
-        _session.LocalHeaders.Features = new List<ushort>(LocalFeaturesOverride ?? LocalFeatures).ToArray();
+        var features = new List<ushort>(LocalFeaturesOverride ?? LocalFeatures);
+        if (LocalFeaturesOverride == null && Server?.SessionTokenProvider != null)
+            features.Add((ushort)EpFeature.SessionToken);
+        _session.LocalHeaders.Features = features.ToArray();
         _session.LocalHeaders.MaximumPacketSize = configuration.Parser.MaximumPacketSize;
         _session.LocalHeaders.MaximumAllocationSize = configuration.Parser.MaximumAllocationSize;
         _session.LocalHeaders.MaximumCollectionItems = configuration.Parser.MaximumCollectionItems;
@@ -2383,6 +2397,9 @@ public partial class EpConnection : NetworkConnection, IStore
     void AuthenticatonCompleted(Action beforeReady = null)
     {
         var generation = Volatile.Read(ref _authenticationAttemptGeneration);
+
+        // What revoking a session token closes (docs/session-token.md, decision 7).
+        _session.CloseConnection = Close;
         var provider = _session.AuthenticationHandler?.Provider;
 
         if (provider == null)
@@ -3462,7 +3479,8 @@ public partial class EpConnection : NetworkConnection, IStore
             // assign domain from hostname if not provided
             if (context is EpConnectionContext epContext)
             {
-                var provider = Instance.Warehouse.TryGetAuthenticationProvider(epContext.AuthenticationProtocol);
+                var provider = epContext.AuthenticationProvider
+                    ?? Instance.Warehouse.TryGetAuthenticationProvider(epContext.AuthenticationProtocol);
 
                 _remoteDomain = epContext.Domain ?? address;
 

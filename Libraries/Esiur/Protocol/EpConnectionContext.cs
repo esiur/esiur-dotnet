@@ -35,6 +35,14 @@ public class EpConnectionContext : IResourceContext
         = PasswordAuthenticationProvider.ProtocolName;
 
     /// <summary>
+    /// The provider of this connection's credentials, in place of the one the warehouse has
+    /// registered under <see cref="AuthenticationProtocol"/>; for example a
+    /// <see cref="SessionTokenCredentialProvider"/> holding this connection's token. The protocol
+    /// offered is the provider's <see cref="IAuthenticationProvider.DefaultName"/>.
+    /// </summary>
+    public IAuthenticationProvider AuthenticationProvider { get; set; }
+
+    /// <summary>
     /// Controls whether the authenticated session key must protect EP traffic.
     /// </summary>
     public EncryptionMode EncryptionMode { get; set; } = EncryptionMode.None;

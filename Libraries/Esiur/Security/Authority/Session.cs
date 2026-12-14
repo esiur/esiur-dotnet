@@ -164,4 +164,26 @@ public class Session
     public bool Authenticated { get; set; } = false;
 
     public byte[] Key { get; set; }
+
+    /// <summary>
+    /// The session token this session was opened with (docs/session-token.md); <c>null</c> for a
+    /// session opened another way. A <c>Renew</c> from any session of the token moves it to the
+    /// new id.
+    /// </summary>
+    public string TokenId { get; internal set; }
+
+    /// <summary>Closes the connection of this session; set by the connection that owns it.</summary>
+    internal Action CloseConnection { get; set; }
+
+    internal void Close()
+    {
+        try
+        {
+            CloseConnection?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Esiur.Misc.Global.Log("Session", Esiur.Core.LogType.Warning, ex.Message);
+        }
+    }
 }

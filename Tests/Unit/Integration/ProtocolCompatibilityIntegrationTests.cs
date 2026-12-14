@@ -91,13 +91,15 @@ public class ProtocolCompatibilityIntegrationTests
 
         var serverConnection = Assert.Single(cluster.Server.Connections);
 
-        foreach (var feature in Enum.GetValues<EpFeature>())
+        // SessionToken is listed only by a node with a token store (SessionTokenIntegrationTests).
+        foreach (var feature in EpConnection.LocalFeatures.Select(x => (EpFeature)x))
         {
             Assert.True(cluster.Connection.Supports(feature), $"The client does not see {feature}.");
             Assert.True(serverConnection.Supports(feature), $"The node does not see {feature}.");
         }
 
         Assert.Equal(EpConnection.LocalFeatures.OrderBy(x => x), cluster.Connection.RemoteFeatures.OrderBy(x => x));
+        Assert.False(cluster.Connection.Supports(EpFeature.SessionToken));
     }
 
     [Fact]
