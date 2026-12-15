@@ -273,7 +273,8 @@ All existing, none new:
 | `MaximumLeases` | 1024 | result leases of a connection |
 | `MaximumResultLoad` | 256 MiB | what a caller without the handle API loads whole |
 
-A `KeepAlive` must be answered in 10 s.
+A transfer in either direction counts as a sign of life, so keep-alive (`KeepAliveTime`, 30 s,
+`connection-state.md`) does not end a connection that is busy with one.
 
 ## Safety
 

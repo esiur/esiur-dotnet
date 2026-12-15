@@ -63,6 +63,10 @@ public class SSLSocket : ISocket, IBoundedSendSocket
     readonly Queue<PendingSend> sendBufferQueue = new Queue<PendingSend>();
     PendingSend currentSend;
     long pendingSendBytes;
+    long writtenBytes;
+
+    // One write is at most this much, so that a long buffer on a slow link shows progress.
+    const int MaximumWrite = 256 * 1024;
     long maximumPendingSendBytes = 16 * 1024 * 1024;
 
     bool asyncSending;
@@ -82,6 +86,7 @@ public class SSLSocket : ISocket, IBoundedSendSocket
     string hostname;
 
     public long PendingSendBytes => Interlocked.Read(ref pendingSendBytes);
+    long IBoundedSendSocket.WrittenBytes => Interlocked.Read(ref writtenBytes);
 
     /// <summary>Maximum number of unsent plaintext bytes retained for a slow TLS peer.</summary>
     public long MaximumPendingSendBytes
@@ -178,7 +183,12 @@ public class SSLSocket : ISocket, IBoundedSendSocket
 
             try
             {
-                await ssl.WriteAsync(pending.Buffer, 0, pending.Buffer.Length).ConfigureAwait(false);
+                for (var offset = 0; offset < pending.Buffer.Length; offset += MaximumWrite)
+                {
+                    var count = Math.Min(MaximumWrite, pending.Buffer.Length - offset);
+                    await ssl.WriteAsync(pending.Buffer, offset, count).ConfigureAwait(false);
+                    Interlocked.Add(ref writtenBytes, count);
+                }
 
                 lock (sendLock)
                 {

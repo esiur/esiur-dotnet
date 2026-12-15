@@ -19,4 +19,10 @@ internal interface IBoundedSendSocket
 
     /// <summary>Bytes queued and not written yet: what the sender guard of lease reads looks at.</summary>
     long PendingSendBytes { get; }
+
+    /// <summary>
+    /// Bytes written so far. It moves while a long message is written, not only at its end: how
+    /// the keep-alive tells a slow transfer from a dead peer.
+    /// </summary>
+    long WrittenBytes { get; }
 }

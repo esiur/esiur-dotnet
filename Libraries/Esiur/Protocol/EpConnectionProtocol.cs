@@ -222,7 +222,7 @@ partial class EpConnection
         if (delay > TimeSpan.Zero)
             await Task.Delay(delay).ConfigureAwait(false);
 
-        Close();
+        CloseTransport();
     }
 
     /// <param name="abandoned">Runs when <paramref name="action"/> does not run, or throws: what

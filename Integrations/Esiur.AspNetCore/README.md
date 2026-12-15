@@ -42,6 +42,8 @@ var app = builder.Build();
 var webSockets = new WebSocketOptions
 {
     KeepAliveInterval = TimeSpan.FromSeconds(30),
+    // .NET 9 and later: drop a client that no longer answers.
+    KeepAliveTimeout = TimeSpan.FromSeconds(30),
 };
 webSockets.AllowedOrigins.Add("http://localhost:8080");
 app.UseWebSockets(webSockets);

@@ -70,7 +70,7 @@ public abstract class NetworkServer<TConnection> : IDestructible where TConnecti
         {
             foreach (TConnection c in Connections)
             {
-                if (DateTime.Now.Subtract(c.LastAction).TotalSeconds >= Timeout)
+                if (c.IdleMilliseconds >= Timeout * 1000.0)
                 {
                     if (ToBeClosed == null)
                         ToBeClosed = new List<TConnection>();
@@ -227,6 +227,12 @@ public abstract class NetworkServer<TConnection> : IDestructible where TConnecti
         => await socket.BeginAsync();
 
 
+    /// <summary>
+    /// Seconds without anything received from or sent to a connection after which it is closed,
+    /// looked at every <see cref="Clock"/> seconds. 0, the default, turns it off, as does a
+    /// <see cref="Clock"/> of 0. It runs from <see cref="Start"/>, so it does not cover
+    /// connections an external host supplies.
+    /// </summary>
     //[Attribute]
     public uint Timeout
     {

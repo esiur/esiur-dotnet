@@ -51,7 +51,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Timers;
 
 namespace Esiur.Protocol;
 
@@ -103,8 +102,6 @@ public partial class EpConnection : NetworkConnection, IStore
     volatile bool _decryptInbound;
     string[] _offeredEncryptionProviders = Array.Empty<string>();
 
-    System.Timers.Timer _keepAliveTimer;
-    DateTime? _lastKeepAliveSent;
     DateTime? _lastKeepAliveReceived;
 
 
@@ -121,6 +118,10 @@ public partial class EpConnection : NetworkConnection, IStore
     bool _connectAttemptIsRetrying;
     CancellationTokenSource _connectRetryCancellation;
     volatile bool _autoReconnect;
+    // The application closed the connection: nothing reconnects until it connects again.
+    volatile bool _closedByApplication;
+    // The socket whose transport is being opened; not assigned yet.
+    ISocket _connectingSocket;
 
     bool _authenticated;
     bool _authenticationHandshakeSucceeded;
@@ -188,14 +189,16 @@ public partial class EpConnection : NetworkConnection, IStore
     // Attributes
 
     //[Attribute]
-    public uint KeepAliveTime { get; set; } = 10;
-
-    //[Attribute]
     public ExceptionLevel ExceptionLevel { get; set; }
                 = ExceptionLevel.Code | ExceptionLevel.Message | ExceptionLevel.Source | ExceptionLevel.Trace;
 
 
 
+    /// <summary>
+    /// Whether a client connection that was lost is opened again, every
+    /// <see cref="ReconnectInterval"/> seconds until it succeeds. Only <see cref="Close"/>,
+    /// <see cref="Destroy"/> and refused credentials end that.
+    /// </summary>
     //[Attribute]
     public bool AutoReconnect
     {
@@ -464,7 +467,7 @@ public partial class EpConnection : NetworkConnection, IStore
                     ErrorType.Management,
                     0,
                     ex.Message));
-                Close();
+                CloseTransport();
                 return;
             }
         }
@@ -495,7 +498,7 @@ public partial class EpConnection : NetworkConnection, IStore
                     ErrorType.Management,
                     (ushort)ExceptionCode.AccessDenied,
                     "Authentication initialization failed."));
-                Close();
+                CloseTransport();
                 return;
             }
 
@@ -681,7 +684,7 @@ public partial class EpConnection : NetworkConnection, IStore
         }
 
         FailPendingOpen(new AsyncException(ErrorType.Management, 0, message));
-        Task.Delay(100).ContinueWith(_ => Close());
+        Task.Delay(100).ContinueWith(_ => CloseTransport());
         return false;
     }
 
@@ -699,7 +702,7 @@ public partial class EpConnection : NetworkConnection, IStore
         }
 
         FailPendingOpen(new AsyncException(ErrorType.Management, 0, message));
-        Task.Delay(100).ContinueWith(_ => Close());
+        Task.Delay(100).ContinueWith(_ => CloseTransport());
         return false;
     }
 
@@ -867,7 +870,7 @@ public partial class EpConnection : NetworkConnection, IStore
         }
 
         FailPendingOpen(new AsyncException(ErrorType.Management, 0, localMessage));
-        Task.Delay(100).ContinueWith(_ => Close());
+        Task.Delay(100).ContinueWith(_ => CloseTransport());
     }
 
     void PrepareSessionEncryption()
@@ -1120,7 +1123,7 @@ public partial class EpConnection : NetworkConnection, IStore
         const string message = "Authentication did not complete before the configured deadline.";
         Global.Log("EpConnection:AuthenticationTimeout", LogType.Warning, message);
         FailPendingOpen(new AsyncException(ErrorType.Management, 0, message));
-        Close();
+        CloseTransport();
     }
 
     void CancelAuthenticationDeadline()
@@ -1337,46 +1340,7 @@ public partial class EpConnection : NetworkConnection, IStore
         // set local nonce
         //session.LocalHeaders[EpAuthPacketHeader.Nonce] = Global.GenerateBytes(32);
 
-        _keepAliveTimer = new System.Timers.Timer(KeepAliveInterval * 1000);
-        _keepAliveTimer.Elapsed += KeepAliveTimer_Elapsed; ;
     }
-
-    private void KeepAliveTimer_Elapsed(object? sender, ElapsedEventArgs e)
-    {
-        if (!IsConnected)
-            return;
-
-        // A peer that does not list the feature would answer with an error.
-        if (!Supports(EpFeature.KeepAlive))
-            return;
-
-        _keepAliveTimer.Stop();
-
-        var now = DateTime.UtcNow;
-
-        uint interval = _lastKeepAliveSent == null ? 0 :
-                        (uint)(now - (DateTime)_lastKeepAliveSent).TotalMilliseconds;
-
-        _lastKeepAliveSent = now;
-
-        SendRequest(EpPacketRequest.KeepAlive, now, interval)
-                .Then(x =>
-                {
-                    Jitter = Convert.ToUInt32(((object[])x)[1]);
-                    _keepAliveTimer.Start();
-                }).Error(ex =>
-                {
-                    _keepAliveTimer.Stop();
-                    Close();
-                }).Timeout((int)(KeepAliveTime * 1000), () =>
-                {
-                    _keepAliveTimer.Stop();
-                    Close();
-                });
-
-    }
-
-    public uint KeepAliveInterval { get; set; } = 30;
 
     /// <summary>
     /// Maximum time allowed for authentication, encryption setup, and any required
@@ -1384,11 +1348,72 @@ public partial class EpConnection : NetworkConnection, IStore
     /// </summary>
     public TimeSpan AuthenticationTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Closes the connection for good: pending requests fail, <c>OnClose</c> is raised before this
+    /// returns whether or not the peer answers the close, an open in progress fails, and
+    /// <see cref="AutoReconnect"/> does not open it again. <see cref="Connect"/> and
+    /// <see cref="Reconnect"/> still do.
+    /// </summary>
+    public override void Close()
+    {
+        if (Server != null)
+        {
+            CloseSocket();
+            return;
+        }
+
+        AsyncReply<bool> pending;
+        CancellationTokenSource retryCancellation;
+        ISocket connecting;
+
+        lock (_connectLifecycleLock)
+        {
+            _closedByApplication = true;
+            _connectAttemptGeneration++;
+            _connectAttemptIsRetrying = false;
+            retryCancellation = _connectRetryCancellation;
+            _connectRetryCancellation = null;
+            connecting = _connectingSocket;
+            _connectingSocket = null;
+            pending = Interlocked.Exchange(ref _openReply, null);
+            if (pending != null)
+                Status = EpConnectionStatus.Closed;
+        }
+
+        CancelAndDispose(retryCancellation);
+        if (connecting != null)
+            DestroyStaleSocket(connecting);
+
+        CloseTransport();
+        // A connection closed while it waited to reconnect had no session left to end.
+        _suspendedResources.Clear();
+
+        TriggerOpenError(pending, new AsyncException(
+            ErrorType.Management,
+            0,
+            "The connection was closed before it finished opening."));
+    }
+
+    /// <summary>
+    /// Ends this session as a lost connection: with <see cref="AutoReconnect"/>, a client opens it
+    /// again. A client does not wait for its peer to answer the close.
+    /// </summary>
+    void CloseTransport()
+    {
+        if (Server == null && _authDirection == AuthenticationDirection.Initiator)
+            Abandon(graceful: true);
+        else
+            CloseSocket();
+    }
+
     public override void Destroy()
     {
         CancellationTokenSource retryCancellation;
+        ISocket connecting;
         lock (_connectLifecycleLock)
         {
+            connecting = _connectingSocket;
+            _connectingSocket = null;
             _isDestroyed = true;
             _connectAttemptGeneration++;
             _autoReconnect = false;
@@ -1403,6 +1428,9 @@ public partial class EpConnection : NetworkConnection, IStore
             ErrorType.Management,
             0,
             "The connection was destroyed before it finished opening."));
+        if (connecting != null)
+            DestroyStaleSocket(connecting);
+        StopKeepAlive();
         TerminateInvocations();
         LeaseTables.Close();
         UnsubscribeAll();
@@ -1760,7 +1788,7 @@ public partial class EpConnection : NetworkConnection, IStore
                                 };
                                 res.Compose(HttpComposeOption.AllCalculateLength);
                                 Send(res.Data);
-                                Close();
+                                CloseTransport();
                                 return ends;
                             }
 
@@ -1866,7 +1894,7 @@ public partial class EpConnection : NetworkConnection, IStore
                         {
                             SendAuthMessage(EpAuthPacketMethod.ErrorTerminate, "Unauthorized access not allowed.");
                             _invalidCredentials = true;
-                            //Close();
+                            //CloseTransport();
                             return offset;
                         }
 
@@ -1894,7 +1922,7 @@ public partial class EpConnection : NetworkConnection, IStore
                     {
                         SendAuthHeaders(EpAuthPacketMethod.NotSupported, localHeaders);
                         _invalidCredentials = true;
-                        Close();
+                        CloseTransport();
                         return offset;
                     }
 
@@ -1910,7 +1938,7 @@ public partial class EpConnection : NetworkConnection, IStore
                     {
                         SendAuthHeaders(EpAuthPacketMethod.NotSupported, localHeaders);
                         _invalidCredentials = true;
-                        Close();
+                        CloseTransport();
                         return offset;
                     }
 
@@ -1935,7 +1963,7 @@ public partial class EpConnection : NetworkConnection, IStore
                     {
                         SendAuthHeaders(EpAuthPacketMethod.Denied, localHeaders);
                         _invalidCredentials = true;
-                        Task.Delay(100).ContinueWith(x => Close());
+                        Task.Delay(100).ContinueWith(x => CloseTransport());
 
                     }
                     else if (authResult.Ruling == AuthenticationRuling.InProgress)
@@ -2040,7 +2068,7 @@ public partial class EpConnection : NetworkConnection, IStore
                                     ErrorType.Management,
                                     0,
                                     "Authentication did not produce a session key."));
-                                Task.Delay(100).ContinueWith(_ => Close());
+                                Task.Delay(100).ContinueWith(_ => CloseTransport());
                                 return offset;
                             }
 
@@ -2104,7 +2132,7 @@ public partial class EpConnection : NetworkConnection, IStore
                             else
                             {
                                 _invalidCredentials = true;
-                                Task.Delay(100).ContinueWith(x => Close());
+                                Task.Delay(100).ContinueWith(x => CloseTransport());
                             }
 
                             return offset;
@@ -2116,7 +2144,7 @@ public partial class EpConnection : NetworkConnection, IStore
                         {
                             SendAuth(EpAuthPacketMethod.ErrorTerminate);
                             _invalidCredentials = true;
-                            Task.Delay(100).ContinueWith(x => Close());
+                            Task.Delay(100).ContinueWith(x => CloseTransport());
                             return offset;
                         }
                         else if (authResult.Ruling == AuthenticationRuling.InProgress)
@@ -2214,7 +2242,7 @@ public partial class EpConnection : NetworkConnection, IStore
                         {
                             SendAuth(EpAuthPacketMethod.ErrorTerminate);
                             _invalidCredentials = true;
-                            Task.Delay(100).ContinueWith(x => Close());
+                            Task.Delay(100).ContinueWith(x => CloseTransport());
                         }
                         else if (authResult.Ruling == AuthenticationRuling.InProgress)
                         {
@@ -2332,7 +2360,7 @@ public partial class EpConnection : NetworkConnection, IStore
                             _authPacket.ErrorCode,
                             errorMessage));
 
-                        Task.Delay(100).ContinueWith(x => Close());
+                        Task.Delay(100).ContinueWith(x => CloseTransport());
                     }
                     else if (_authPacket.Method == EpAuthPacketMethod.Established)
                     {
@@ -2351,7 +2379,7 @@ public partial class EpConnection : NetworkConnection, IStore
                             _invalidCredentials = true;
                             OnError?.Invoke(this, _authPacket.ErrorCode, "Authentication error.");
                             FailPendingOpen(new AsyncException(ErrorType.Management, _authPacket.ErrorCode, "Authentication error."));
-                            Task.Delay(100).ContinueWith(x => Close());
+                            Task.Delay(100).ContinueWith(x => CloseTransport());
                         }
                     }
                     else if (_authPacket.Method == EpAuthPacketMethod.KeyRotationEstablished)
@@ -2399,7 +2427,7 @@ public partial class EpConnection : NetworkConnection, IStore
         var generation = Volatile.Read(ref _authenticationAttemptGeneration);
 
         // What revoking a session token closes (docs/session-token.md, decision 7).
-        _session.CloseConnection = Close;
+        _session.CloseConnection = CloseTransport;
         var provider = _session.AuthenticationHandler?.Provider;
 
         if (provider == null)
@@ -2465,7 +2493,7 @@ public partial class EpConnection : NetworkConnection, IStore
 
         FailPendingOpen(new AsyncException(ErrorType.Management,
             (ushort)ExceptionCode.AccessDenied, "The session was refused by the authentication provider."));
-        Task.Delay(100).ContinueWith(_ => Close());
+        Task.Delay(100).ContinueWith(_ => CloseTransport());
     }
 
     void PublishAuthentication(long generation, Action beforeReady)
@@ -2494,7 +2522,7 @@ public partial class EpConnection : NetworkConnection, IStore
                             Global.Log("EpConnection:AuthenticationReady", LogType.Warning,
                                 publicationError.ToString());
                             FailPendingOpen(publicationError);
-                            Close();
+                            CloseTransport();
                         }
 
                         return;
@@ -2511,7 +2539,7 @@ public partial class EpConnection : NetworkConnection, IStore
                     if (generation == Volatile.Read(ref _authenticationAttemptGeneration))
                     {
                         FailPendingOpen(x);
-                        Close();
+                        CloseTransport();
                     }
                 });
         }
@@ -2527,14 +2555,24 @@ public partial class EpConnection : NetworkConnection, IStore
                     Global.Log("EpConnection:AuthenticationReady", LogType.Warning,
                         publicationError.ToString());
                     FailPendingOpen(publicationError);
-                    Close();
+                    CloseTransport();
                 }
 
                 return;
             }
 
             CancelAuthenticationDeadline();
-            Status = EpConnectionStatus.Connected;
+
+            lock (_authenticationLifecycleLock)
+            {
+                // The session ended meanwhile, and its end was handled.
+                if (generation != Volatile.Read(ref _authenticationAttemptGeneration))
+                    return;
+
+                Status = EpConnectionStatus.Connected;
+                StartKeepAlive();
+            }
+
             LoginDate = DateTime.Now;
 
             OnReady?.Invoke(this);
@@ -2690,7 +2728,7 @@ public partial class EpConnection : NetworkConnection, IStore
     //            openReply?.TriggerError(new AsyncException(ErrorType.Management, authPacket.ErrorCode, authPacket.Message));
     //            openReply = null;
     //            OnError?.Invoke(this, authPacket.ErrorCode, authPacket.Message);
-    //            Close();
+    //            CloseTransport();
     //        }
     //        else if (authPacket.Event == EpAuthPacketEvent.IndicationEstablished)
     //        {
@@ -3318,7 +3356,7 @@ public partial class EpConnection : NetworkConnection, IStore
                 ErrorType.Management,
                 0,
                 "Session establishment exceeded a configured parser limit."));
-            Close();
+            CloseTransport();
         }
         catch (CryptographicException ex)
         {
@@ -3328,7 +3366,7 @@ public partial class EpConnection : NetworkConnection, IStore
                 ErrorType.Management,
                 0,
                 "Encrypted session validation failed."));
-            Close();
+            CloseTransport();
         }
         catch (InvalidDataException ex)
         {
@@ -3338,7 +3376,7 @@ public partial class EpConnection : NetworkConnection, IStore
                 ErrorType.Management,
                 0,
                 "Encrypted session framing is invalid."));
-            Close();
+            CloseTransport();
         }
         catch (Exception ex)
         {
@@ -3350,7 +3388,7 @@ public partial class EpConnection : NetworkConnection, IStore
                     ErrorType.Management,
                     0,
                     "Encrypted session processing failed."));
-                Close();
+                CloseTransport();
             }
         }
         finally
@@ -3502,6 +3540,8 @@ public partial class EpConnection : NetworkConnection, IStore
                 _offeredEncryptionProviders = epContext.EncryptionProviders ?? Array.Empty<string>();
                 _session.LocalIdentity = epContext.Identity;
                 ReconnectInterval = epContext.ReconnectInterval;
+                KeepAliveInterval = epContext.KeepAliveInterval;
+                KeepAliveTime = epContext.KeepAliveTime;
                 AuthenticationTimeout = epContext.AuthenticationTimeout;
                 ApplyLeaseSettings(epContext);
                 ExceptionLevel = epContext.ExceptionLevel;
@@ -3558,6 +3598,7 @@ public partial class EpConnection : NetworkConnection, IStore
 
             attemptGeneration = ++_connectAttemptGeneration;
             _connectAttemptIsRetrying = false;
+            _closedByApplication = false;
 
             try
             {
@@ -3636,6 +3677,55 @@ public partial class EpConnection : NetworkConnection, IStore
             return;
         }
 
+        lock (_connectLifecycleLock)
+            if (IsCurrentConnectAttemptLocked(expectedOpenReply, attemptGeneration))
+                _connectingSocket = socket;
+
+        // The transport opens, fails or runs out of time once.
+        var settled = 0;
+        var timeout = AuthenticationTimeout;
+        var deadline = timeout > TimeSpan.Zero ? new CancellationTokenSource() : null;
+
+        bool Settle()
+        {
+            if (Interlocked.Exchange(ref settled, 1) != 0)
+                return false;
+
+            lock (_connectLifecycleLock)
+                if (ReferenceEquals(_connectingSocket, socket))
+                    _connectingSocket = null;
+
+            CancelAndDispose(deadline);
+            return true;
+        }
+
+        void Failed(Exception exception, bool replaceable)
+        {
+            if (Settle())
+                HandleSocketConnectFailure(
+                    socket,
+                    replaceable,
+                    expectedOpenReply,
+                    attemptGeneration,
+                    exception);
+        }
+
+        if (deadline != null)
+        {
+            // A peer can accept a connection and never answer the WebSocket upgrade, which has
+            // no limit of its own.
+            _ = Task.Delay(timeout, deadline.Token).ContinueWith(
+                _ => Failed(
+                    new AsyncException(
+                        ErrorType.Management,
+                        (ushort)ExceptionCode.Timeout,
+                        "The transport did not open before the configured deadline."),
+                    canCreateReplacement),
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnRanToCompletion,
+                TaskScheduler.Default);
+        }
+
         AsyncReply<bool> connectReply;
         try
         {
@@ -3643,12 +3733,7 @@ public partial class EpConnection : NetworkConnection, IStore
         }
         catch (Exception exception)
         {
-            HandleSocketConnectFailure(
-                socket,
-                canCreateReplacement,
-                expectedOpenReply,
-                attemptGeneration,
-                exception);
+            Failed(exception, canCreateReplacement);
             return;
         }
 
@@ -3656,15 +3741,18 @@ public partial class EpConnection : NetworkConnection, IStore
         {
             if (!connected)
             {
-                HandleSocketConnectFailure(
-                    socket,
-                    canCreateReplacement,
-                    expectedOpenReply,
-                    attemptGeneration,
+                Failed(
                     new AsyncException(
                         ErrorType.Management,
                         0,
-                        "The socket did not establish a connection."));
+                        "The socket did not establish a connection."),
+                    canCreateReplacement);
+                return;
+            }
+
+            if (!Settle())
+            {
+                DestroyStaleSocket(socket);
                 return;
             }
 
@@ -3694,21 +3782,16 @@ public partial class EpConnection : NetworkConnection, IStore
             {
                 // A connected transport that cannot be assigned or initialize the EP
                 // handshake has a deterministic configuration/protocol failure. A new
-                // socket cannot correct it.
+                // socket cannot correct it. One that closed meanwhile (a node that accepts
+                // and drops while it starts) is a lost connection, and a new one can.
                 HandleSocketConnectFailure(
                     socket,
-                    canCreateReplacement: false,
+                    canCreateReplacement && socket.State != SocketState.Established,
                     expectedOpenReply,
                     attemptGeneration,
                     exception);
             }
-        }).Error(exception =>
-            HandleSocketConnectFailure(
-                socket,
-                canCreateReplacement,
-                expectedOpenReply,
-                attemptGeneration,
-                exception));
+        }).Error(exception => Failed(exception, canCreateReplacement));
     }
 
     void HandleSocketConnectFailure(
@@ -3879,6 +3962,10 @@ public partial class EpConnection : NetworkConnection, IStore
             if (!await Connect())
                 return false;
 
+            var generation = Volatile.Read(ref _authenticationAttemptGeneration);
+            bool SessionEnded() => !_authenticated
+                || generation != Volatile.Read(ref _authenticationAttemptGeneration);
+
             try
             {
 
@@ -3927,6 +4014,12 @@ public partial class EpConnection : NetworkConnection, IStore
                         else
                         {
                             Global.Log(ex);
+
+                            // The new session was lost too: this resource is as suspended as
+                            // those still to come, and the next reconnect restores it.
+                            if (SessionEnded() && AutoReconnect && !_closedByApplication)
+                                _suspendedResources[r.ResourceInstanceId] =
+                                    new WeakReference<EpResource>(r);
                             break;
                         }
                     }
@@ -3936,6 +4029,9 @@ public partial class EpConnection : NetworkConnection, IStore
             {
                 Global.Log(ex);
             }
+
+            if (SessionEnded())
+                return false;
         }
         catch
         {
@@ -4010,7 +4106,8 @@ public partial class EpConnection : NetworkConnection, IStore
             0,
             "Connection closed before session establishment completed."));
 
-        _keepAliveTimer.Stop();
+        StopKeepAlive();
+        _lastKeepAliveReceived = null;
 
         // Taken before they fail: a request that fails while still pending is a caller giving
         // up, and a call given up at the close has nothing left to end.
@@ -4115,14 +4212,14 @@ public partial class EpConnection : NetworkConnection, IStore
             // reconnect can install a replacement handler on the same Session.
             DisposeAuthenticationHandler();
 
-            if (AutoReconnect && !_invalidCredentials)
+            if (AutoReconnect && !_invalidCredentials && !_closedByApplication)
             {
                 _ = Task.Delay(TimeSpan.FromSeconds(ReconnectInterval))
                     .ContinueWith(completedDelay =>
                     {
                         lock (_connectLifecycleLock)
                         {
-                            if (!_autoReconnect || _isDestroyed)
+                            if (!_autoReconnect || _isDestroyed || _closedByApplication)
                                 return;
 
                             _ = Reconnect();

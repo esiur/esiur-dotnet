@@ -59,7 +59,11 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
     private bool destroyed;
     private bool closeNotified;
 
+    // One operation writes at most this much, so that a long buffer on a slow link shows progress.
+    private const int MaximumWrite = 256 * 1024;
+
     private int bytesSent;
+    private long writtenBytes;
     private int bytesReceived;
 
     private SocketState state = SocketState.Initial;
@@ -69,6 +73,7 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
     public int BytesSent => bytesSent;
     public int BytesReceived => bytesReceived;
     public long PendingSendBytes => Interlocked.Read(ref pendingSendBytes);
+    long IBoundedSendSocket.WrittenBytes => Interlocked.Read(ref writtenBytes);
 
     /// <summary>
     /// Maximum number of unsent bytes retained by this socket. This bounds the
@@ -598,7 +603,8 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
                 sendArgs.Completed += IOCompleted;
             }
 
-            sendArgs.SetBuffer(currentSend.Buffer, currentSend.Offset, currentSend.Count);
+            sendArgs.SetBuffer(currentSend.Buffer, currentSend.Offset,
+                Math.Min(currentSend.Count, MaximumWrite));
 
             bool pending;
             try
@@ -682,6 +688,7 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
             }
 
             Interlocked.Add(ref bytesSent, e.BytesTransferred);
+            Interlocked.Add(ref writtenBytes, e.BytesTransferred);
             Interlocked.Add(ref pendingSendBytes, -e.BytesTransferred);
 
             currentSend.Offset += e.BytesTransferred;

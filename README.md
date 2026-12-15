@@ -121,6 +121,8 @@ var app = builder.Build();
 var webSockets = new WebSocketOptions
 {
     KeepAliveInterval = TimeSpan.FromSeconds(30),
+    // .NET 9 and later: drop a client that no longer answers.
+    KeepAliveTimeout = TimeSpan.FromSeconds(30),
 };
 webSockets.AllowedOrigins.Add("http://localhost:8080");
 
@@ -173,6 +175,11 @@ await client.Close();
 The `ep://` URL identifies the logical connection and resource path;
 `WebSocketUri` identifies the transport endpoint. Esiur automatically requests
 the case-sensitive `EP` WebSocket subprotocol.
+
+With `AutoReconnect = true` a lost connection is opened again until `Close()` is
+called. A client also finds a connection that died without closing, by default
+within about a minute: see [Connections that die, close and
+reconnect](docs/connection-state.md).
 
 Each `Get` of an `ep://` URL opens its own connection; Esiur does not reuse an
 open one, because the context (identity, authentication, encryption, transport)

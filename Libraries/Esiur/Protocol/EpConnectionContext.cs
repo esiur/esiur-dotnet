@@ -57,6 +57,12 @@ public class EpConnectionContext : IResourceContext
     /// <summary>Delay between reconnect attempts, in seconds.</summary>
     public uint ReconnectInterval { get; set; } = 5;
 
+    /// <summary>See <see cref="EpConnection.KeepAliveInterval"/>: seconds, 0 turns keep-alive off.</summary>
+    public uint KeepAliveInterval { get; set; } = 30;
+
+    /// <summary>See <see cref="EpConnection.KeepAliveTime"/>: seconds, 0 turns keep-alive off.</summary>
+    public uint KeepAliveTime { get; set; } = 30;
+
     /// <summary>
     /// Maximum time allowed for authentication, encryption setup, and any required
     /// protected key rotation. A non-positive value disables the deadline.

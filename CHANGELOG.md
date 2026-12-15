@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **A client finds a connection that died without closing** (docs/connection-state.md). The
+  keep-alive timer was created and never started, so a client whose node was suspended, or whose
+  network went away, stayed `Connected` for ever and `AutoReconnect` did nothing. A client now sends
+  `KeepAlive` every `KeepAliveInterval` (30 s) and takes the connection for lost when nothing at all
+  arrives for `KeepAliveTime`, whose default is now 30 s instead of 10: a node answers nothing on a
+  connection while a synchronous function runs. Pending requests fail, streams and leases end, and
+  the client reconnects when `AutoReconnect` is on. Data received, data still being written, and time
+  spent in this side's own handlers do not count as silence. Both settings are also on
+  `EpConnectionContext`; 0 turns it off. **A client of a node whose synchronous functions run longer
+  than 30 s must raise `KeepAliveTime`.** No wire change.
+- **`Close()` on a client is final, and ends it at once.** A connection with `AutoReconnect` that the
+  application closed was opened again after `ReconnectInterval`; now only `Connect` or `Reconnect`
+  does that. The end is handled before `Close()` returns, also for a WebSocket whose peer does not
+  answer, which took up to 4 s; a `Close()` while the connection opens, or waits to reconnect, ends
+  that too.
+- **An open that a node never answers ends.** A WebSocket upgrade that was accepted and not answered
+  had no limit, so one such reconnect attempt stopped reconnecting for good. `AuthenticationTimeout`
+  now limits opening the transport too.
+- **Reconnecting survives more failures.** A node that accepted and dropped the connection at once
+  could end automatic reconnect, and a session lost while its resources were being restored raised
+  `OnResumed` and left a resource behind.
 - **A node hears of every client that leaves.** For a client that had completed its handshake and
   closed, `EpServer.ConnectionDisconnected` was not raised, and on the native listener its place in
   `MaximumConnections` and `MaximumConnectionsPerIpAddress` (64) was not given back, so a node

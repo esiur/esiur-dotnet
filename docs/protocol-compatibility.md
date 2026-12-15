@@ -188,6 +188,10 @@ previous keep-alive, 0 for the first. The reply is `[Time, Jitter]`: the receive
 the absolute difference, in milliseconds, between `Interval` and the time since the receiver got
 the previous keep-alive, 0 for the first.
 
+A node may answer late: one that serves a synchronous function reads no request of that connection
+until it returns. A peer that waits for the answer allows for that, and takes anything it receives
+meanwhile as a sign of life (`connection-state.md`).
+
 ## Reserved identifiers
 
 Nothing here is implemented. The values are set aside so that later additions do not collide.
@@ -227,7 +231,7 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Serves batched functions (`serving.md`) | yes | no | yes | no |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
-| Sends `KeepAlive` | no (timer not started) | no | no | no |
+| Sends `KeepAlive` (`connection-state.md`) | clients | no | no | no |
 | Answers `Token` with `NotSupported` without a token store | yes | no (unanswered) | no | no |
 | `SessionToken`: `Token`, `token-sha3-v1` (session-token.md) | yes | no | no | no |
 | Attaches again when the node does not list `Reattach` | yes | yes | always | always |

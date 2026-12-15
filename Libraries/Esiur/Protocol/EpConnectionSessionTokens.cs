@@ -135,7 +135,7 @@ partial class EpConnection
                         {
                             // This connection's own session ends after its answer is out.
                             if (ReferenceEquals(closed, session))
-                                Task.Delay(100).ContinueWith(_ => Close());
+                                Task.Delay(100).ContinueWith(_ => CloseTransport());
                             else
                                 closed.Close();
                         }

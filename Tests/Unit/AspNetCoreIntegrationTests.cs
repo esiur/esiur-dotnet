@@ -436,6 +436,45 @@ public sealed class AspNetCoreIntegrationTests
             cleanupCancellation.Token);
     }
 
+    /// <summary>
+    /// How an ASP.NET Core node drops clients that died without closing (docs/connection-state.md,
+    /// "The node"): the host's own ping and its timeout end the connection.
+    /// </summary>
+    [Fact]
+    public async Task AKeepAliveTimeoutOfTheHost_DropsADeadClientAndKeepsAQuietOne()
+    {
+        await using var host = await StartApplicationAsync(
+            configureEsiur: esiur => esiur.Services.Configure<WebSocketOptions>(options =>
+            {
+                options.KeepAliveInterval = TimeSpan.FromSeconds(1);
+                options.KeepAliveTimeout = TimeSpan.FromSeconds(1);
+            }));
+        await using var relay = new Integration.SilentRelay(host.WebSocketAddress.Port);
+
+        Task<EpConnection> ConnectAsync(int port) => Task.Run(async () => await new Warehouse().Get<EpConnection>(
+            $"ep://127.0.0.1:{port}",
+            new EpConnectionContext
+            {
+                AuthenticationMode = AuthenticationMode.None,
+                WebSocketUri = new UriBuilder(host.WebSocketAddress) { Port = port }.Uri,
+                KeepAliveInterval = 0,
+            })).WaitAsync(TestTimeout);
+
+        var dead = await ConnectAsync(relay.Port);
+        var quiet = await ConnectAsync(host.WebSocketAddress.Port);
+        using var cancellation = new CancellationTokenSource(TestTimeout);
+        Assert.Equal(2, host.Server.Connections.Count);
+
+        relay.FallSilent();
+        await WaitUntilAsync(() => host.Server.Connections.Count == 1, cancellation.Token);
+        await Task.Delay(2_500);
+
+        Assert.True(quiet.IsConnected);
+        Assert.Single(host.Server.Connections);
+        dead.Destroy();
+        quiet.Destroy();
+    }
+
     [Fact]
     public async Task FrameworkWebSocket_AcceptsProxyEndpointWithUnspecifiedRemotePort()
     {

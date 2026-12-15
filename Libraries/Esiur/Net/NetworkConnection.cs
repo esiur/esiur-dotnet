@@ -24,6 +24,7 @@ SOFTWARE.
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Threading;
@@ -42,11 +43,16 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
 {
     private volatile ISocket sock;
     private DateTime lastAction;
+    // The same moments on a clock that does not move when the date is set or summer time starts.
+    private long lastActionTimestamp = Stopwatch.GetTimestamp();
+    private long lastReceivedTimestamp = Stopwatch.GetTimestamp();
 
     private readonly object receiveLock = new object();
     private readonly Queue<PendingReceive> pendingReceives = new Queue<PendingReceive>();
-    private bool receiving;
+    private volatile bool receiving;
     private long socketGeneration;
+    // The end of the current socket's session was handled: what it still reports is ignored.
+    private bool closeHandled;
 
     private readonly struct PendingReceive
     {
@@ -86,7 +92,8 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
     {
         lock (receiveLock)
         {
-            lastAction = DateTime.Now;
+            Touch();
+            closeHandled = false;
 
             if (!ReferenceEquals(sock, socket))
             {
@@ -120,7 +127,44 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
         }
     }
 
-    public void Close()
+    /// <summary>Closes the connection.</summary>
+    public virtual void Close() => CloseSocket();
+
+    /// <summary>
+    /// Ends the session at once: its socket is closed (<paramref name="graceful"/>) or dropped,
+    /// and the end is handled before this returns, whether or not the peer ever answers the close.
+    /// What the socket still delivers or reports is ignored. Does nothing for a session that ended.
+    /// </summary>
+    internal void Abandon(bool graceful)
+    {
+        ISocket abandoned;
+
+        lock (receiveLock)
+        {
+            if (sock == null || closeHandled)
+                return;
+
+            abandoned = sock;
+            closeHandled = true;
+            pendingReceives.Clear();
+        }
+
+        try
+        {
+            if (graceful)
+                abandoned.Close();
+            else
+                abandoned.Destroy();
+        }
+        catch (Exception ex)
+        {
+            Global.Log("NetworkConnection:Abandon", LogType.Debug, ex.Message);
+        }
+
+        EndSession();
+    }
+
+    private protected void CloseSocket()
     {
         try
         {
@@ -133,6 +177,26 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
     }
 
     public DateTime LastAction => lastAction;
+
+    private void Touch()
+    {
+        lastAction = DateTime.Now;
+        Volatile.Write(ref lastActionTimestamp, Stopwatch.GetTimestamp());
+    }
+
+    /// <summary>Milliseconds since <see cref="LastAction"/>.</summary>
+    internal double IdleMilliseconds
+        => (Stopwatch.GetTimestamp() - Volatile.Read(ref lastActionTimestamp)) * (1000.0 / Stopwatch.Frequency);
+
+    /// <summary>
+    /// When bytes last came from the peer, also part of a packet, or the handling of received
+    /// bytes last ended, since nothing is read before that; on the clock of CallDeadline.
+    /// </summary>
+    internal double LastReceivedAt
+        => Volatile.Read(ref lastReceivedTimestamp) * (1000.0 / Stopwatch.Frequency);
+
+    /// <summary>Received bytes are being handled; the socket reads no more until that ends.</summary>
+    internal bool IsReceiving => receiving;
 
     public IPEndPoint RemoteEndPoint => sock != null ? (IPEndPoint)sock.RemoteEndPoint : null;
 
@@ -148,7 +212,7 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
 
         try
         {
-            lastAction = DateTime.Now;
+            Touch();
             return socket.SendAsync(message, offset, length);
         }
         catch (Exception ex)
@@ -173,7 +237,7 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
 
         try
         {
-            lastAction = DateTime.Now;
+            Touch();
 
             if (socket is IOwnedSendSocket owned)
                 return owned.SendOwnedAsync(message);
@@ -202,7 +266,7 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
         try
         {
             sock?.Send(msg);
-            lastAction = DateTime.Now;
+            Touch();
         }
         catch (Exception ex)
         {
@@ -215,7 +279,7 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
         try
         {
             sock?.Send(msg, offset, length);
-            lastAction = DateTime.Now;
+            Touch();
         }
         catch (Exception ex)
         {
@@ -232,9 +296,10 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
     {
         lock (receiveLock)
         {
-            if (!ReferenceEquals(socket, sock))
+            if (!ReferenceEquals(socket, sock) || closeHandled)
                 return;
 
+            closeHandled = true;
             pendingReceives.Clear();
         }
 
@@ -273,10 +338,11 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
             {
                 // A callback can outlive Unassign/Assign. Only the socket that currently
                 // owns this connection may enqueue work for its protocol parser.
-                if (!ReferenceEquals(sender, sock) || sender.State == SocketState.Closed)
+                if (!ReferenceEquals(sender, sock) || closeHandled || sender.State == SocketState.Closed)
                     return;
 
-                lastAction = DateTime.Now;
+                Touch();
+                Volatile.Write(ref lastReceivedTimestamp, Stopwatch.GetTimestamp());
                 pendingReceives.Enqueue(new PendingReceive(sender, buffer, socketGeneration));
 
                 if (receiving)
@@ -318,6 +384,7 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
 
                 if (!found)
                 {
+                    Volatile.Write(ref lastReceivedTimestamp, Stopwatch.GetTimestamp());
                     receiving = false;
                     return;
                 }

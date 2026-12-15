@@ -757,7 +757,7 @@ Why this is enough where the slow-subscriber marks are not:
   8 MiB inbound framing cap of esiur-ts out of the picture.
 * The same window bounds the delay a transfer adds to every other packet on the connection:
   `LeaseReadWindow` x `ChunkBytes` divided by the link's rate. On a link slow enough for that to
-  approach the 10 s in which a `KeepAlive` must be answered, the window should be smaller.
+  approach `KeepAliveTime` (30 s; `connection-state.md`), the window should be smaller.
 
 A holder may read a region more than once. A hostile node can therefore make a caller serve an
 argument again and again while the call runs; the caller's cost is bounded by its guard (the link's

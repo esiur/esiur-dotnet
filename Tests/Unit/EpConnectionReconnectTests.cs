@@ -50,6 +50,27 @@ public sealed class EpConnectionReconnectTests
     }
 
     [Fact]
+    public async Task AutoReconnect_GoesOnAfterANodeThatAcceptsAndDropsAtOnce()
+    {
+        var dropped = new ConnectTestSocket(connects: true, dropped: true);
+        var connectedSocket = new ConnectTestSocket(connects: true);
+        var sockets = new Queue<ConnectTestSocket>(new[] { dropped, connectedSocket });
+        var connection = new EpConnection
+        {
+            AutoReconnect = true,
+            ReconnectInterval = 0,
+            ClientSocketFactory = () => sockets.Dequeue(),
+        };
+        await new Warehouse().Put("client", connection);
+
+        _ = connection.Connect(hostname: "localhost", port: IPEndPoint.MaxPort, domain: "test");
+
+        await connectedSocket.Began.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Same(connectedSocket, connection.Socket);
+        connection.Destroy();
+    }
+
+    [Fact]
     public async Task DestroyDuringPendingConnect_DoesNotAttachLateSocket()
     {
         var delayedSocket = new ConnectTestSocket(connects: null);
@@ -154,13 +175,21 @@ public sealed class EpConnectionReconnectTests
         private AsyncReply<bool>? pendingConnect;
         private SocketState state = SocketState.Initial;
 
-        public ConnectTestSocket(bool? connects) => this.connects = connects;
+        private readonly bool dropped;
+
+        /// <param name="dropped">Connects, and is closed by the peer before it is assigned.</param>
+        public ConnectTestSocket(bool? connects, bool dropped = false)
+        {
+            this.connects = connects;
+            this.dropped = dropped;
+        }
 
         public event DestroyedEvent? OnDestroy;
         public SocketState State => state;
         public INetworkReceiver<ISocket> Receiver { get; set; } = null!;
-        public IPEndPoint RemoteEndPoint { get; } =
-            new(IPAddress.Loopback, IPEndPoint.MaxPort);
+        public IPEndPoint RemoteEndPoint => dropped
+            ? throw new ObjectDisposedException(nameof(ConnectTestSocket))
+            : new(IPAddress.Loopback, IPEndPoint.MaxPort);
         public IPEndPoint LocalEndPoint { get; } =
             new(IPAddress.Loopback, 50000);
         public int ConnectCount { get; private set; }
@@ -180,7 +209,7 @@ public sealed class EpConnectionReconnectTests
 
             if (connects.Value)
             {
-                state = SocketState.Established;
+                state = dropped ? SocketState.Closed : SocketState.Established;
                 return new AsyncReply<bool>(true);
             }
 

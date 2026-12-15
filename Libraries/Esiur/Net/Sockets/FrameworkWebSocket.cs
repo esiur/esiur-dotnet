@@ -33,6 +33,10 @@ public sealed class FrameworkWebSocket : ISocket, IBoundedSendSocket
     public const string SubProtocol = "EP";
 
     private const int ReceiveBufferSize = 16 * 1024;
+
+    // A client writes a longer message as fragments of this size, so that one on a slow link
+    // shows progress; ClientWebSocket reports nothing before a send completes.
+    private const int MaximumFragment = 256 * 1024;
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
 
     private readonly object lifecycleLock = new object();
@@ -61,6 +65,7 @@ public sealed class FrameworkWebSocket : ISocket, IBoundedSendSocket
     private long maximumPendingSendBytes = 16 * 1024 * 1024;
     private long pendingSendBytes;
     private long totalSent;
+    private long writtenBytes;
     private long totalReceived;
 
     public event DestroyedEvent OnDestroy;
@@ -130,6 +135,8 @@ public sealed class FrameworkWebSocket : ISocket, IBoundedSendSocket
     internal Task CloseNotification => closeNotificationSource.Task;
 
     public long PendingSendBytes => Interlocked.Read(ref pendingSendBytes);
+
+    long IBoundedSendSocket.WrittenBytes => Interlocked.Read(ref writtenBytes);
 
     public long TotalSent => Interlocked.Read(ref totalSent);
 
@@ -470,12 +477,18 @@ public sealed class FrameworkWebSocket : ISocket, IBoundedSendSocket
             {
                 await sendOperation.WaitAsync(lifetimeCancellation.Token);
                 ownsSendOperation = true;
-                await currentSocket.SendAsync(
-                    new ArraySegment<byte>(pending.Buffer),
-                    WebSocketMessageType.Binary,
-                    endOfMessage: true,
-                    lifetimeCancellation.Token);
 
+                var maximum = configuredUri == null ? pending.Buffer.Length : MaximumFragment;
+                for (var offset = 0; offset < pending.Buffer.Length; offset += maximum)
+                {
+                    var count = Math.Min(maximum, pending.Buffer.Length - offset);
+                    await currentSocket.SendAsync(
+                        new ArraySegment<byte>(pending.Buffer, offset, count),
+                        WebSocketMessageType.Binary,
+                        endOfMessage: offset + count == pending.Buffer.Length,
+                        lifetimeCancellation.Token);
+                    Interlocked.Add(ref writtenBytes, count);
+                }
             }
             catch (Exception exception)
             {

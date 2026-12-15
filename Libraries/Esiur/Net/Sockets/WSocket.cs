@@ -52,6 +52,8 @@ public class WSocket : ISocket, INetworkReceiver<ISocket>, IBoundedSendSocket
     /// </summary>
     long IBoundedSendSocket.PendingSendBytes => (sock as IBoundedSendSocket)?.PendingSendBytes ?? 0;
 
+    long IBoundedSendSocket.WrittenBytes => (sock as IBoundedSendSocket)?.WrittenBytes ?? 0;
+
     WebsocketPacket pkt_receive = new WebsocketPacket();
     WebsocketPacket pkt_send = new WebsocketPacket();
 
