@@ -586,6 +586,12 @@ leases) or its idle deadline (result leases, and forwarding leases composed into
 forwarding lease composed into a call request is an argument lease: it belongs to that call and has
 no idle deadline.
 
+An owned lease need not be a tensor in memory. Since 2026-12-15 esiur-dotnet also leases a
+`TensorSource`, a rank-1 `UInt8` value read from a file or a seekable stream on each read
+(`file-transfer.md`). It is never copied whatever `LeaseCopies` says, counts 0 bytes against
+`MaximumLeasedBytes`, and a read it cannot answer is `TransferFailed` and ends the lease. The wire
+cannot tell it from a tensor.
+
 * A read whose region is above the owner's own bound is answered `ParserLimitExceeded` before any
   copy (see "Request: `GetLeaseRegion`"). Otherwise it is answered from the tensor with a region
   copy, outside any journal lock, made only when the guard admits the read; a waiting read holds no

@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Files as arguments and return values** (docs/file-transfer.md). `TensorLease.FromFile(path)`
+  and `TensorLease.FromStream(stream, length, leaveOpen)` give a `TensorSource`: a rank-1 `UInt8`
+  value an owner leases without loading it, answering each `GetLeaseRegion` by reading that range.
+  Return one from a function (declare `TensorSource`) or pass one as an argument; it is never
+  copied (`LeaseCopies` does not apply), counts 0 bytes against `MaximumLeasedBytes`, and is
+  closed when its last lease ends. A source of 0 bytes is sent inline; a read that fails at the
+  source is answered `TransferFailed` and ends the lease. `TensorSource.Progress` and
+  `EpCallOptions.LeaseProgress` report the furthest byte served. Nothing on the wire changes: a
+  lease from a file is the same packets as one from memory.
+- **`TensorLease<byte>.CopyToAsync(stream, progress, cancellationToken)` and `AsStream()`.** Copy
+  a lease to a stream in order, under the connection's read window, or read it as a forward-only
+  `Stream`.
+- **`[MaximumBytes]` holds for an argument sent inline.** It was checked only against a head, so a
+  tensor under `MaximumAllocationSize` reached a `[MaximumBytes(1024)]` parameter at up to 4 MiB.
+  Such an argument is now refused `ParserLimitExceeded` before the function runs. A handle over the
+  node's own lease returned to it is checked too.
+- **A `TensorLease` parameter without `[MaximumBytes]` logs a warning** when the resource's type is
+  built: it is not counted in `MaximumArgumentLoad`, so nothing else bounds what a peer sends.
+
 - **Session tokens** (docs/session-token.md). A client signs in once with its password, asks for a
   token (`EpConnection.RequestToken(lifetime, label)`), and reconnects with the authentication
   protocol `token-sha3-v1` and a `SessionTokenCredentialProvider` from then on, without the

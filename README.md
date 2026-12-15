@@ -27,6 +27,7 @@ while each implementation can present idiomatic awaitables such as .NET
 - AES-256-GCM encrypted records and protected post-authentication key rotation.
 - Permissions, rate-control, auditing, parser limits, connection limits, and attachment limits.
 - Graceful startup and shutdown that settle resource lifecycle operations.
+- Files below 2 GiB as arguments and return values, streamed from and to disk by leases.
 
 ## Packages
 
@@ -231,6 +232,38 @@ finally
 Use a separate `Warehouse` for each isolated server or client runtime. Avoid
 relying on the static default Warehouse in applications that host more than one
 Esiur environment.
+
+## Files
+
+A file is a `UInt8` tensor moved by a lease: the reader asks for 1 MiB regions
+under a window, and neither side holds the whole file
+([docs/file-transfer.md](docs/file-transfer.md)). A function that receives one
+declares `TensorLease<byte>` with a size limit and copies it; a function that
+sends one returns a `TensorSource` read from disk on demand.
+
+```csharp
+[Export]
+public async AsyncReply<string> Upload(string name,
+    [MaximumBytes(50 * 1024 * 1024)] TensorLease<byte> content)
+{
+    var path = PathFor(name);                     // the application's path, never the peer's
+    try
+    {
+        using (var file = File.Create(path))
+            await content.CopyToAsync(file);
+        return path;
+    }
+    catch { File.Delete(path); throw; }           // the caller gave up: TransferFailed
+}
+
+[Export]
+public TensorSource Download(string name) => TensorLease.FromFile(PathFor(name));
+```
+
+A .NET caller passes `TensorLease.FromFile(path)` as the argument, and reads a
+download with `_InvokeLeased` and `CopyToAsync`; `EpCallOptions.LeaseProgress`
+reports an upload's progress. Declare `[MaximumBytes]` on every lease
+parameter: nothing else bounds it, and the library logs a warning without it.
 
 ## Resource revisions and historical events
 
