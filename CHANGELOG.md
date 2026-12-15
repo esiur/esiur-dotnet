@@ -65,6 +65,9 @@
   a session was given by its own `Token` request, recorded on the node before the reply is sent; it
   follows a `Renew` and is replaced by a later `Issue`. `Session.TokenId` still means the token a
   session was opened with, so `session.TokenId ?? session.IssuedTokenId` is the token of a sign-in.
+- **A token login that is refused is forgotten.** `SessionTokenAuthenticationProvider` kept a session
+  for good when an override of `Login` refused it after the base accepted it, or when its
+  connection closed while the store was still looking the token up.
 - **`SessionTokenOptions.CloseIssuingSessionOnRevoke`**, off by default: revoking a token also closes
   the session it was issued to, usually the password session that signed in.
 - **`PasswordAuthenticationHandler` serves protocols that reuse its handshake.** Its `Protocol` is

@@ -129,8 +129,10 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
         if (session == null || id == null)
             return false;
 
-        // Tracked before the lookup, so that a Revoke after the lookup still finds the session.
-        Track(id, session);
+        // Tracked before the lookup, so that a Revoke after the lookup still finds the session,
+        // and until the session ends, also when an override or a closed connection refuses it.
+        if (!Track(id, session))
+            return false;
 
         try
         {
@@ -139,7 +141,7 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
 
             if (token == null || !IsUsable(token, DomainOf(session), now))
             {
-                Untrack(id, session);
+                Untrack(session);
                 return false;
             }
 
@@ -156,7 +158,7 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
         }
         catch
         {
-            Untrack(id, session);
+            Untrack(session);
             throw;
         }
     }
@@ -164,8 +166,8 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
     /// <inheritdoc />
     public override AsyncReply<bool> Logout(Session session)
     {
-        if (session?.TokenId != null)
-            Untrack(session.TokenId, session);
+        if (session != null)
+            Untrack(session);
         return new AsyncReply<bool>(true);
     }
 
@@ -457,21 +459,33 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
 
     // ---- the sessions opened with each token ------------------------------------------------
 
-    void Track(string id, Session session)
+    /// <summary>Tracks a session as opened with a token; <c>false</c> when it already ended.</summary>
+    bool Track(string id, Session session)
     {
         lock (_sessionsLock)
         {
+            // The store may answer after the connection is gone; nothing would forget it then.
+            if (!session.OnEnd(() => Forget(session)))
+                return false;
+
+            Untrack(session);
             if (!_sessions.TryGetValue(id, out var sessions))
                 _sessions[id] = sessions = new HashSet<Session>();
             sessions.Add(session);
+            session.OpenedTokenId = id;
+            return true;
         }
     }
 
-    void Untrack(string id, Session session)
+    void Untrack(Session session)
     {
         lock (_sessionsLock)
         {
-            if (_sessions.TryGetValue(id, out var sessions) && sessions.Remove(session) && sessions.Count == 0)
+            // Not the id the session logged in with: a Renew may have moved it meanwhile.
+            var id = session.OpenedTokenId;
+            session.OpenedTokenId = null;
+            if (id != null && _sessions.TryGetValue(id, out var sessions)
+                && sessions.Remove(session) && sessions.Count == 0)
                 _sessions.Remove(id);
         }
     }
@@ -495,6 +509,7 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
                 // A login with the old id still in flight fails its lookup; the others move.
                 if (session.TokenId == oldId)
                     session.TokenId = newId;
+                session.OpenedTokenId = newId;
                 target.Add(session);
             }
         }
@@ -507,6 +522,8 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
             if (!_sessions.TryGetValue(id, out var sessions))
                 return Array.Empty<Session>();
             _sessions.Remove(id);
+            foreach (var session in sessions)
+                session.OpenedTokenId = null;
             return sessions.ToArray();
         }
     }
@@ -532,7 +549,7 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
         lock (_sessionsLock)
         {
             // The store may answer after the connection is gone; nothing would forget it then.
-            if (!session.OnEnd(() => ForgetIssued(session)))
+            if (!session.OnEnd(() => Forget(session)))
                 return;
 
             if (!_issuedTo.TryGetValue(id, out var sessions))
@@ -586,11 +603,15 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
         }
     }
 
-    void ForgetIssued(Session session)
+    /// <summary>The session ended: it is no longer one opened with a token, or given one.</summary>
+    void Forget(Session session)
     {
         lock (_sessionsLock)
+        {
+            Untrack(session);
             foreach (var id in session.TrackedTokenIds.ToArray())
                 UntrackIssued(id, session);
+        }
     }
 
     /// <summary>The sessions tracked as given a token, over all tokens. For tests and diagnostics.</summary>

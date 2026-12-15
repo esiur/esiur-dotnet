@@ -184,7 +184,10 @@ public class Session
     /// whether it was opened with the password or with the token.</remarks>
     public string IssuedTokenId { get; internal set; }
 
-    /// <summary>Every id the token provider tracks this session under; guarded by its lock.</summary>
+    /// <summary>The id the token provider tracks this session as opened with; guarded by its lock.</summary>
+    internal string OpenedTokenId { get; set; }
+
+    /// <summary>Every id the token provider tracks this session as given; guarded by its lock.</summary>
     internal HashSet<string> TrackedTokenIds { get; } = new HashSet<string>(StringComparer.Ordinal);
 
     readonly object _endLock = new object();

@@ -38,12 +38,13 @@ public class SessionTokenIntegrationTests
         }
     }
 
-    static async Task<Node> StartAsync(Action<SessionTokenOptions>? configure = null, bool anonymous = false)
+    static async Task<Node> StartAsync(Action<SessionTokenOptions>? configure = null, bool anonymous = false,
+        Func<InMemorySessionTokenStore, SessionTokenOptions, SessionTokenAuthenticationProvider>? create = null)
     {
         var store = new InMemorySessionTokenStore();
         var options = new SessionTokenOptions();
         configure?.Invoke(options);
-        var provider = new SessionTokenAuthenticationProvider(store, options);
+        var provider = create?.Invoke(store, options) ?? new SessionTokenAuthenticationProvider(store, options);
 
         var cluster = await IntegrationCluster.StartAsync(async warehouse =>
             {
@@ -581,6 +582,7 @@ public class SessionTokenIntegrationTests
     sealed class SlowStore(InMemorySessionTokenStore inner) : ISessionTokenStore
     {
         public Func<SessionTokenRecord, Task>? Stored;
+        public Func<Task>? Found;
 
         public AsyncReply<bool> Add(SessionTokenRecord token) => AddAsync(token);
 
@@ -592,7 +594,16 @@ public class SessionTokenIntegrationTests
             return added;
         }
 
-        public AsyncReply<SessionTokenRecord?> Find(string id) => inner.Find(id);
+        public AsyncReply<SessionTokenRecord?> Find(string id) => FindAsync(id);
+
+        async AsyncReply<SessionTokenRecord?> FindAsync(string id)
+        {
+            var found = await inner.Find(id);
+            if (Found != null)
+                await Found();
+            return found;
+        }
+
         public AsyncReply<bool> Touch(string id, DateTime lastUsed) => inner.Touch(id, lastUsed);
         public AsyncReply<bool> Replace(string oldId, SessionTokenRecord token) => inner.Replace(oldId, token);
         public AsyncReply<int> Remove(string id) => inner.Remove(id);
@@ -637,6 +648,79 @@ public class SessionTokenIntegrationTests
         // Nor one whose connection was gone before the store was asked.
         await provider.Issue(session, null, null);
         Assert.Equal(0, provider.IssuedSessions());
+    }
+
+    // The documented way to add a check: override Login and ask the base first.
+    sealed class RefusingProvider(ISessionTokenStore store, SessionTokenOptions options)
+        : SessionTokenAuthenticationProvider(store, options)
+    {
+        public override AsyncReply<bool> Login(Session session) => RefuseAsync(session);
+
+        async AsyncReply<bool> RefuseAsync(Session session)
+        {
+            Assert.True(await base.Login(session));
+            return false;
+        }
+    }
+
+    [Fact]
+    public async Task ALoginAnOverrideRefuses_IsForgotten()
+    {
+        await using var node = await StartAsync(create: (store, options) => new RefusingProvider(store, options));
+        var token = await Issue(node.Password);
+
+        for (var i = 0; i < 3; i++)
+            await RefusedAsync(() => ConnectAsync(node, token));
+
+        await WaitUntilAsync(() => node.Provider.OpenSessions(token.Id) == 0, "the refused sessions to be forgotten");
+    }
+
+    [Fact]
+    public async Task ASessionThatEndsWhileItsTokenIsLookedUp_IsNotKept()
+    {
+        var store = new SlowStore(new InMemorySessionTokenStore());
+        var provider = new SessionTokenAuthenticationProvider(store);
+        var token = await provider.Issue(AskingSession(new List<bool>()), null, null);
+
+        var session = new Session { Authenticated = true, RemoteIdentity = token.Id };
+        store.Found = () =>
+        {
+            Assert.Equal(1, provider.OpenSessions(token.Id));
+            session.End();
+            return Task.CompletedTask;
+        };
+
+        await provider.Login(session);
+        Assert.Equal(0, provider.OpenSessions(token.Id));
+
+        // Nor one whose connection was gone before the login.
+        store.Found = null;
+        var gone = new Session { Authenticated = true, RemoteIdentity = token.Id };
+        gone.End();
+        Assert.False(await provider.Login(gone));
+        Assert.Equal(0, provider.OpenSessions(token.Id));
+    }
+
+    [Fact]
+    public async Task ALoginRefusedAfterARenewMovedIt_IsNotKeptUnderTheNewId()
+    {
+        var store = new SlowStore(new InMemorySessionTokenStore());
+        var provider = new SessionTokenAuthenticationProvider(store);
+        var asking = AskingSession(new List<bool>());
+        var token = await provider.Issue(asking, null, null);
+
+        SessionTokenRecord? renewed = null;
+        store.Found = async () =>
+        {
+            store.Found = null;
+            renewed = await provider.Renew(asking, token.Id);
+            throw new InvalidOperationException("The store failed.");
+        };
+
+        var session = new Session { Authenticated = true, RemoteIdentity = token.Id };
+        await Assert.ThrowsAnyAsync<Exception>(async () => await provider.Login(session));
+        Assert.Equal(0, provider.OpenSessions(token.Id));
+        Assert.Equal(0, provider.OpenSessions(renewed!.Id));
     }
 
     [Fact]
