@@ -208,6 +208,36 @@ Lease reads are not seen by the permission managers (`tensor-arguments.md`, deci
 `Execute` check of `Upload` or `Download` is the permission, and the function checks who may
 read which file.
 
+## Safety
+
+What an application that moves files must do itself. The library enforces the limits above and
+nothing about where a file comes from or goes to.
+
+* **Declare `[MaximumBytes]` on every lease parameter.** A `TensorLease` parameter is not counted
+  in `MaximumArgumentLoad`, so without it an authorized peer can send as much as a tensor holds,
+  2^31 - 1 bytes, for the function to copy to disk, and a few calls fill it. esiur-dotnet logs a
+  warning (`Global.Log`, source `TypeDef`) when it builds the type of a resource with such a
+  parameter. The maximum holds for an argument sent inline too, not only for a head: a tensor
+  under `MaximumAllocationSize` that is above the declared maximum is refused
+  `ParserLimitExceeded` before the function runs.
+* **The path given to `FromFile` comes from the application, never from a peer.** A function that
+  takes a name from its arguments maps it to a path it chose (an identifier in a table, a
+  directory it owns and a name it checked), or a peer reads any file the node's process can.
+  The same for the stream given to `FromStream`.
+* **Remove a partial file when the transfer fails.** The function runs while it reads. When the
+  caller gives up or the connection closes, its next read throws `TransferFailed`, and what it
+  wrote so far is the function's to delete, in a `catch` or a `finally`.
+* **The function is the access check.** Lease reads are not seen by the permission managers
+  (`tensor-arguments.md`, decision 3). The `Execute` check of `Upload` or `Download` admits the
+  call; the function decides who may write or read which file before it leases or reads
+  anything.
+* **A transfer delays other calls by up to the window.** Replies on a connection are sent in
+  order, so a small call waits behind at most `LeaseReadWindow` × `TensorChunkSize` bytes of
+  regions already queued: 4 MiB by default, three seconds at 10 Mbit/s. On slow links lower
+  `LeaseReadWindow`, or move transfers to a second connection.
+* **The ceiling is 2^31 - 1 bytes** in esiur-dotnet, one tensor, and a source longer than that
+  is refused when it is made. Larger files are split by the application into calls of their own.
+
 ## Alternatives
 
 * **A resource on the client that the node polls** (the Esiur 2 design). Works on version 2 as

@@ -433,6 +433,24 @@ public class FileTransferIntegrationTests
     }
 
     [Fact]
+    public async Task AnInlineArgumentAboveMaximumBytes_IsRefusedToo_AndOneAtTheMaximumIsAccepted()
+    {
+        // Under MaximumAllocationSize a tensor travels inline, with no head to check: the
+        // declared maximum still holds, before the function runs.
+        await using var node = await StartFileNode();
+        var reads = CountReads(node.Server);
+
+        var accepted = (string)(await Await(node.Call("Small", FileTensor(Pattern(1024)))))!;
+        Assert.Equal(FileTransferModel.Describe(Pattern(1024)), accepted);
+
+        var error = await Failure(node.Call("Small", FileTensor(Pattern(1025))));
+        Assert.Equal(ErrorType.Management, error.Type);
+        Assert.Equal(ExceptionCode.ParserLimitExceeded, error.Code);
+        Assert.Contains("declared at most 1024 bytes", error.Message);
+        Assert.Equal(0, reads.Value);
+    }
+
+    [Fact]
     public async Task ACallerThatGivesUpHalfWay_GivesTheFunctionTransferFailed_AndItDeletesThePartialFile()
     {
         await using var node = await StartFileNode();

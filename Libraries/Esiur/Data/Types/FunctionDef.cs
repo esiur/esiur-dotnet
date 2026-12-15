@@ -1,5 +1,7 @@
 ﻿using Esiur.Core;
+using Esiur.Core;
 using Esiur.Data;
+using Esiur.Misc;
 using Esiur.Protocol;
 using Esiur.Resource;
 using System;
@@ -309,6 +311,16 @@ public class FunctionDef : MemberDef
                 throw new Exception($"Unsupported type `{x.ParameterType}` in method `{type.Name}.{mi.Name}` parameter `{x.Name}`");
 
             argType = TensorShapeAttribute.Apply(argType, x, $"{type.Name}.{mi.Name}({x.Name})");
+
+            // A lease parameter is not counted in MaximumArgumentLoad: without a declared
+            // maximum, an authorized peer decides how much the function reads, and writes
+            // (docs/file-transfer.md, "Safety").
+            if (typeof(TensorLease).IsAssignableFrom(x.ParameterType)
+                && x.GetCustomAttribute<MaximumBytesAttribute>(true) == null)
+                Global.Log("TypeDef", LogType.Warning,
+                    $"{type.Name}.{mi.Name}({x.Name}) is a {x.ParameterType.Name.Split('`')[0]} parameter with no [MaximumBytes]: " +
+                    "it is not counted in MaximumArgumentLoad, so an authorized peer can send as much as a tensor holds " +
+                    "(2^31 - 1 elements) for the function to read. Declare the largest it accepts.");
 
 
             var argAnnotationAttrs = x.GetCustomAttributes<AnnotationAttribute>(true);

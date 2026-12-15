@@ -2920,6 +2920,49 @@ partial class EpConnection
     }
 
     /// <summary>
+    /// Checks bound arguments against the <see cref="MaximumBytesAttribute"/> of their parameters:
+    /// a tensor or a ragged value sent inline, which a lease parameter receives as a handle that
+    /// holds no lease. The binder cannot tell such a handle from one over this side's own lease
+    /// returned to it, so the maximum holds for both: it is the most the function accepts. A
+    /// leased argument was checked from its head before any read. Returns the reason, in the
+    /// words of the head's check, or null.
+    /// </summary>
+    internal static string DescribeArgumentAboveMaximum(FunctionDef ft, object[] args)
+    {
+        var declared = ft?.Arguments;
+        if (declared == null || args == null)
+            return null;
+
+        for (var i = 0; i < declared.Length && i < args.Length; i++)
+        {
+            var maximum = declared[i].ParameterInfo?.GetCustomAttribute<MaximumBytesAttribute>(true)?.Bytes ?? 0;
+            if (maximum <= 0)
+                continue;
+
+            TensorHead head;
+            switch (args[i])
+            {
+                case Tensor tensor when tensor.ByteLength > maximum:
+                    head = TensorHead.Of(tensor);
+                    break;
+                case RaggedTensor ragged when ragged.ElementBytes > maximum:
+                    head = TensorHead.Of(ragged);
+                    break;
+                case TensorLease { IsLocal: true } local when local.Head.ByteLength > maximum:
+                    head = local.Head;
+                    break;
+                default:
+                    continue;
+            }
+
+            return $"Argument `{declared[i].Name}` of `{ft.Name}` is declared at most {maximum} bytes " +
+                   $"and cannot hold {head} ({head.ByteLength} bytes).";
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// The top-level <c>QuantizedTensor</c> arguments of a call checked by their own rules
     /// (docs/tensor-quantized.md, "Validation"), in any of the forms a call takes. A record nested
     /// in another value is not checked.
@@ -3052,6 +3095,18 @@ partial class EpConnection
             served.End();
             SendCallError(served.Deadline, ErrorType.Exception, callback, (ushort)ExceptionCode.RuntimeException,
                 argumentMismatch);
+            return;
+        }
+
+        // A declared maximum holds for an argument sent inline too, not only for a head: the
+        // parser's limits are the connection's, the maximum is the function's
+        // (docs/file-transfer.md, "Decisions made in the .NET implementation").
+        var aboveMaximum = DescribeArgumentAboveMaximum(ft, args);
+        if (aboveMaximum != null)
+        {
+            served.End();
+            SendCallError(served.Deadline, ErrorType.Management, callback, (ushort)ExceptionCode.ParserLimitExceeded,
+                aboveMaximum);
             return;
         }
 
