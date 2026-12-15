@@ -1,8 +1,8 @@
 # Files as arguments and return values
 
-Status: **implemented in esiur-dotnet, pending in esiur-ts.** The decisions below were accepted by
-the library owner on 2026-12-14; esiur-dotnet implemented them on 2026-12-15 (branch
-`claude/file-transfer-720dcb`, not released). Drafted 2026-12-14 from the port of a browser
+Status: **implemented in esiur-dotnet and esiur-ts, not released.** The decisions below were
+accepted by the library owner on 2026-12-14. What esiur-ts chose for itself is in its own
+`docs/file-transfer.md`. Drafted 2026-12-14 from the port of a browser
 application (Coda.Mail) that uploads and downloads attachments of up to 50 MB.
 
 **No wire change.** A file is a rank-1 `UInt8` tensor, and `tensor-arguments.md` already moves a
@@ -139,10 +139,10 @@ var id = await files.Upload(name, source, new EpCallOptions
 });
 ```
 
-esiur-ts, pending:
+esiur-ts:
 
 ```ts
-const id = await files.Upload(file.name, Tensor.fromBlob(file), {
+const id = await files.callWith("Upload", [file.name, file], {   // a Blob becomes a TensorSource
   onLeaseProgress: (sent, total) => setProgress(sent / total),   // decisions 3 and 6
 });
 ```
@@ -195,7 +195,7 @@ finally { lease.Release(); }
 ```
 
 ```ts
-const lease = await files.invokeLeased("Download", id);   // esiur-ts, pending
+const lease = await files.invokeLeased("Download", id);   // esiur-ts
 const blob = await lease.toBlob({ type, onProgress });   // chunks become Blob parts
 ```
 
@@ -245,14 +245,15 @@ esiur-dotnet, as implemented:
 * `EpCallOptions.LeaseProgress`: `(served, total)` over the argument leases of one call, the
   furthest byte served of each, never going back.
 
-esiur-ts, pending:
+esiur-ts:
 
-* `Tensor.fromBlob(blob)`: a rank-1 `UInt8` tensor whose elements are read on demand. Reading
-  `data` on it throws; it can only be an argument or a result. Anything it is given outside a
-  position where a head is valid fails locally, as an oversized tensor does.
-* `TensorLease.toBlob({ type?, onProgress?, signal? })` and `toStream()` (a `ReadableStream`,
-  for Node and for `showSaveFilePicker`).
-* A progress callback for the argument leases of a call: bytes served so far and the total.
+* `TensorSource.fromBlob(blob)`: a rank-1 `UInt8` tensor whose elements are read on demand. A
+  `Blob` or `File` given where a `UInt8` tensor is declared becomes one. It can only be an argument
+  or a result; given where a head is not valid, it is refused before anything is sent.
+* `TensorLease.toBlob({ type?, onProgress?, signal?, release? })` and `toStream({ release? })` (a
+  `ReadableStream`, for Node and for `showSaveFilePicker`).
+* `EpCallOptions.onLeaseProgress(served, total)` for the argument leases of a call, given with
+  `EpResource.callWith(name, args, options)`.
 
 An owner that serves from a source answers reads asynchronously. The owner's guard
 (`MaximumPendingLeaseReads`, half the socket bound) is unchanged, and a reply being read counts
@@ -331,7 +332,7 @@ someone needs it.
 * Interop, esiur-ts to esiur-dotnet and back, against the node in "Facts for the other
   libraries": a 50 MiB `UInt8` argument to a `TensorLease<byte>` parameter, written to disk and
   compared by hash; the same above `[MaximumBytes]`, refused before any read; the caller giving up
-  half way; the connection closing half way. Pending in esiur-ts.
+  half way; the connection closing half way. Done in esiur-ts (`interop/file-transfer.test.ts`).
 * The same from a `Blob` source, with the page's memory not growing by the file (measured in Node
   with a file-backed `Blob`), and a `FromFile` result read whole and in part. The .NET half is
   done.
@@ -436,9 +437,8 @@ bounds throughput.
 
 ## Not checked
 
-* A browser. That a `UInt8` argument of 50 MiB from esiur-ts reaches a `TensorLease<byte>`
-  parameter in .NET is the first conformance item, for the esiur-ts session.
-* How esiur-ts behaves when a `Uint8Array` is given where the declared type is a lease handle.
+* A browser. esiur-ts checked a `UInt8` argument of 50 MiB to a `TensorLease<byte>` parameter from
+  Node, also given as a plain `Uint8Array`.
 * Files above 2 GiB (refused by design), slow links (the window's delay is computed, not
   measured), and Linux or macOS (all runs were on Windows).
 * Compression of leases (not implemented).
@@ -446,7 +446,7 @@ bounds throughput.
 
 ## Facts for the other libraries
 
-For esiur-ts first, and for Python and Go when they want `from_file`. Everything here is pinned by
+esiur-ts follows these; they are here for Python and Go when they want `from_file`. Everything here is pinned by
 a test in esiur-dotnet.
 
 ### Wire identity
@@ -487,10 +487,10 @@ These are what a peer observes; a second implementation should give the same ans
 
 ### The interop node
 
-`Tests/Unit/Integration/FileProbe.cs` is the node for esiur-ts: add it to `esiur-ts/interop` as
-`FileProbe.cs` and put it at `sys/files` (`await wh.Put("sys/files", new FileProbe());` in
-`Program.cs`). `FileProbeIntegrationTests.TheFileProbe_AnswersAsTheDocumentSays` calls it from
-.NET with what the TypeScript tests should expect:
+`Tests/Unit/Integration/FileProbe.cs` is the node for the other libraries. esiur-ts has a copy
+at `esiur-ts/interop/FileProbe.cs` and puts it at `sys/files` (`await wh.Put("sys/files", new
+FileProbe());` in `Program.cs`). `FileProbeIntegrationTests.TheFileProbe_AnswersAsTheDocumentSays` calls it from
+.NET with what the tests of the other libraries should expect:
 
 * `Upload("a.bin", 50 MiB)` answers `"{sha256 hex, lower case}:{length}"` of what it wrote, and
   `Exists("a.bin")` is then true.

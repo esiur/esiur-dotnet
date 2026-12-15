@@ -231,7 +231,7 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Serves batched functions (`serving.md`) | yes | no | yes | no |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
-| Sends `KeepAlive` (`connection-state.md`) | clients | no | no | no |
-| Answers `Token` with `NotSupported` without a token store | yes | no (unanswered) | no | no |
-| `SessionToken`: `Token`, `token-sha3-v1` (session-token.md) | yes | no | no | no |
+| Sends `KeepAlive` (`connection-state.md`) | yes, as a client | yes, as a client | no | no |
+| Answers `Token` with `NotSupported` without a token store | yes | yes | no | no |
+| `SessionToken`: `Token`, `token-sha3-v1` (session-token.md) | yes | as a client | no | no |
 | Attaches again when the node does not list `Reattach` | yes | yes | always | always |
