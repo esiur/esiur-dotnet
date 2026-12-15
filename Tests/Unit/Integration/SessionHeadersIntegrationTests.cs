@@ -80,6 +80,33 @@ public class SessionHeadersIntegrationTests
             await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AClientThatCloses_RaisesDisconnectedAndReturnsItsPlace(bool useWebSocket)
+    {
+        var disconnected = 0;
+        await using var cluster = await IntegrationCluster
+            .StartAsync(
+                _ => Task.CompletedTask,
+                useWebSocket: useWebSocket,
+                serverCreated: server =>
+                    server.ConnectionDisconnected += _ => Interlocked.Increment(ref disconnected))
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, cluster.Server.GetConnectionCount(System.Net.IPAddress.Loopback));
+
+        cluster.Connection.Destroy();
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (disconnected == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await Task.Delay(100);
+
+        Assert.Equal(1, disconnected);
+        Assert.Equal(0, cluster.Server.GetConnectionCount(System.Net.IPAddress.Loopback));
+        Assert.Empty(cluster.Server.Connections.ToArray());
+    }
+
     [Fact]
     public async Task AcceptedConnection_CanFetchInitiatorResourceBidirectionally()
     {

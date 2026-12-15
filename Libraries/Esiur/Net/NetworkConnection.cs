@@ -238,8 +238,16 @@ public abstract class NetworkConnection : IDestructible, INetworkReceiver<ISocke
             pendingReceives.Clear();
         }
 
+        EndSession();
+    }
+
+    private void EndSession()
+    {
+        // Taken first: an accepted connection is removed from its warehouse by Disconnected, which
+        // destroys it and clears its events, and its server still has to hear of the close.
+        var closed = OnClose;
         Disconnected();
-        OnClose?.Invoke(this);
+        closed?.Invoke(this);
     }
 
     public void NetworkConnect(ISocket socket)

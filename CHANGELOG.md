@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A node hears of every client that leaves.** For a client that had completed its handshake and
+  closed, `EpServer.ConnectionDisconnected` was not raised, and on the native listener its place in
+  `MaximumConnections` and `MaximumConnectionsPerIpAddress` (64) was not given back, so a node
+  refused an address after enough reconnects.
+
 - **Files as arguments and return values** (docs/file-transfer.md). `TensorLease.FromFile(path)`
   and `TensorLease.FromStream(stream, length, leaveOpen)` give a `TensorSource`: a rank-1 `UInt8`
   value an owner leases without loading it, answering each `GetLeaseRegion` by reading that range.
