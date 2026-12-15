@@ -54,6 +54,9 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
     readonly object _sessionsLock = new object();
     readonly Dictionary<string, HashSet<Session>> _sessions = new Dictionary<string, HashSet<Session>>(StringComparer.Ordinal);
 
+    // The sessions each token was issued to, under the same lock.
+    readonly Dictionary<string, HashSet<Session>> _issuedTo = new Dictionary<string, HashSet<Session>>(StringComparer.Ordinal);
+
     public SessionTokenAuthenticationProvider(ISessionTokenStore store, SessionTokenOptions? options = null)
     {
         Store = store ?? throw new ArgumentNullException(nameof(store));
@@ -173,13 +176,17 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
 
     /// <summary>
     /// Replaces a token's attributes. They reach a session at its next login with the token; the
-    /// sessions open with it now keep the variables they have.
+    /// sessions open with it now, and the one it was issued to, keep the variables they have. To
+    /// change those too, set them on the sessions whose <see cref="Session.TokenId"/> or
+    /// <see cref="Session.IssuedTokenId"/> is the id.
     /// </summary>
     public AsyncReply<bool> SetAttributes(string id, Map<string, object> attributes) => Store.SetAttributes(id, attributes);
 
     /// <summary>
     /// Revokes a token, whatever its account, and closes the sessions opened with it when
-    /// <see cref="SessionTokenOptions.CloseSessionsOnRevoke"/> is on. The number revoked, 0 or 1.
+    /// <see cref="SessionTokenOptions.CloseSessionsOnRevoke"/> is on, and the one it was issued to
+    /// when <see cref="SessionTokenOptions.CloseIssuingSessionOnRevoke"/> is. The number revoked,
+    /// 0 or 1.
     /// </summary>
     public async AsyncReply<int> Revoke(string id)
     {
@@ -190,7 +197,8 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
 
     /// <summary>
     /// Revokes every token of an account, as when its password changes or it is disabled, and
-    /// closes their sessions when <see cref="SessionTokenOptions.CloseSessionsOnRevoke"/> is on.
+    /// closes their sessions as <see cref="Revoke(string)"/> does. A password session that never
+    /// asked for a token has none to find it by, and stays open.
     /// </summary>
     public async AsyncReply<int> RevokeAll(string identity, string domain)
     {
@@ -277,8 +285,7 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
             throw NotFound();
 
         var count = await Store.Remove(id);
-        var sessions = Options.CloseSessionsOnRevoke ? TakeSessions(id) : Array.Empty<Session>();
-        return (count, sessions);
+        return (count, TakeSessionsToClose(id));
     }
 
     // ---- policy -----------------------------------------------------------------------------
@@ -403,9 +410,30 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
 
             Array.Clear(idBytes, 0, idBytes.Length);
 
-            var added = replacing == null
-                ? await Store.Add(token)
-                : await Store.Replace(replacing, token);
+            // A session that renews the token it was opened with stays a session of that token
+            // (MoveSessions); any other was given this one. Tracked before the token is stored,
+            // so that a Revoke right after still finds the session.
+            var given = replacing == null || session.TokenId != replacing;
+            if (given)
+                TrackIssued(token.Id, session);
+
+            bool added;
+            try
+            {
+                added = replacing == null
+                    ? await Store.Add(token)
+                    : await Store.Replace(replacing, token);
+            }
+            catch
+            {
+                UntrackIssued(token.Id, session);
+                throw;
+            }
+
+            if (!added)
+                UntrackIssued(token.Id, session);
+            else if (given)
+                RecordIssued(token.Id, session);
 
             if (added)
             {
@@ -452,6 +480,8 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
     {
         lock (_sessionsLock)
         {
+            MoveIssued(oldId, newId);
+
             if (!_sessions.TryGetValue(oldId, out var sessions))
                 return;
 
@@ -481,13 +511,93 @@ public class SessionTokenAuthenticationProvider : PasswordAuthenticationProvider
         }
     }
 
+    Session[] TakeSessionsToClose(string id)
+    {
+        IEnumerable<Session> sessions = Options.CloseSessionsOnRevoke ? TakeSessions(id) : Array.Empty<Session>();
+        if (Options.CloseIssuingSessionOnRevoke)
+            sessions = sessions.Union(TakeIssued(id));
+        return sessions.ToArray();
+    }
+
     void CloseSessions(string id)
     {
-        if (!Options.CloseSessionsOnRevoke)
-            return;
-
-        foreach (var session in TakeSessions(id))
+        foreach (var session in TakeSessionsToClose(id))
             session.Close();
+    }
+
+    // ---- the session each token was issued to ------------------------------------------------
+
+    void TrackIssued(string id, Session session)
+    {
+        lock (_sessionsLock)
+        {
+            // The store may answer after the connection is gone; nothing would forget it then.
+            if (!session.OnEnd(() => ForgetIssued(session)))
+                return;
+
+            if (!_issuedTo.TryGetValue(id, out var sessions))
+                _issuedTo[id] = sessions = new HashSet<Session>();
+            sessions.Add(session);
+            session.TrackedTokenIds.Add(id);
+        }
+    }
+
+    void UntrackIssued(string id, Session session)
+    {
+        lock (_sessionsLock)
+        {
+            session.TrackedTokenIds.Remove(id);
+            if (_issuedTo.TryGetValue(id, out var sessions) && sessions.Remove(session) && sessions.Count == 0)
+                _issuedTo.Remove(id);
+        }
+    }
+
+    void RecordIssued(string id, Session session)
+    {
+        lock (_sessionsLock)
+        {
+            var previous = session.IssuedTokenId;
+            session.IssuedTokenId = id;
+            if (previous != null && previous != id)
+                UntrackIssued(previous, session);
+        }
+    }
+
+    void MoveIssued(string oldId, string newId)
+    {
+        foreach (var session in TakeIssued(oldId))
+        {
+            if (session.IssuedTokenId == oldId)
+                session.IssuedTokenId = newId;
+            TrackIssued(newId, session);
+        }
+    }
+
+    Session[] TakeIssued(string id)
+    {
+        lock (_sessionsLock)
+        {
+            if (!_issuedTo.TryGetValue(id, out var sessions))
+                return Array.Empty<Session>();
+            _issuedTo.Remove(id);
+            foreach (var session in sessions)
+                session.TrackedTokenIds.Remove(id);
+            return sessions.ToArray();
+        }
+    }
+
+    void ForgetIssued(Session session)
+    {
+        lock (_sessionsLock)
+            foreach (var id in session.TrackedTokenIds.ToArray())
+                UntrackIssued(id, session);
+    }
+
+    /// <summary>The sessions tracked as given a token, over all tokens. For tests and diagnostics.</summary>
+    internal int IssuedSessions()
+    {
+        lock (_sessionsLock)
+            return _issuedTo.Values.Sum(x => x.Count);
     }
 
     /// <summary>The sessions open with a token now. For tests and diagnostics.</summary>

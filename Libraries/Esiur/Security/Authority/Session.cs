@@ -172,6 +172,52 @@ public class Session
     /// </summary>
     public string TokenId { get; internal set; }
 
+    /// <summary>
+    /// On the node, the session token this session was last given by its own <c>Token</c> request
+    /// (docs/session-token.md); <c>null</c> for a session that has asked for none. Set before the
+    /// reply is sent. A later <c>Issue</c> replaces it and a <c>Renew</c> of the token, from any
+    /// session, moves it to the new id. It records what was issued: the token may since have been
+    /// revoked, have expired or been removed to make room. The renewal of the token the session
+    /// was opened with changes <see cref="TokenId"/> instead.
+    /// </summary>
+    /// <remarks><c>TokenId ?? IssuedTokenId</c> is the token of the sign-in a session belongs to,
+    /// whether it was opened with the password or with the token.</remarks>
+    public string IssuedTokenId { get; internal set; }
+
+    /// <summary>Every id the token provider tracks this session under; guarded by its lock.</summary>
+    internal HashSet<string> TrackedTokenIds { get; } = new HashSet<string>(StringComparer.Ordinal);
+
+    readonly object _endLock = new object();
+    bool _ended;
+    Action _onEnd;
+
+    /// <summary>
+    /// Asks to be told when the connection of an accepted session is gone; <c>false</c> when it
+    /// already is.
+    /// </summary>
+    internal bool OnEnd(Action action)
+    {
+        lock (_endLock)
+        {
+            if (_ended)
+                return false;
+            _onEnd = action;
+            return true;
+        }
+    }
+
+    internal void End()
+    {
+        Action action;
+        lock (_endLock)
+        {
+            _ended = true;
+            action = _onEnd;
+            _onEnd = null;
+        }
+        action?.Invoke();
+    }
+
     /// <summary>Closes the connection of this session; set by the connection that owns it.</summary>
     internal Action CloseConnection { get; set; }
 

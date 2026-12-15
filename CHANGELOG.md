@@ -61,6 +61,12 @@
   `UseSessionTokens(store, options => ...)`. On a token session `RemoteIdentity` is the account,
   `Session.TokenId` the token, and its attributes are in `Session.Variables`. A wire addition under
   a feature number; the base version does not change.
+- **`Session.IssuedTokenId`** (docs/session-token.md, "The session a token was issued to"). The token
+  a session was given by its own `Token` request, recorded on the node before the reply is sent; it
+  follows a `Renew` and is replaced by a later `Issue`. `Session.TokenId` still means the token a
+  session was opened with, so `session.TokenId ?? session.IssuedTokenId` is the token of a sign-in.
+- **`SessionTokenOptions.CloseIssuingSessionOnRevoke`**, off by default: revoking a token also closes
+  the session it was issued to, usually the password session that signed in.
 - **`PasswordAuthenticationHandler` serves protocols that reuse its handshake.** Its `Protocol` is
   its provider's `DefaultName`, now virtual, and the provider has `SupportsMode`,
   `ProveCredential` and `CredentialsAreCopies` for a protocol such as `token-sha3-v1`. Nothing

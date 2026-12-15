@@ -65,6 +65,17 @@ public sealed class SessionTokenOptions
     public bool CloseSessionsOnRevoke { get; set; } = true;
 
     /// <summary>
+    /// Whether revoking a token also closes the session it was issued to
+    /// (<see cref="Session.IssuedTokenId"/>), usually the password session that signed in. Off by
+    /// default: that session proved the password and does not depend on the token. Turn it on when
+    /// a token stands for a whole sign-in, so that signing out in one tab of a browser also signs
+    /// out the tab that typed the password. Applies to a <c>Revoke</c> request and to the node's
+    /// own <c>Revoke</c> and <c>RevokeAll</c>, whatever <see cref="CloseSessionsOnRevoke"/> says;
+    /// not to a token that expires or is removed to make room.
+    /// </summary>
+    public bool CloseIssuingSessionOnRevoke { get; set; }
+
+    /// <summary>
     /// Asked before a token is issued or renewed, with the session that asks and the request;
     /// <c>false</c>, or an exception, answers <c>AccessDenied</c>. Every authenticated session
     /// with a session key may have tokens when this is not set.

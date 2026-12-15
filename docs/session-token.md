@@ -239,6 +239,49 @@ failure; reconnecting stops, as it does for a wrong password.
 * When an identity has `MaximumTokensPerIdentity` tokens, `Issue` removes the one used longest
   ago instead of refusing.
 
+### The session a token was issued to
+
+A session that asks for a token with `Issue` stays what it was: usually a password session. The
+node records the id on it as `Session.IssuedTokenId`. `Session.TokenId` still means only "opened
+with this token", which is what `Renew` and `Revoke` with `Null` act on, so the two are separate.
+`session.TokenId ?? session.IssuedTokenId` is the token of the sign-in a session belongs to, and
+this finds every live session of one:
+
+```csharp
+server.Connections.Where(c => (c.Session.TokenId ?? c.Session.IssuedTokenId) == id)
+```
+
+| Event | `IssuedTokenId` |
+|---|---|
+| `Issue` | The new id, set before the reply is sent. Refused: unchanged. |
+| A second `Issue` on the session | The newer id. The first token works on, but no longer leads to this session: the client keeps the last one it was given. |
+| `Renew` of that token, from any session | Moves to the new id, as `TokenId` does. |
+| `Renew` by a session neither opened with the token nor given it | That session was given the new token, so it records it too. |
+| `Renew` by a session opened with the token | That session's `TokenId` moves; its `IssuedTokenId` is not touched. |
+| `Revoke`, expiry, idle timeout, removal to make room | Kept. It says what was issued, not that it still works; ask the store for that. |
+| The connection ends | Kept on the `Session` object, so `ConnectionDisconnected` can read it. A reconnect is a new session. |
+
+**Revoking does not close that session by default.** It proved the password and does not depend
+on the token, and an account page that revokes another device's token would otherwise end whatever
+session asked for it. When a token stands for a whole sign-in, as in a browser whose first tab
+types the password and whose other tabs use the token, set
+`SessionTokenOptions.CloseIssuingSessionOnRevoke`: `Revoke` requests, `Revoke(id)` and `RevokeAll`
+then close it as well. This is an option and not a method that returns the sessions, because a
+client's `Revoke` request does not pass through the application, so a method could not act on it;
+the line above is that method where one is needed. Two limits:
+
+* A client that still holds the password and has `AutoReconnect` on signs in again after it was
+  closed. A browser that should stay signed out keeps no password.
+* A password session that never asked for a token belongs to no token. To end an account
+  (a password change), also close the connections whose `RemoteIdentity` is the account.
+
+**`SetAttributes` does not reach live sessions**, neither those opened with the token nor the one it
+was issued to: it changes the store, and a session copies the attributes when it logs in. An
+application that wants them at once sets `Session.Variables` on the sessions the line above finds.
+The library does not do it, because `Variables` also holds what the application and other providers
+put there: a replaced map does not say which of those to remove, and the session's calls may be
+reading them on another thread. A method that does it would have to be a separate one.
+
 ### Several connections
 
 One token may open any number of sessions at once (decision 6). `Renew` from one of them
@@ -267,13 +310,15 @@ public interface ISessionTokenStore
 * `SessionTokenAuthenticationProvider(ISessionTokenStore, SessionTokenOptions)`, registered next
   to the password provider. `SessionTokenOptions`: `DefaultLifetime` (8 h), `MaximumLifetime`
   (30 d), `IdleTimeout` (none), `MaximumTokensPerIdentity` (16), `CloseSessionsOnRevoke` (true),
+  `CloseIssuingSessionOnRevoke` (false),
   `CanIssue` (a callback with the session and the request).
 * Esiur.AspNetCore: `esiur.UseSessionTokens(store, options => ...)`.
 * Caller: `EpConnection.RequestToken(lifetime, label)` gives a `SessionToken` with `Id`, `Secret`
   and `Expiry`; `RenewToken()` and `RevokeToken(id = null)`. To connect with one:
   `AuthenticationProtocol = "token-sha3-v1"`, `Identity = token.Id`, and
   `SessionTokenCredentialProvider(token)`.
-* `Session.TokenId`, null for a session opened another way.
+* `Session.TokenId`, null for a session opened another way, and `Session.IssuedTokenId`, the token
+  the session was last given ("The session a token was issued to"). Both are the node's.
 
 esiur-ts: `connection.requestToken({ lifetimeSeconds, label })`, `renewToken()`,
 `revokeToken(id?)`, and `SessionTokenCredentialProvider`. Where the token is kept is the
@@ -379,7 +424,8 @@ Coda.Mail replaces a JWT (8 hours, or 14 days with "remember me") kept in `local
 * `Attributes` for "acting as": today a second JWT for the other user with a claim naming the
   real one. With tokens the application signs in as itself and keeps the acting state in the
   token's attributes, so a reconnect restores it.
-* Sign-out: `Revoke` with `Null`.
+* Sign-out: `Revoke` with `Null`, which the first tab, still on its password session, cannot send;
+  it names the id. With `CloseIssuingSessionOnRevoke` either way ends every tab.
 
 ## Not checked for this draft
 
@@ -470,7 +516,8 @@ the same.
     `MaximumLifetime` as it is now, and its label and attributes. Any session of the account may
     renew any of its tokens; the new secret comes from the key of the session that sends `Renew`.
     `CanIssue` is asked for a renewal too (`Action = Renew`). The sessions open with the old token
-    become sessions of the new one (`Session.TokenId` changes).
+    become sessions of the new one (`Session.TokenId` changes), and so does the record of the
+    session it was issued to (`Session.IssuedTokenId`).
 18. **`CanIssue`** gets a `SessionTokenRequest` it may change: it may set the token's starting
     `Attributes` (an `Issue` starts with none) and shorten `Lifetime`; a lifetime it makes longer is
     capped again, and one of zero or less is `AccessDenied`.
@@ -483,7 +530,8 @@ the same.
     reply arrives; the other sessions of the token close at once. `SessionTokenAuthenticationProvider`
     `.Revoke(id)` and `.RevokeAll(identity, domain)` are the node's own and close sessions too;
     `ISessionTokenStore.RemoveAll` only removes. With `CloseSessionsOnRevoke` off the sessions stay
-    open and keep the `TokenId` of a token that no longer exists.
+    open and keep the `TokenId` of a token that no longer exists. The session the token was issued
+    to closes only with `CloseIssuingSessionOnRevoke`.
 22. **Feature 5 is listed** by a node whose warehouse has a `SessionTokenAuthenticationProvider`
     registered under `token-sha3-v1` *and* whose `EpServer.AllowedAuthenticationProviders` holds
     that name (`EpServer.SessionTokenProvider`). A client never lists it.

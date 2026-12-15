@@ -423,6 +423,252 @@ public class SessionTokenIntegrationTests
         Assert.True(node.Password.IsConnected);
     }
 
+    // ---- the session a token was issued to -----------------------------------------------------
+
+    static Session PasswordSession(Node node)
+        => node.Cluster.Server.Connections.Select(x => x.Session).Single(x => x.TokenId == null);
+
+    static Task<SessionToken> RenewAs(EpConnection connection)
+        => Task.Run(async () => await connection.RenewToken());
+
+    [Fact]
+    public async Task AnIssue_IsRecordedOnTheSessionThatAsked_AndTheLastOneCounts()
+    {
+        await using var node = await StartAsync();
+        var session = PasswordSession(node);
+        Assert.Null(session.IssuedTokenId);
+
+        var first = await Issue(node.Password);
+        Assert.Equal(first.Id, session.IssuedTokenId);
+        Assert.Null(session.TokenId);
+
+        var second = await Issue(node.Password);
+        Assert.Equal(second.Id, session.IssuedTokenId);
+        Assert.Equal(1, node.Provider.IssuedSessions());
+
+        // A session opened with a token was issued none, until it asks for one of its own.
+        var client = await ConnectAsync(node, second);
+        var tokenSession = await ServerSessionAsync(node, second.Id);
+        Assert.Null(tokenSession.IssuedTokenId);
+        var own = await Issue(client);
+        Assert.Equal(second.Id, tokenSession.TokenId);
+        Assert.Equal(own.Id, tokenSession.IssuedTokenId);
+        Assert.Equal(second.Id, session.IssuedTokenId);
+    }
+
+    [Fact]
+    public async Task ARefusedIssue_LeavesTheRecordedTokenAsItWas()
+    {
+        var allow = true;
+        await using var node = await StartAsync(options => options.CanIssue = (_, _) => allow);
+
+        var token = await Issue(node.Password);
+        allow = false;
+        await ErrorOf(() => Issue(node.Password));
+        Assert.Equal(token.Id, PasswordSession(node).IssuedTokenId);
+        Assert.Equal(1, node.Provider.IssuedSessions());
+    }
+
+    [Fact]
+    public async Task ARenewal_MovesTheRecordedToken_WhoeverAskedForIt()
+    {
+        await using var node = await StartAsync();
+        var session = PasswordSession(node);
+        var token = await Issue(node.Password);
+
+        // From a session opened with it: that session stays a session of the token.
+        var client = await ConnectAsync(node, token);
+        var tokenSession = await ServerSessionAsync(node, token.Id);
+        var renewed = await RenewAs(client);
+        Assert.Equal(renewed.Id, session.IssuedTokenId);
+        Assert.Null(session.TokenId);
+        Assert.Equal(renewed.Id, tokenSession.TokenId);
+        Assert.Null(tokenSession.IssuedTokenId);
+
+        // From the password session itself, by id.
+        await Task.Run(async () => await node.Password.SendRequest(EpPacketRequest.Token, (byte)1, renewed.Id))
+            .WaitAsync(Timeout);
+        var again = Assert.Single(await node.Provider.List("tester", "test"));
+        Assert.NotEqual(renewed.Id, again.Id);
+        Assert.Equal(again.Id, session.IssuedTokenId);
+        Assert.Equal(again.Id, tokenSession.TokenId);
+        Assert.Equal(1, node.Provider.IssuedSessions());
+    }
+
+    [Fact]
+    public async Task ByDefault_ARevokeLeavesTheSessionTheTokenWasIssuedTo_AndItsRecord()
+    {
+        await using var node = await StartAsync();
+        var session = PasswordSession(node);
+        var token = await Issue(node.Password);
+
+        Assert.Equal(1, await node.Provider.Revoke(token.Id));
+        await Task.Delay(300);
+        Assert.True(node.Password.IsConnected);
+        Assert.Equal(token.Id, session.IssuedTokenId);
+
+        // The token the session was not opened with is still not what a Revoke with no id means.
+        await Issue(node.Password);
+        var error = await ErrorOf(async () => await node.Password.RevokeToken());
+        Assert.Equal(ExceptionCode.UserOrTokenNotFound, error.Code);
+    }
+
+    [Theory]
+    [InlineData("client")]
+    [InlineData("node")]
+    [InlineData("all")]
+    public async Task WithCloseIssuingSessionOnRevoke_TheWholeSignInEnds(string revokedBy)
+    {
+        await using var node = await StartAsync(options => options.CloseIssuingSessionOnRevoke = true);
+        var token = await Issue(node.Password);
+        var client = await ConnectAsync(node, token);
+        await ServerSessionAsync(node, token.Id);
+        // Renewed first: the new token still leads to the password session.
+        var renewed = await RenewAs(client);
+
+        var count = revokedBy switch
+        {
+            "client" => await Task.Run(async () => await client.RevokeToken()).WaitAsync(Timeout),
+            "node" => await node.Provider.Revoke(renewed.Id),
+            _ => await node.Provider.RevokeAll("tester", "test"),
+        };
+
+        Assert.Equal(1, count);
+        await WaitUntilAsync(() => !client.IsConnected && !node.Password.IsConnected, "the sign-in to end");
+        await WaitUntilAsync(() => node.Provider.IssuedSessions() == 0, "the sessions to be forgotten");
+    }
+
+    [Fact]
+    public async Task WithCloseIssuingSessionOnRevoke_TheSessionThatRevokesGetsItsAnswer_AndOtherSignInsStay()
+    {
+        await using var node = await StartAsync(options => options.CloseIssuingSessionOnRevoke = true);
+        var token = await Issue(node.Password);
+        var other = await ConnectAsync(node, token);
+        var otherToken = await Issue(other);
+        var third = await ConnectAsync(node, otherToken);
+        await ServerSessionAsync(node, otherToken.Id);
+
+        Assert.Equal(1, await Task.Run(async () => await node.Password.RevokeToken(token.Id)).WaitAsync(Timeout));
+        await WaitUntilAsync(() => !node.Password.IsConnected && !other.IsConnected, "the sign-in to end");
+        Assert.True(third.IsConnected);
+    }
+
+    [Fact]
+    public async Task WithCloseIssuingSessionOnRevoke_ATokenRemovedToMakeRoomClosesNothing()
+    {
+        await using var node = await StartAsync(options =>
+        {
+            options.CloseIssuingSessionOnRevoke = true;
+            options.MaximumTokensPerIdentity = 1;
+        });
+        var session = PasswordSession(node);
+        var first = await Issue(node.Password);
+        var client = await ConnectAsync(node, first);
+        await ServerSessionAsync(node, first.Id);
+
+        var second = await Issue(client);
+        Assert.Null(await node.Store.Find(first.Id));
+        await Task.Delay(300);
+        Assert.True(node.Password.IsConnected);
+        Assert.Equal(first.Id, session.IssuedTokenId);
+
+        Assert.Equal(1, await node.Provider.Revoke(second.Id));
+        await WaitUntilAsync(() => !client.IsConnected, "the session the second was issued to");
+        Assert.True(node.Password.IsConnected);
+    }
+
+    // A store that answers Add only after something else happened to the token it holds.
+    sealed class SlowStore(InMemorySessionTokenStore inner) : ISessionTokenStore
+    {
+        public Func<SessionTokenRecord, Task>? Stored;
+
+        public AsyncReply<bool> Add(SessionTokenRecord token) => AddAsync(token);
+
+        async AsyncReply<bool> AddAsync(SessionTokenRecord token)
+        {
+            var added = await inner.Add(token);
+            if (Stored != null)
+                await Stored(token);
+            return added;
+        }
+
+        public AsyncReply<SessionTokenRecord?> Find(string id) => inner.Find(id);
+        public AsyncReply<bool> Touch(string id, DateTime lastUsed) => inner.Touch(id, lastUsed);
+        public AsyncReply<bool> Replace(string oldId, SessionTokenRecord token) => inner.Replace(oldId, token);
+        public AsyncReply<int> Remove(string id) => inner.Remove(id);
+        public AsyncReply<int> RemoveAll(string identity, string domain) => inner.RemoveAll(identity, domain);
+        public AsyncReply<SessionTokenRecord[]> List(string identity, string domain) => inner.List(identity, domain);
+        public AsyncReply<bool> SetAttributes(string id, Map<string, object> attributes) => inner.SetAttributes(id, attributes);
+    }
+
+    static Session AskingSession(List<bool> closed) => new()
+    {
+        Authenticated = true,
+        RemoteIdentity = "tester",
+        Key = new byte[64],
+        CloseConnection = () => closed.Add(true),
+    };
+
+    [Fact]
+    public async Task ARevokeWhileTheTokenIsBeingStored_StillClosesTheSessionThatAsked()
+    {
+        var store = new SlowStore(new InMemorySessionTokenStore());
+        var provider = new SessionTokenAuthenticationProvider(store,
+            new SessionTokenOptions { CloseIssuingSessionOnRevoke = true });
+        store.Stored = async _ => Assert.Equal(1, await provider.RevokeAll("tester", ""));
+
+        var closed = new List<bool>();
+        await provider.Issue(AskingSession(closed), null, null);
+        Assert.Single(closed);
+    }
+
+    [Fact]
+    public async Task ASessionThatEndsWhileItsTokenIsBeingStored_IsNotKept()
+    {
+        var store = new SlowStore(new InMemorySessionTokenStore());
+        var provider = new SessionTokenAuthenticationProvider(store);
+        var session = AskingSession(new List<bool>());
+        store.Stored = _ => { session.End(); return Task.CompletedTask; };
+
+        var token = await provider.Issue(session, null, null);
+        Assert.Equal(token.Id, session.IssuedTokenId);
+        Assert.Equal(0, provider.IssuedSessions());
+
+        // Nor one whose connection was gone before the store was asked.
+        await provider.Issue(session, null, null);
+        Assert.Equal(0, provider.IssuedSessions());
+    }
+
+    [Fact]
+    public async Task ASessionThatEnds_IsForgotten_AndKeepsItsRecord()
+    {
+        await using var node = await StartAsync();
+        var session = PasswordSession(node);
+        var token = await Issue(node.Password);
+        Assert.Equal(1, node.Provider.IssuedSessions());
+
+        node.Password.Destroy();
+        await WaitUntilAsync(() => node.Provider.IssuedSessions() == 0, "the session to be forgotten");
+        Assert.Equal(token.Id, session.IssuedTokenId);
+        Assert.NotNull(await node.Store.Find(token.Id));
+    }
+
+    [Fact]
+    public async Task SetAttributes_LeavesTheLiveSessionsOfTheToken_WhichTheApplicationCanFind()
+    {
+        await using var node = await StartAsync();
+        var token = await Issue(node.Password);
+        await ConnectAsync(node, token);
+        await ServerSessionAsync(node, token.Id);
+
+        Assert.True(await node.Provider.SetAttributes(token.Id, new Map<string, object> { ["actingAs"] = "boss" }));
+
+        var live = node.Cluster.Server.Connections.Select(x => x.Session)
+            .Where(x => (x.TokenId ?? x.IssuedTokenId) == token.Id).ToArray();
+        Assert.Equal(2, live.Length);
+        Assert.All(live, x => Assert.False(x.Variables.ContainsKey("actingAs")));
+    }
+
     // ---- refusals at login -------------------------------------------------------------------
 
     [Fact]

@@ -4203,6 +4203,8 @@ public partial class EpConnection : NetworkConnection, IStore
                 //Server.Membership?.Logout(_session);
             }
 
+            _session.End();
+
             DisposeAuthenticationHandler();
 
         }

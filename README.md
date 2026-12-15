@@ -414,7 +414,9 @@ await ep.RevokeToken();                         // sign out: the node closes the
 
 On the node a token session's `RemoteIdentity` is the account, `Session.TokenId`
 is the token, and the token's attributes (`SetAttributes`) are in
-`Session.Variables`. Call `tokens.RevokeAll(identity, domain)` when a password
+`Session.Variables`. On the password session that asked for it, the token is
+`Session.IssuedTokenId`; set `CloseIssuingSessionOnRevoke` when revoking should
+close that session too. Call `tokens.RevokeAll(identity, domain)` when a password
 changes. The store is as sensitive as a password table, and a durable one must
 answer `Find` from memory or a cache: it runs during the handshake.
 
