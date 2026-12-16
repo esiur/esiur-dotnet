@@ -2,5 +2,10 @@
   "dependencies": {
     "@esiur/iui": "^1.2.1",
     "esiur": "^2.3.3"
+  },
+  "overrides": {
+    "esiur": {
+      "mongodb": "^7.8.0"
+    }
   }
 }
