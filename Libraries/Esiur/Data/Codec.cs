@@ -576,6 +576,8 @@ public static class Codec
     internal static Tdu
         ComposeInternal(object valueOrSource, Warehouse warehouse, EpConnection connection)
     {
+        ParserGuard.EnsureCompositionStack();
+
         // Where a leased value may be (docs/tensor-arguments.md), the lease scope composes it.
         var leaseScope = Leases.CurrentScope;
 

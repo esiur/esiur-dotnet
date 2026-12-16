@@ -97,6 +97,17 @@ internal static class ParserGuard
                 $"The value is nested {depth + 1} levels deep, which is more than the stack of the thread holds.");
     }
 
+    /// <summary>
+    /// Refuses to compose a value nested deeper than the stack of the thread holds, such as one
+    /// that contains itself.
+    /// </summary>
+    internal static void EnsureCompositionStack()
+    {
+        if (!ExecutionStack.HasRoom())
+            throw new InvalidOperationException(
+                "The value cannot be sent: it contains itself, or is nested deeper than the stack of the thread holds.");
+    }
+
     internal static ulong MultiplySaturated(ulong value, ulong multiplier)
         => value > ulong.MaxValue / multiplier ? ulong.MaxValue : value * multiplier;
 

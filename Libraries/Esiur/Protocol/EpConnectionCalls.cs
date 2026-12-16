@@ -2063,15 +2063,21 @@ partial class EpConnection
 
         if (prepared.Registered.Length == 0 && prepared.Returned.Count == 0)
         {
-            // A result that cannot be composed is answered, as one with leases is.
+            // A result that cannot be composed is answered, as one with leases is. Not from the
+            // catch: the stack a deeply nested result has used is given back when that ends.
+            Exception? failure = null;
+
             try
             {
                 SendReply(EpPacketReply.Completed, callback, prepared.Values[0]!);
             }
             catch (Exception ex)
             {
-                Refuse(ex);
+                failure = ex;
             }
+
+            if (failure != null)
+                Refuse(failure);
 
             return;
         }
