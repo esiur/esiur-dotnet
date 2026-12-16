@@ -1,3 +1,4 @@
+using Esiur.Core;
 using Esiur.Protocol;
 using Esiur.Resource;
 using System;
@@ -76,6 +77,24 @@ internal static class ParserGuard
         if (limit > 0 && depth > limit)
             throw new ParserLimitException(
                 $"TRU type metadata depth of {depth} exceeds the configured limit of {limit}.");
+    }
+
+    /// <summary>Refuses a value that is inside <paramref name="depth"/> others when those are too many.</summary>
+    internal static void EnsureValueDepth(Warehouse? warehouse, int depth)
+    {
+        // The default holds without a Warehouse too, as for the type metadata.
+        var limit = warehouse?.Configuration.Parser.MaximumValueDepth
+                    ?? ParserConfiguration.DefaultMaximumValueDepth;
+
+        if (limit > 0 && depth >= limit)
+            throw new ParserLimitException(
+                $"The value is nested {depth + 1} levels deep, which exceeds the configured limit of {limit}.");
+
+        // Whatever the limit is, the stack has to hold the levels. Eight of them take far less
+        // than what the runtime asks to be left.
+        if ((depth & 7) == 0 && !ExecutionStack.HasRoom())
+            throw new ParserLimitException(
+                $"The value is nested {depth + 1} levels deep, which is more than the stack of the thread holds.");
     }
 
     internal static ulong MultiplySaturated(ulong value, ulong multiplier)

@@ -142,6 +142,12 @@ The serving library (`serving.md`) changes no request either:
 | Unknown field of a type definition | Ignored. |
 | Packet of method `Extension` | Ignored. |
 
+A receiver refuses a value whose lists, maps, tuples and records are inside one another more than its
+limit, as it refuses any value above a parser limit: .NET takes 128 levels, the outermost included
+(`ParserConfiguration.MaximumValueDepth`; 0 turns it off, and a value the stack of the thread cannot
+hold is still refused). A call with such a value is answered `ParserLimitExceeded`, a reply fails
+its request with it. The limit is not told to the peer.
+
 What the rules do not cover:
 
 - The items before the value of a notification are frozen. One that is missing or cannot be read

@@ -144,6 +144,19 @@ public sealed class AspNetCoreIntegrationTests
     }
 
     [Fact]
+    public async Task AddEsiur_RejectsANegativeValueDepth()
+    {
+        await using var application = BuildApplication(
+            builder => builder.AddMemoryStore("sys").AllowAnonymous(),
+            configureWarehouse: configuration => configuration.Parser.MaximumValueDepth = -1);
+
+        var exception = await Assert.ThrowsAsync<OptionsValidationException>(
+            () => application.StartAsync().WaitAsync(TestTimeout));
+
+        Assert.Contains("MaximumValueDepth cannot be negative", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task AddEsiur_RejectsPerConnectionSendLimitAboveHostBudget()
     {
         await using var application = BuildApplication(builder => builder

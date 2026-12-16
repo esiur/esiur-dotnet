@@ -21,6 +21,12 @@ namespace Esiur.Data
         public uint Ends;
 
         /// <summary>
+        /// How many values this one is inside of. The parser of a container gives it to what it
+        /// reads, and a value past <see cref="ParserConfiguration.MaximumValueDepth"/> is refused.
+        /// </summary>
+        internal int Depth;
+
+        /// <summary>
         /// Whether the header announces a type descriptor, the only part of a TDU whose parsing
         /// may wait for the peer. Without one <see cref="ParseSync"/> gives what
         /// <see cref="ParseAsync(byte[], uint, uint, EpConnection)"/> would.

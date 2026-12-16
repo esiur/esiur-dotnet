@@ -638,6 +638,7 @@ public static class Leases
         for (var i = 0; i < properties.Length; i++)
         {
             var current = await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection!);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
@@ -697,6 +698,7 @@ public static class Leases
         for (var i = 0; i < types.Length; i++)
         {
             var current = await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection!);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");

@@ -11,6 +11,12 @@ one of 4.0.0. "Migration notes" at the end of this section says what an applicat
   a list of 1,500 strings as an argument ended the node with a stack overflow, and one as a result
   the client. It is a loop now, and reads a list of 100 strings in a third of the time. The limit is
   `MaximumCollectionItems` again. No wire change.
+- **A peer can no longer end a process with nested values, before it authenticated either.** About
+  2,000 lists inside one another, a packet of a few KB, did so in any request, and in the
+  authentication headers of a node that allows no anonymous access. A value is now refused as above
+  a parser limit (`ParserLimitExceeded`) when it is nested deeper than the new
+  `ParserConfiguration.MaximumValueDepth`: 128 levels by default, 0 for no limit, and never deeper
+  than the stack of the thread holds. No wire change.
 - **A value whose type the peer does not know fails its call.** When a type definition could not be
   fetched for a value or an item of a list, the error was dropped and the call was never answered.
 - **Streams work through a relay** (docs/call-deadline.md, "Streams through a relay"). A call of a
@@ -452,6 +458,8 @@ Coming from 3.2, read the notes of 4.0.0-preview.1 below as well.
   `ParseError`.
 - A client of a node whose synchronous functions run for 30 s or longer raises `KeepAliveTime`, or
   sets it to 0; otherwise the client takes the connection for lost while such a function runs.
+- An application that sends values nested more than 128 levels deep raises
+  `Configuration.Parser.MaximumValueDepth` on the side that receives them.
 - `Close()` ends automatic reconnection. Code that closed a connection to have it opened again calls
   `Reconnect`.
 - A custom `IStore` whose `Link` returns a path without the store's name adds it

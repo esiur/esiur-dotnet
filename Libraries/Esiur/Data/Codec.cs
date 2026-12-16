@@ -50,8 +50,11 @@ public static class Codec
     static NotSupportedException UnsupportedTdu(ParsedTdu tdu)
         => new NotSupportedException($"A {tdu.Class} TDU with index {tdu.Index} is not supported.");
 
-    static SyncParser PickParser(ParsedTdu tdu)
+    static SyncParser PickParser(ParsedTdu tdu, Warehouse warehouse)
     {
+        if (tdu.Depth > 0)
+            ParserGuard.EnsureValueDepth(warehouse, tdu.Depth);
+
         SyncParser[] table = tdu.Class switch
         {
             TduClass.Fixed => tdu.Exponent < FixedParsers.Length ? FixedParsers[tdu.Exponent] : null,
@@ -63,8 +66,11 @@ public static class Codec
         return (table != null && tdu.Index < table.Length ? table[tdu.Index] : null) ?? throw UnsupportedTdu(tdu);
     }
 
-    static AsyncParser PickAsyncParser(ParsedTdu tdu)
+    static AsyncParser PickAsyncParser(ParsedTdu tdu, EpConnection connection)
     {
+        if (tdu.Depth > 0)
+            ParserGuard.EnsureValueDepth(ParserGuard.GetWarehouse(connection), tdu.Depth);
+
         AsyncParser[] table = tdu.Class switch
         {
             TduClass.Fixed => tdu.Exponent < FixedAsyncParsers.Length ? FixedAsyncParsers[tdu.Exponent] : null,
@@ -227,6 +233,10 @@ public static class Codec
     /// <param name="dataType">DataType, in case the data is not prepended with DataType</param>
     /// <returns>Value</returns>
     public static AsyncReply<ParseResult<object>> ParseAsync(byte[] data, uint offset, EpConnection connection, uint[] requestSequence)
+        => ParseAsync(data, offset, connection, requestSequence, 0);
+
+    /// <summary>Parses a value that is inside <paramref name="depth"/> others.</summary>
+    internal static AsyncReply<ParseResult<object>> ParseAsync(byte[] data, uint offset, EpConnection connection, uint[] requestSequence, int depth)
     {
         var rt = new AsyncReply<ParseResult<object>>();
 
@@ -235,24 +245,25 @@ public static class Codec
             if (tdu.Class == TduClass.Invalid)
                 throw new NullReferenceException("DataType can't be parsed.");
 
+            tdu.Depth = depth;
             object result;
 
             if (tdu.Class == TduClass.Fixed)
             {
-                result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
 
             }
             else if (tdu.Class == TduClass.Dynamic)
             {
-                result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
             }
             else if (tdu.Class == TduClass.Typed)
             {
-                result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
             }
             else // if (tt.Class == TDUClass.Extension)
             {
-                result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
             }
 
             if (result is AsyncReply asyncReply)
@@ -279,19 +290,19 @@ public static class Codec
 
         if (tdu.Class == TduClass.Fixed)
         {
-            return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+            return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
         }
         else if (tdu.Class == TduClass.Dynamic)
         {
-            return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+            return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
         }
         else if (tdu.Class == TduClass.Typed)
         {
-            return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+            return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
         }
         else // if (tt.Class == TDUClass.Extension)
         {
-            return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+            return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
         }
     }
 
@@ -306,19 +317,19 @@ public static class Codec
 
             if (tdu.Class == TduClass.Fixed)
             {
-                return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
             }
             else if (tdu.Class == TduClass.Dynamic)
             {
-                return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
             }
             else if (tdu.Class == TduClass.Typed)
             {
-                return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
             }
             else // if (tt.Class == TDUClass.Extension)
             {
-                return PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                return PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
             }
         }
         else if (parsedTdu is AsyncReply<ParsedTdu> asyncReply)
@@ -333,19 +344,19 @@ public static class Codec
 
                 if (tdu.Class == TduClass.Fixed)
                 {
-                    result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                    result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
                 }
                 else if (tdu.Class == TduClass.Dynamic)
                 {
-                    result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                    result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
                 }
                 else if (tdu.Class == TduClass.Typed)
                 {
-                    result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                    result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
                 }
                 else // if (tt.Class == TDUClass.Extension)
                 {
-                    result = PickAsyncParser(tdu)(tdu, connection, requestSequence);
+                    result = PickAsyncParser(tdu, connection)(tdu, connection, requestSequence);
                 }
 
                 if (result is AsyncReply resultReply)
@@ -375,19 +386,19 @@ public static class Codec
         }
         else if (tdu.Class == TduClass.Fixed)
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
         else if (tdu.Class == TduClass.Dynamic)
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
         else if (tdu.Class == TduClass.Typed)
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
         else // Extension
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
 
     }
@@ -396,19 +407,19 @@ public static class Codec
     {
         if (tdu.Class == TduClass.Fixed)
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
         else if (tdu.Class == TduClass.Dynamic)
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
         else if (tdu.Class == TduClass.Typed)
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
         else // Extension
         {
-            return PickParser(tdu)(tdu, warehouse);
+            return PickParser(tdu, warehouse)(tdu, warehouse);
         }
 
     }
@@ -422,28 +433,33 @@ public static class Codec
     /// <param name="warehouse">Warehouse used to resolve typed structures (records, enums, ...).</param>
     /// <returns>A tuple of (number of bytes consumed, decoded value).</returns>
     public static (uint, object) ParseSync(byte[] data, uint offset, Warehouse warehouse)
+        => ParseSync(data, offset, warehouse, 0);
+
+    /// <summary>Parses a value that is inside <paramref name="depth"/> others.</summary>
+    internal static (uint, object) ParseSync(byte[] data, uint offset, Warehouse warehouse, int depth)
     {
         var tdu = ParsedTdu.ParseSync(data, offset, (uint)data.Length, warehouse);
 
         if (tdu.Class == TduClass.Invalid)
             throw new NullReferenceException("DataType can't be parsed.");
 
+        tdu.Depth = depth;
 
         if (tdu.Class == TduClass.Fixed)
         {
-            return ((uint)tdu.TotalLength, PickParser(tdu)(tdu, warehouse));
+            return ((uint)tdu.TotalLength, PickParser(tdu, warehouse)(tdu, warehouse));
         }
         else if (tdu.Class == TduClass.Dynamic)
         {
-            return ((uint)tdu.TotalLength, PickParser(tdu)(tdu, warehouse));
+            return ((uint)tdu.TotalLength, PickParser(tdu, warehouse)(tdu, warehouse));
         }
         else if (tdu.Class == TduClass.Typed)
         {
-            return ((uint)tdu.TotalLength, PickParser(tdu)(tdu, warehouse));
+            return ((uint)tdu.TotalLength, PickParser(tdu, warehouse)(tdu, warehouse));
         }
         else
         {
-            return ((uint)tdu.TotalLength, PickParser(tdu)(tdu, warehouse));
+            return ((uint)tdu.TotalLength, PickParser(tdu, warehouse)(tdu, warehouse));
         }
     }
     /// <summary>

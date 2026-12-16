@@ -52,6 +52,7 @@ Security limits are configured per Warehouse. A value of zero disables an indivi
 warehouse.Configuration.Parser.MaximumPacketSize = 8 * 1024 * 1024;
 warehouse.Configuration.Parser.MaximumAllocationSize = 4 * 1024 * 1024;
 warehouse.Configuration.Parser.MaximumCollectionItems = 65_536;
+warehouse.Configuration.Parser.MaximumValueDepth = 128;
 
 warehouse.Configuration.ResourceAttachments.MaximumAttachedResourcesPerConnection = 4_096;
 warehouse.Configuration.ResourceAttachments.MaximumPendingAttachmentsPerConnection = 128;

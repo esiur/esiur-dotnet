@@ -316,6 +316,8 @@ internal sealed class EsiurOptionsValidator : IValidateOptions<EsiurOptions>
                 failures.Add("MaximumCollectionItems cannot be negative.");
             if (configuration.Parser.MaximumTypeMetadataDepth < 0)
                 failures.Add("MaximumTypeMetadataDepth cannot be negative.");
+            if (configuration.Parser.MaximumValueDepth < 0)
+                failures.Add("MaximumValueDepth cannot be negative.");
         }
 
         if (configuration.ResourceAttachments is null)

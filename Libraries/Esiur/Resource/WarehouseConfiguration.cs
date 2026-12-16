@@ -94,6 +94,9 @@ public sealed class ParserConfiguration
     /// <summary>Default maximum nesting depth for TRU type metadata.</summary>
     public const int DefaultMaximumTypeMetadataDepth = 64;
 
+    /// <summary>Default maximum nesting depth of a value.</summary>
+    public const int DefaultMaximumValueDepth = 128;
+
     /// <summary>Maximum declared TDU payload retained for one packet.</summary>
     public uint MaximumPacketSize { get; set; } = 8 * 1024 * 1024;
 
@@ -108,6 +111,13 @@ public sealed class ParserConfiguration
     /// A value of zero disables the limit.
     /// </summary>
     public int MaximumTypeMetadataDepth { get; set; } = DefaultMaximumTypeMetadataDepth;
+
+    /// <summary>
+    /// Maximum number of values inside one another, including the outermost: the lists, maps,
+    /// tuples and records of a received value. A value of zero disables the limit; a value that
+    /// the stack of the thread cannot hold is refused all the same.
+    /// </summary>
+    public int MaximumValueDepth { get; set; } = DefaultMaximumValueDepth;
 }
 
 /// <summary>

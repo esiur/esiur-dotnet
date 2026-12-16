@@ -39,7 +39,7 @@ public static class DataDeserializer
     public static async AsyncReply<object> TypeDefInfoParserAsync(
         ParsedTdu tdu, EpConnection connection, uint[] requestSequence)
     {
-        var parsed = await Codec.ParseAsync(tdu.Data, tdu.PayloadOffset, connection, requestSequence);
+        var parsed = await Codec.ParseAsync(tdu.Data, tdu.PayloadOffset, connection, requestSequence, tdu.Depth + 1);
         if (parsed.Size != tdu.PayloadLength)
             throw new InvalidDataException("The TypeDef payload contains trailing or incomplete data.");
 
@@ -48,7 +48,7 @@ public static class DataDeserializer
 
     public static object TypeDefInfoParser(ParsedTdu tdu, Warehouse warehouse)
     {
-        var (size, value) = Codec.ParseSync(tdu.Data, tdu.PayloadOffset, warehouse);
+        var (size, value) = Codec.ParseSync(tdu.Data, tdu.PayloadOffset, warehouse, tdu.Depth + 1);
         if (size != tdu.PayloadLength)
             throw new InvalidDataException("The TypeDef payload contains trailing or incomplete data.");
 
@@ -519,6 +519,7 @@ public static class DataDeserializer
         for (var i = 0; i < recordTypeDef.Properties.Length; i++)
         {
             current = await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
@@ -702,6 +703,7 @@ public static class DataDeserializer
         for (var i = 0; i < recordTypeDef.Properties.Length; i++)
         {
             current = ParsedTdu.ParseSync(tdu.Data, offset, ends, warehouse);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
@@ -881,7 +883,7 @@ public static class DataDeserializer
         while (length > 0)
         {
             //var (cs, reply) 
-            var pr = await Codec.ParseAsync(tdu.Data, offset, connection, requestSequence);
+            var pr = await Codec.ParseAsync(tdu.Data, offset, connection, requestSequence, tdu.Depth + 1);
 
             ParserGuard.EnsureCollectionCount(connection?.ParsingWarehouse, ++count, IntPtr.Size);
             rt.Add(pr.Value);
@@ -911,7 +913,7 @@ public static class DataDeserializer
 
         while (length > 0)
         {
-            var (cs, reply) = Codec.ParseSync(tdu.Data, offset, warehouse);
+            var (cs, reply) = Codec.ParseSync(tdu.Data, offset, warehouse, tdu.Depth + 1);
 
             ParserGuard.EnsureCollectionCount(warehouse, rt.Count + 1, IntPtr.Size);
             rt.Add(reply as IRecord);
@@ -940,7 +942,7 @@ public static class DataDeserializer
         while (length > 0)
         {
             //var (cs, reply) 
-            var pr = await Codec.ParseAsync(tdu.Data, offset, connection, requestSequence);
+            var pr = await Codec.ParseAsync(tdu.Data, offset, connection, requestSequence, tdu.Depth + 1);
 
             ParserGuard.EnsureCollectionCount(connection?.ParsingWarehouse, ++count, IntPtr.Size);
             rt.Add(pr.Value);// reply);
@@ -971,7 +973,7 @@ public static class DataDeserializer
 
         while (length > 0)
         {
-            var (cs, reply) = Codec.ParseSync(tdu.Data, offset, warehouse);
+            var (cs, reply) = Codec.ParseSync(tdu.Data, offset, warehouse, tdu.Depth + 1);
 
             ParserGuard.EnsureCollectionCount(warehouse, rt.Count + 1, IntPtr.Size);
             rt.Add(reply as IResource);
@@ -1035,6 +1037,7 @@ public static class DataDeserializer
         while (length > 0)
         {
             current = await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
@@ -1088,6 +1091,7 @@ public static class DataDeserializer
         while (length > 0)
         {
             current = ParsedTdu.ParseSync(tdu.Data, offset, ends, warehouse);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
@@ -1190,6 +1194,8 @@ public static class DataDeserializer
         var valuesTdu = await ParsedTdu.ParseAsync(tdu.Data,
                                         (uint)(keysTdu.PayloadOffset + keysTdu.PayloadLength),
                                         tdu.Ends, connection);
+
+        keysTdu.Depth = valuesTdu.Depth = tdu.Depth;
 
         //var keysReply = TypedArrayParserAsync(keysTdu, keyTru, connection, requestSequence);
         //var valuesReply = TypedArrayParserAsync(valuesTdu, valueTru, connection, requestSequence);
@@ -1422,6 +1428,7 @@ public static class DataDeserializer
                 while (length > 0)
                 {
                     current = ParsedTdu.ParseSync(tdu.Data, offset, ends, warehouse);
+                    current.Depth = tdu.Depth + 1;
 
                     if (current.Class == TduClass.Invalid)
                         throw new Exception("Unknown type.");
@@ -1560,6 +1567,8 @@ public static class DataDeserializer
                 current.Index = (int)TduIdentifier.Typed & 0x7;
             }
 
+            current.Depth = tdu.Depth + 1;
+
             var value = Codec.ParseAsync(current, connection, requestSequence);
 
             ParserGuard.EnsureCollectionCount(warehouse, ++itemCount, IntPtr.Size);
@@ -1596,6 +1605,8 @@ public static class DataDeserializer
         var valuesTdu = ParsedTdu.ParseSync(tdu.Data,
                                         (uint)(keysTdu.PayloadOffset + keysTdu.PayloadLength),
                                         tdu.Ends, warehouse);
+
+        keysTdu.Depth = valuesTdu.Depth = tdu.Depth;
 
         var keys = TypedArrayParser(keysTdu, keyTru, warehouse);
         var values = TypedArrayParser(valuesTdu, valueTru, warehouse);
@@ -1638,6 +1649,7 @@ public static class DataDeserializer
         for (var i = 0; i < subTypes.Length; i++)
         {
             current = await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
@@ -1775,6 +1787,7 @@ public static class DataDeserializer
         for (var i = 0; i < tupleSize; i++)
         {
             current = ParsedTdu.ParseSync(tdu.Data, offset, ends, warehouse);
+            current.Depth = tdu.Depth + 1;
 
             if (current.Class == TduClass.Invalid)
                 throw new Exception("Unknown type.");
@@ -1893,6 +1906,7 @@ public static class DataDeserializer
                 while (length > 0)
                 {
                     current = await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection);
+                    current.Depth = tdu.Depth + 1;
 
                     if (current.Class == TduClass.Invalid)
                         throw new Exception("Unknown type.");
