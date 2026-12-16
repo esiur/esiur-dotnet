@@ -357,7 +357,7 @@ public static class Codec
                 {
                     rt.Trigger(result);
                 }
-            });
+            }).Error(rt.TriggerError);
 
             return rt;
         }

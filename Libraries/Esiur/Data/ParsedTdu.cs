@@ -269,7 +269,7 @@ namespace Esiur.Data
                         Metadata = metaDataTru.Value,
                         Ends = ends
                     });
-                });
+                }).Error(rt.TriggerError);
 
                 return rt;
             }

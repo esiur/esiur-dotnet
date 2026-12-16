@@ -109,7 +109,17 @@ public class AsyncBag<T> : AsyncReply, IAsyncBag
             {
                 reply.Then((r) =>
                 {
-                    results.SetValue(r, index);
+                    try
+                    {
+                        results.SetValue(r, index);
+                    }
+                    catch (Exception ex)
+                    {
+                        // An item that does not fit fails the bag, not the one who completed it.
+                        TriggerError(ex);
+                        return;
+                    }
+
                     if (Interlocked.Increment(ref count) == pending.Length)
                         Trigger(results);
                 }).Error(e => TriggerError(e));
