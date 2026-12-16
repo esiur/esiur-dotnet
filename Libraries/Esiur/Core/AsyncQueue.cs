@@ -22,10 +22,12 @@ SOFTWARE.
 
 */
 
+using Esiur.Misc;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Esiur.Core;
@@ -139,8 +141,21 @@ public class AsyncQueue<T> : AsyncReply<T>
         processQueue(default(T));
     }
 
+    // The items are in order with one another, so a delivery is moved as a whole or not at all.
+    private protected override bool CallbacksStayInPlace => true;
+
     void processQueue(T o)
     {
+        if (!ExecutionStack.HasRoom())
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { processQueue(o); }
+                catch (Exception exception) { Global.Log(exception); }
+            });
+            return;
+        }
+
         lock (queueLock)
         {
             var batchSize = 0;

@@ -261,7 +261,7 @@ public class AsyncReply
 
         waiter?.Set();
 
-        if (dispatchCallbacksAsynchronously)
+        if (dispatchCallbacksAsynchronously || (callbackCount > 0 && !HasRoomForCallbacks))
         {
             if (callbackCount == 1)
                 QueueDetachedCallbacks(singleCallback, null, result);
@@ -418,7 +418,7 @@ public class AsyncReply
 
         waiter?.Set();
 
-        if (dispatchCallbacksAsynchronously)
+        if (dispatchCallbacksAsynchronously || (callbackCount > 0 && !HasRoomForCallbacks))
         {
             if (callbackCount == 1)
                 QueueDetachedCallbacks(singleCallback, null, asyncException);
@@ -437,6 +437,14 @@ public class AsyncReply
 
         return true;
     }
+
+    // A callback may complete the next reply, whose callback completes another: resources that
+    // refer to one another do. A chain longer than the stack holds goes on from a thread of the
+    // pool, with a stack of its own, as a Task does.
+    private bool HasRoomForCallbacks => CallbacksStayInPlace || ExecutionStack.HasRoom();
+
+    /// <summary>Whether a delivery may never leave the thread, because others are in order with it.</summary>
+    private protected virtual bool CallbacksStayInPlace => false;
 
     private static void QueueDetachedCallbacks<T>(
         Action<T> singleCallback,
