@@ -20,6 +20,13 @@ namespace Esiur.Data
         public Tru Metadata;
         public uint Ends;
 
+        /// <summary>
+        /// Whether the header announces a type descriptor, the only part of a TDU whose parsing
+        /// may wait for the peer. Without one <see cref="ParseSync"/> gives what
+        /// <see cref="ParseAsync(byte[], uint, uint, EpConnection)"/> would.
+        /// </summary>
+        internal static bool HasDescriptor(byte header) => (header & 0xC7) == 0x80;
+
         public static AsyncReply<ParsedTdu> ParseAsync(byte[] data, EpConnection connection)
         {
             return ParseAsync(data, (uint)0, (uint)data.Length, connection);

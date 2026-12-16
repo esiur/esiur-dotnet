@@ -1472,7 +1472,6 @@ public static class DataDeserializer
 
     }
 
-    // Non-async/await version of TypedArrayParserAsync using continuations
     public static AsyncReply TypedArrayParserAsync2(ParsedTdu tdu, Tru elementTru, EpConnection connection, uint[] requestSequence)
     {
         var warehouse = connection?.ParsingWarehouse;
@@ -1512,104 +1511,72 @@ public static class DataDeserializer
                                                     (int)tdu.PayloadOffset, (int)tdu.PayloadLength)), 2));
 
             default:
-                var rt = new AsyncReply();
-
-                var list = new AsyncBag<object>();
-                list.ArrayType = elementTru.RuntimeType;
-
-                var offset = tdu.PayloadOffset;
-                var length = tdu.PayloadLength;
-                var ends = offset + (uint)length;
-
-                // Attach error propagation from bag to our reply
-                list.Error(e => rt.TriggerError(e));
-
-                // Recursive processor using continuations
-                Action<uint, uint, ParsedTdu?> processNext = null;
-                var itemCount = 0;
-
-                processNext = (curOffset, curLength, previous) =>
-                {
-                    if (curLength == 0)
-                    {
-                        try
-                        {
-                            list.Seal();
-                            (list as AsyncReply).Then(x => rt.Trigger(x));
-                        }
-                        catch (Exception ex)
-                        {
-                            rt.TriggerError(ex);
-                        }
-                        return;
-                    }
-
-                    ParsedTdu.ParseAsync(tdu.Data, curOffset, ends, connection)
-                        .Then(currentObj =>
-                        {
-                            var current = (ParsedTdu)currentObj;
-
-                            if (current.Class == TduClass.Invalid)
-                            {
-                                rt.TriggerError(new AsyncException(ErrorType.Management, 0, "Unknown type."));
-                                return;
-                            }
-
-                            if (current.Identifier == TduIdentifier.TypeContinuation)
-                            {
-                                if (previous.HasValue)
-                                {
-                                    current.Class = previous.Value.Class;
-                                    current.Identifier = previous.Value.Identifier;
-                                    current.Index = previous.Value.Index;
-                                    current.Metadata = previous.Value.Metadata;
-                                }
-                            }
-                            else if (current.Identifier == TduIdentifier.TypeOfTarget)
-                            {
-                                current.Class = TduClass.Typed;
-                                current.Identifier = TduIdentifier.Typed;
-                                current.Metadata = elementTru;
-                                current.Index = (int)TduIdentifier.Typed & 0x7;
-                            }
-
-                            var reply = Codec.ParseAsync(current, connection, requestSequence);
-
-                            try
-                            {
-                                ParserGuard.EnsureCollectionCount(
-                                    warehouse,
-                                    ++itemCount,
-                                    IntPtr.Size);
-                            }
-                            catch (Exception ex)
-                            {
-                                rt.TriggerError(ex);
-                                return;
-                            }
-
-                            list.Add(reply);
-
-                            if (current.TotalLength > 0)
-                            {
-                                var nextOffset = curOffset + (uint)current.TotalLength;
-                                var nextLength = curLength - (uint)current.TotalLength;
-                                processNext(nextOffset, nextLength, current);
-                            }
-                            else
-                            {
-                                rt.TriggerError(new AsyncException(ErrorType.Management, 0, "Error while parsing structured data"));
-                                return;
-                            }
-                        })
-                        .Error(e => rt.TriggerError(e));
-                };
-
-                // start processing
-                processNext(offset, (uint)length, null);
-
-                return rt;
+                return TypedElementsParserAsync(tdu, elementTru, connection, requestSequence);
         }
+    }
+
+    /// <summary>
+    /// The elements of a typed list, or the keys or the values of a typed map, that are TDUs of
+    /// their own. It is a loop: an element that is there at once costs no stack, and one that has
+    /// to be fetched is waited for where the next needs it.
+    /// </summary>
+    static async AsyncReply<object> TypedElementsParserAsync(ParsedTdu tdu, Tru elementTru, EpConnection connection, uint[] requestSequence)
+    {
+        var warehouse = connection?.ParsingWarehouse;
+        var list = new AsyncBag<object> { ArrayType = elementTru.RuntimeType };
+        var itemCount = 0;
+
+        ParsedTdu? previous = null;
+
+        var offset = tdu.PayloadOffset;
+        var length = tdu.PayloadLength;
+        var ends = offset + (uint)length;
+
+        while (length > 0)
+        {
+            // Only a type descriptor may have to be fetched from the peer.
+            var current = ParsedTdu.HasDescriptor(tdu.Data[offset])
+                ? await ParsedTdu.ParseAsync(tdu.Data, offset, ends, connection)
+                : ParsedTdu.ParseSync(tdu.Data, offset, ends, warehouse);
+
+            if (current.Class == TduClass.Invalid)
+                throw new AsyncException(ErrorType.Management, 0, "Unknown type.");
+
+            if (current.Identifier == TduIdentifier.TypeContinuation)
+            {
+                if (previous.HasValue)
+                {
+                    current.Class = previous.Value.Class;
+                    current.Identifier = previous.Value.Identifier;
+                    current.Index = previous.Value.Index;
+                    current.Metadata = previous.Value.Metadata;
+                }
+            }
+            else if (current.Identifier == TduIdentifier.TypeOfTarget)
+            {
+                current.Class = TduClass.Typed;
+                current.Identifier = TduIdentifier.Typed;
+                current.Metadata = elementTru;
+                current.Index = (int)TduIdentifier.Typed & 0x7;
+            }
+
+            var value = Codec.ParseAsync(current, connection, requestSequence);
+
+            ParserGuard.EnsureCollectionCount(warehouse, ++itemCount, IntPtr.Size);
+            list.Add(value);
+
+            if (current.TotalLength == 0)
+                throw new AsyncException(ErrorType.Management, 0, "Error while parsing structured data");
+
+            offset += (uint)current.TotalLength;
+            length -= current.TotalLength;
+            previous = current;
+        }
+
+        list.Seal();
+
+        // As a plain reply: the result is an array of the element type, which need not be object[].
+        return await (AsyncReply)list;
     }
 
     public static object TypedMapParser(ParsedTdu tdu, Tru keyTru, Tru valueTru, Warehouse warehouse)

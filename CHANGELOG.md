@@ -6,6 +6,11 @@ Files, session tokens, call deadlines and cancellation, ragged and quantized ten
 serving, and connections that notice when their peer is gone. The wire encoding is meant to be the
 one of 4.0.0. "Migration notes" at the end of this section says what an application has to change.
 
+- **A long list no longer ends the process.** The reader of a typed list whose items are not numbers
+  (strings, records, enums, lists, resources), and of a typed map, called itself for every item, so
+  a list of 1,500 strings as an argument ended the node with a stack overflow, and one as a result
+  the client. It is a loop now, and reads a list of 100 strings in a third of the time. The limit is
+  `MaximumCollectionItems` again. No wire change.
 - **Streams work through a relay** (docs/call-deadline.md, "Streams through a relay"). A call of a
   stream function of a relayed resource was never answered: the caller waited for ever, or until its
   deadline. The relay now passes the items, the end and an error of the next node on as they come,
