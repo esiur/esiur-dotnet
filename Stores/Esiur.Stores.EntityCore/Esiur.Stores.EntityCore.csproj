@@ -8,7 +8,7 @@
     <Description>Esiur for Entity Framework Core</Description>
     <Product>Esiur Entity Framework Extension</Product>
     <PackageId>Esiur.Stores.EntityCore</PackageId>
-    <Version>4.0.0-preview.1</Version>
+    <Version>4.0.0-preview.2</Version>
 	<PackageReadmeFile>README.md</PackageReadmeFile>
 	<LangVersion>latest</LangVersion>
 	<PackageLicenseExpression>MIT</PackageLicenseExpression>

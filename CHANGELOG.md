@@ -1,6 +1,10 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-preview.2 (2026-12-16)
+
+Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, model
+serving, and connections that notice when their peer is gone. The wire encoding is meant to be the
+one of 4.0.0. "Migration notes" at the end of this section says what an application has to change.
 
 - **Streams work through a relay** (docs/call-deadline.md, "Streams through a relay"). A call of a
   stream function of a relayed resource was never answered: the caller waited for ever, or until its
@@ -165,7 +169,7 @@
   starts; loading or adding a resource before the store is in an open Warehouse fails with an
   `InvalidOperationException` that says so instead of a `NullReferenceException`. A store with no
   getter and the `manageLifecycle: false` validation now say what to do. Both READMEs describe it;
-  the EntityCore one names version 4.0.0-preview.1.
+  the EntityCore one names the version to install.
 - **`dotnet pack` packs current binaries.** The packable projects (`Esiur`, `Esiur.Serving`,
   `Esiur.AspNetCore`, `Esiur.Stores.EntityCore`, `Esiur.Stores.MongoDB`) no longer set
   `GeneratePackageOnBuild`: with it, NuGet's pack targets leave `Build` out of `dotnet pack`, which
@@ -410,6 +414,31 @@
   alone: no source, no stack trace, and no "Arguments:" line for a synchronous function. It used
   to arrive with the node's source and stack trace in the message. `ExceptionLevel` still hides
   the code or the message. Any other error is answered as before.
+
+### Migration notes
+
+Coming from 3.2, read the notes of 4.0.0-preview.1 below as well.
+
+- Upgrade a node and its clients together, also from 4.0.0-preview.1. Both previews speak protocol
+  version 2, so they accept each other's connection, and then calls between them fail with
+  `ParseError`.
+- A client of a node whose synchronous functions run for 30 s or longer raises `KeepAliveTime`, or
+  sets it to 0; otherwise the client takes the connection for lost while such a function runs.
+- `Close()` ends automatic reconnection. Code that closed a connection to have it opened again calls
+  `Reconnect`.
+- A custom `IStore` whose `Link` returns a path without the store's name adds it
+  (`{store}/...`).
+- An override of `IAuthenticationProvider.Login` is now waited for, and `false`, an error or `null`
+  refuses the session. Check one that returned `false` while nothing read it.
+- A property the managers deny for `GetProperty` arrives as null in an attach; it used to arrive
+  with its value.
+- A client that showed the text of a failed call gets less of it: no arguments, and the message only
+  when `ExceptionLevel` has `Message`. The full error is in the node's log.
+- `[MaximumBytes]` now also refuses an argument sent inline. Check the limits that are below
+  `MaximumAllocationSize` (4 MiB).
+- `WarehouseConfiguration.MaximumLeasedBytes` and `MaximumArgumentLoad` are 1 GiB by default. A node
+  that moves more at once raises them.
+- `dotnet build` no longer writes packages; run `dotnet pack`.
 
 ## 4.0.0-preview.1
 

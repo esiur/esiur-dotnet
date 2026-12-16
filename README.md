@@ -8,7 +8,7 @@ Esiur is a distributed resource framework for building real-time services withou
 maintaining a separate RPC contract. A resource can expose properties, methods,
 events, records, and related resources over the self-describing EP protocol.
 
-Version 4 (now `4.0.0-preview.1`) focuses on a smaller public API, first-class ASP.NET Core hosting,
+Version 4 (now `4.0.0-preview.2`) focuses on a smaller public API, first-class ASP.NET Core hosting,
 extensible authentication, authenticated encryption, bounded resource usage, and
 predictable lifecycle behavior. The protocol remains designed for multiple
 language implementations: wire concepts and protocol names stay consistent,
@@ -37,6 +37,7 @@ All first-party packages share major version `4` to make compatibility clear.
 | --- | --- | --- |
 | [`Esiur`](https://www.nuget.org/packages/Esiur) | Core runtime, EP protocol, stores, security, and source generator | .NET Standard 2.0 |
 | [`Esiur.AspNetCore`](https://www.nuget.org/packages/Esiur.AspNetCore) | ASP.NET Core hosting, dependency injection, endpoint routing, and WebSockets | .NET 8 / .NET 10 |
+| [`Esiur.Serving`](https://www.nuget.org/packages/Esiur.Serving) | Batching, queueing and load status for served models | .NET 8 / .NET 10 |
 | [`Esiur.Stores.EntityCore`](https://www.nuget.org/packages/Esiur.Stores.EntityCore) | Entity Framework Core 10 resource store | .NET 10 |
 | [`Esiur.Stores.MongoDB`](https://www.nuget.org/packages/Esiur.Stores.MongoDB) | MongoDB resource store | .NET 10 |
 | [`Esiur.CLI`](https://www.nuget.org/packages/Esiur.CLI) | Generate typed C# models from a remote EP resource | .NET 10 tool |
@@ -51,13 +52,13 @@ newer toolchain, such as .NET SDK 8 or newer. Building this repository requires
 For an ASP.NET Core service:
 
 ```shell
-dotnet add package Esiur.AspNetCore --version 4.0.0-preview.1
+dotnet add package Esiur.AspNetCore --version 4.0.0-preview.2
 ```
 
 For the standalone runtime or a client:
 
 ```shell
-dotnet add package Esiur --version 4.0.0-preview.1
+dotnet add package Esiur --version 4.0.0-preview.2
 ```
 
 ## Define a resource
@@ -430,7 +431,7 @@ case-sensitive; Esiur does not negotiate legacy aliases.
 with EF Core 10.
 
 ```shell
-dotnet add package Esiur.Stores.EntityCore --version 4.0.0-preview.1
+dotnet add package Esiur.Stores.EntityCore --version 4.0.0-preview.2
 dotnet add package Microsoft.EntityFrameworkCore.Sqlite --version 10.0.10
 ```
 
@@ -491,7 +492,7 @@ EP is self-describing, so clients can work dynamically or generate strongly
 typed models. Install the CLI as a .NET tool:
 
 ```shell
-dotnet tool install --global Esiur.CLI --version 4.0.0-preview.1
+dotnet tool install --global Esiur.CLI --version 4.0.0-preview.2
 esiur --endpoint "ep://localhost" generate typescript sys/counter --out counter.ts
 ```
 

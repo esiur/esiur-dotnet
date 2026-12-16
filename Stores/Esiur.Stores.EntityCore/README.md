@@ -6,7 +6,7 @@ with Entity Framework Core 10. Version 4.0 targets .NET 10.
 ## Installation
 
 ```shell
-dotnet add package Esiur.Stores.EntityCore --version 4.0.0-preview.1
+dotnet add package Esiur.Stores.EntityCore --version 4.0.0-preview.2
 dotnet add package Microsoft.EntityFrameworkCore.Sqlite --version 10.0.10
 ```
 

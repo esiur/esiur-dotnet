@@ -4,7 +4,7 @@
 		<Description>Distributed Resources Platform</Description>
 		<Copyright>Ahmed Kh. Zamil</Copyright>
 		<PackageProjectUrl>https://www.esiur.com</PackageProjectUrl>
-		<Version>4.0.0-preview.1</Version>
+		<Version>4.0.0-preview.2</Version>
 		<RepositoryUrl>https://github.com/esiur/esiur-dotnet</RepositoryUrl>
 		<Authors>Ahmed Kh. Zamil</Authors>
 		<AssemblyVersion></AssemblyVersion>
