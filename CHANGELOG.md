@@ -17,6 +17,10 @@ one of 4.0.0. "Migration notes" at the end of this section says what an applicat
   a parser limit (`ParserLimitExceeded`) when it is nested deeper than the new
   `ParserConfiguration.MaximumValueDepth`: 128 levels by default, 0 for no limit, and never deeper
   than the stack of the thread holds. No wire change.
+- **Bytes that are already there, and replies that complete one another, take no stack.** A socket
+  (TCP and TLS) called itself for every read that completed at once, and a chain of some thousand
+  replies, such as resources that refer to one another, was completed inside one call. Both could
+  end the process. A callback of such a chain may run on a thread of the pool.
 - **A value that contains itself is refused when it is sent**, with an `InvalidOperationException`,
   as is one nested too deep to compose. It ended the process. A function that returns one answers
   its caller with the error.

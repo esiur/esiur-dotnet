@@ -507,9 +507,13 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
             if (destroyed || state != SocketState.Established)
                 return;
 
-            bool pending = receivingSocket.ReceiveAsync(receiveArgs);
-            if (!pending)
-                ProcessReceive(receiveArgs);
+            // A read that ends at once is handled here, in a loop: a peer that always has more to
+            // say would otherwise take a step deeper into the stack with each read.
+            while (!receivingSocket.ReceiveAsync(receiveArgs))
+            {
+                if (!ProcessReceive(receiveArgs) || destroyed || state != SocketState.Established)
+                    return;
+            }
         }
         catch (Exception ex)
         {
@@ -525,7 +529,8 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
         switch (e.LastOperation)
         {
             case SocketAsyncOperation.Receive:
-                ProcessReceive(e);
+                if (ProcessReceive(e))
+                    StartReceive();
                 break;
 
             case SocketAsyncOperation.Send:
@@ -534,31 +539,32 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
         }
     }
 
-    private void ProcessReceive(SocketAsyncEventArgs e)
+    /// <summary>Hands over what a read gave; false when the socket was closed instead.</summary>
+    private bool ProcessReceive(SocketAsyncEventArgs e)
     {
         try
         {
             if (e.SocketError != SocketError.Success)
             {
                 SafeClose(new SocketException((int)e.SocketError), true, e.UserToken as Socket);
-                return;
+                return false;
             }
 
             if (e.BytesTransferred <= 0)
             {
                 SafeClose(null, true, e.UserToken as Socket);
-                return;
+                return false;
             }
 
             Interlocked.Add(ref bytesReceived, e.BytesTransferred);
             receiveNetworkBuffer.Write(e.Buffer, (uint)e.Offset, (uint)e.BytesTransferred);
             Receiver?.NetworkReceive(this, receiveNetworkBuffer);
-
-            StartReceive();
+            return true;
         }
         catch (Exception ex)
         {
             SafeClose(ex, true, e.UserToken as Socket);
+            return false;
         }
     }
 

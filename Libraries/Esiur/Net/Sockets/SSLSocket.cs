@@ -431,7 +431,7 @@ public class SSLSocket : ISocket, IBoundedSendSocket
 
         if (state == SocketState.Established)
         {
-            ssl.BeginRead(receiveBuffer, 0, receiveBuffer.Length, ReceiveCallback, this);
+            StartReceive();
             return true;
         }
         else
@@ -452,36 +452,56 @@ public class SSLSocket : ISocket, IBoundedSendSocket
 
         if (state == SocketState.Established)
         {
-            ssl.BeginRead(receiveBuffer, 0, receiveBuffer.Length, ReceiveCallback, this);
+            StartReceive();
             return true;
         }
         else
             return false;
     }
 
+    private void StartReceive()
+    {
+        var results = ssl.BeginRead(receiveBuffer, 0, receiveBuffer.Length, ReceiveCallback, this);
+
+        if (results.CompletedSynchronously)
+            Receive(results);
+    }
+
     private void ReceiveCallback(IAsyncResult results)
+    {
+        // A read that ended at once is handled by the one who began it, in the loop of Receive: a
+        // peer that always has more to say would otherwise take a step deeper into the stack with
+        // each read.
+        if (!results.CompletedSynchronously)
+            Receive(results);
+    }
+
+    private void Receive(IAsyncResult results)
     {
         try
         {
-            if (state != SocketState.Established)
-                return;
-
-            var bytesReceived = ssl.EndRead(results);
-
-            if (bytesReceived <= 0)
+            do
             {
-                Close();
-                return;
+                if (state != SocketState.Established)
+                    return;
+
+                var bytesReceived = ssl.EndRead(results);
+
+                if (bytesReceived <= 0)
+                {
+                    Close();
+                    return;
+                }
+
+                receiveNetworkBuffer.Write(receiveBuffer, 0, (uint)bytesReceived);
+
+                //OnReceive?.Invoke(receiveNetworkBuffer);
+
+                Receiver?.NetworkReceive(this, receiveNetworkBuffer);
+
+                results = ssl.BeginRead(receiveBuffer, 0, receiveBuffer.Length, ReceiveCallback, this);
             }
-
-            receiveNetworkBuffer.Write(receiveBuffer, 0, (uint)bytesReceived);
-
-            //OnReceive?.Invoke(receiveNetworkBuffer);
-
-            Receiver?.NetworkReceive(this, receiveNetworkBuffer);
-
-            ssl.BeginRead(receiveBuffer, 0, receiveBuffer.Length, ReceiveCallback, this);
-
+            while (results.CompletedSynchronously);
         }
         catch (Exception ex)
         {
