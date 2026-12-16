@@ -1,12 +1,14 @@
 namespace Esiur.Tests.Unit.Integration;
 
 using Esiur.Core;
+using Esiur.Data;
 using Esiur.Data.Types;
 using Esiur.Net.Packets;
 using Esiur.Protocol;
 using Esiur.Resource;
 using Esiur.Security.Authority;
 using Esiur.Security.Cryptography;
+using Esiur.Security.Permissions;
 using Esiur.Stores;
 using static TensorCallIntegrationTests;
 
@@ -39,6 +41,26 @@ public partial class RelayedStreamModel
             CleanedUp = true;
         }
     }
+
+    [Export]
+    public static int Twice(int value) => value * 2;
+
+    [Export]
+    public static int Fails() => throw new AsyncException(ErrorType.Exception, 4323, "The static call broke.");
+
+    /// <summary>A pull stream of the type, not of a resource.</summary>
+    [Export]
+    public static async IAsyncEnumerable<int> CountTo(int count)
+    {
+        for (var i = 1; i <= count; i++)
+        {
+            await Task.Yield();
+            yield return i;
+        }
+    }
+
+    [Export]
+    public int Plain(int value) => value + 1;
 
     /// <summary>A pull stream that fails after two items, with an error of its own.</summary>
     [Export]
@@ -108,6 +130,20 @@ public partial class RelayedStreamModel
 
         return reply;
     }
+}
+
+/// <summary>Refuses to run the functions of one resource, and records what it was asked about.</summary>
+sealed class RelayExecutePermissions : IPermissionsManager
+{
+    public IResource? Refused;
+
+    public Map<string, object> Settings { get; } = new();
+
+    public Ruling Applicable(IResource resource, Session session, ActionType action, MemberDef member,
+        object inquirer = null!)
+        => action == ActionType.Execute && ReferenceEquals(resource, Refused) ? Ruling.Denied : Ruling.Allowed;
+
+    public bool Initialize(Map<string, object> settings, IResource resource) => true;
 }
 
 // Streams through a relay: a client calls a stream function of a resource that the node it is
@@ -270,6 +306,70 @@ public class RelayedStreamIntegrationTests
         var error = await Assert.ThrowsAsync<AsyncException>(() => All(relay.Stream("Refuses", null)));
         Assert.Equal((4322, "Never begun."), ((int)error.Code, error.Message));
         await NothingIsLeft(relay);
+    }
+
+    [Fact]
+    public async Task AStaticFunction_IsSentOnToTheOrigin()
+    {
+        await using var relay = await Start();
+        var definition = relay.ViaRelay.Instance.Definition;
+        var twice = definition.GetFunctionDefByName("Twice").Index;
+
+        // By the proxy, which sends StaticCall, by the id the relay gave the type, and through the resource.
+        Assert.Equal(42, Convert.ToInt32(await Await(relay.ViaRelay._Invoke(twice, new object[] { 21 }))));
+        Assert.Equal(44, Convert.ToInt32(await Await(relay.Downstream.StaticCall(definition.Id, twice, new object[] { 22 }))));
+        Assert.Equal(46, Convert.ToInt32(await Await(relay.Downstream.InvokeWith(
+            relay.ViaRelay.ResourceInstanceId, twice, new object[] { 23 }, new EpCallOptions()))));
+        Assert.Equal(3, relay.Sent(EpPacketRequest.StaticCall));
+
+        Assert.Equal(new[] { 1, 2, 3 }, await All(relay.Stream("CountTo", null, 3)));
+        Assert.Equal(4, relay.Sent(EpPacketRequest.StaticCall));
+        Assert.Equal(0, relay.Sent(EpPacketRequest.InvokeFunction));
+        await NothingIsLeft(relay);
+    }
+
+    [Fact]
+    public async Task TheErrorOfAStaticFunction_ArrivesAsItIs()
+    {
+        await using var relay = await Start();
+        var error = await Failure(relay.ViaRelay._Invoke(
+            relay.ViaRelay.Instance.Definition.GetFunctionDefByName("Fails").Index, Array.Empty<object>()));
+        Assert.Equal((ErrorType.Exception, 4323, "The static call broke."), (error.Type, (int)error.Code, error.Message));
+        await NothingIsLeft(relay);
+    }
+
+    [Fact]
+    public async Task AStaticCall_OfAFunctionOfTheInstance_IsRefusedAtTheRelay()
+    {
+        await using var relay = await Start();
+        var definition = relay.ViaRelay.Instance.Definition;
+        var error = await Failure(relay.Downstream.StaticCall(
+            definition.Id, definition.GetFunctionDefByName("Plain").Index, new object[] { 1 }));
+        Assert.Equal(ExceptionCode.MethodNotFound, error.Code);
+        Assert.Equal(0, relay.Sent(EpPacketRequest.StaticCall) + relay.Sent(EpPacketRequest.InvokeFunction));
+    }
+
+    [Fact]
+    public async Task TheManagersOfTheRelayedResource_JudgeAStaticCall()
+    {
+        await using var relay = await Start();
+        var definition = relay.ViaRelay.Instance.Definition;
+        var twice = definition.GetFunctionDefByName("Twice").Index;
+
+        // A second resource of the type, which the client is not attached to and the managers allow.
+        await relay.Cluster.ServerWarehouse.Put("sys/other", new RelayedStreamModel());
+        var other = (EpResource)await Task.Run(async () => await relay.Cluster.Connection.Get("sys/other")).WaitAsync(Timeout);
+        var model = (EpResource)await Task.Run(async () => await relay.Cluster.Connection.Get("sys/model")).WaitAsync(Timeout);
+
+        var permissions = new RelayExecutePermissions { Refused = model };
+        relay.Cluster.ClientWarehouse.RegisterManager(permissions, true);
+        var error = await Failure(relay.Downstream.StaticCall(definition.Id, twice, new object[] { 1 }));
+        Assert.Equal(ExceptionCode.InvokeDenied, error.Code);
+        Assert.Equal(0, relay.Sent(EpPacketRequest.StaticCall));
+
+        permissions.Refused = other;
+        Assert.Equal(2, Convert.ToInt32(await Await(relay.Downstream.StaticCall(definition.Id, twice, new object[] { 1 }))));
+        GC.KeepAlive(other);
     }
 
     [Fact]

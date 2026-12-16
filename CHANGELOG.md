@@ -1,5 +1,13 @@
 # Release notes
 
+## Unreleased
+
+- **A static function of a relayed type can be called through a relay.** A relay answered
+  `StaticCall` for a type it holds from another node with `MethodNotFound`, so a static function
+  called on a proxy failed there. The relay now sends the call on, streams, deadlines, cancels and
+  leases included, and the managers of the relayed resource judge it as they judge `InvokeFunction`.
+  No wire change.
+
 ## 4.0.0-preview.2 (2026-12-16)
 
 Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, model

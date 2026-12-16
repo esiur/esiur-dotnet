@@ -2658,6 +2658,34 @@ partial class EpConnection
                 return;
             }
 
+            // A type of another node that this one relays: its static functions run there.
+            if (typeDef is RemoteTypeDef relayedType)
+            {
+                var remote = fd.IsStatic ? RelayedResourceOf(relayedType) : null;
+
+                if (remote == null)
+                {
+                    SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+                    return;
+                }
+
+                if (!TryApplyManagers(
+                        fd,
+                        remote,
+                        ActionType.Execute,
+                        callback,
+                        ErrorType.Management,
+                        ExceptionCode.InvokeDenied,
+                        out var relayDelay,
+                        supportsDelay: true,
+                        deadline: deadline))
+                    return;
+
+                ReadCallArguments(callback, read, fd, true, session, deadline, (arguments, served) =>
+                    RelayCall(remote, fd, callback, arguments, relayDelay, served, deadline));
+                return;
+            }
+
             var fi = fd.MethodInfo;
 
             if (fi == null)
@@ -2733,55 +2761,7 @@ partial class EpConnection
                 {
                     if (r is EpResource remote)
                     {
-                        ExecuteRateControlled(callback, managerDelay, () =>
-                        {
-                            // With less than a millisecond left there is nothing to send on.
-                            var timeLeft = deadline.TimeLeft;
-                            if (timeLeft < TimeSpan.FromMilliseconds(1))
-                                deadline.Pass();
-
-                            if (deadline.Passed)
-                            {
-                                served.End();
-                                return;
-                            }
-
-                            AsyncReply rt;
-                            try
-                            {
-                                rt = remote._Invoke(index, arguments, new EpCallOptions
-                                {
-                                    Leased = true,
-                                    Forward = true,
-                                    CountAgainst = this,
-                                    Deadline = timeLeft,
-                                    CancellationToken = RelayCancel(deadline),
-                                    StreamCreated = stream => RelayStream(ft, callback, remote, stream, served),
-                                });
-                            }
-                            catch (Exception ex)
-                            {
-                                ReleaseForwarded(arguments, served);
-                                SendCallFailure(callback, ex, served);
-                                return;
-                            }
-
-                            if (rt is AsyncStreamReply)
-                            {
-                                // RelayStream answers the call.
-                            }
-                            else if (rt != null)
-                            {
-                                rt.Then(res => SendCallResult(ft, callback, res, served))
-                                  .Error(ex => SendCallFailure(callback, ex, served));
-                            }
-                            else
-                            {
-                                // function not found on a distributed object
-                                served.End();
-                                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
-                            }
-                        }, served.End, deadline);
+                        RelayCall(remote, ft, callback, arguments, managerDelay, served, deadline);
                     }
                     else if (r is IDynamicResourceFunctionHandler dynamicHandler)
                     {
@@ -2798,6 +2778,87 @@ partial class EpConnection
                 SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.ParseError, summary.Item2);
             });
         });
+    }
+
+    /// <summary>
+    /// Sends a call of a relayed resource on to the next node, and its answer back
+    /// (docs/tensor-arguments.md, "Relay"). A static function goes on as a <c>StaticCall</c>.
+    /// </summary>
+    void RelayCall(EpResource remote, FunctionDef ft, uint callback, object arguments, TimeSpan managerDelay,
+        ServedCall served, ServedDeadline deadline)
+    {
+        ExecuteRateControlled(callback, managerDelay, () =>
+        {
+            // With less than a millisecond left there is nothing to send on.
+            var timeLeft = deadline.TimeLeft;
+            if (timeLeft < TimeSpan.FromMilliseconds(1))
+                deadline.Pass();
+
+            if (deadline.Passed)
+            {
+                served.End();
+                return;
+            }
+
+            AsyncReply rt;
+            try
+            {
+                rt = remote._Invoke(ft.Index, arguments, new EpCallOptions
+                {
+                    Leased = true,
+                    Forward = true,
+                    CountAgainst = this,
+                    Deadline = timeLeft,
+                    CancellationToken = RelayCancel(deadline),
+                    StreamCreated = stream => RelayStream(ft, callback, remote, stream, served),
+                });
+            }
+            catch (Exception ex)
+            {
+                ReleaseForwarded(arguments, served);
+                SendCallFailure(callback, ex, served);
+                return;
+            }
+
+            if (rt is AsyncStreamReply)
+            {
+                // RelayStream answers the call.
+            }
+            else if (rt != null)
+            {
+                rt.Then(res => SendCallResult(ft, callback, res, served))
+                  .Error(ex => SendCallFailure(callback, ex, served));
+            }
+            else
+            {
+                // function not found on a distributed object
+                served.End();
+                SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
+            }
+        }, served.End, deadline);
+    }
+
+    /// <summary>
+    /// The resource through which a <c>StaticCall</c> for a type of another node is sent on, or null
+    /// when this node relays none of that type. Its managers decide, as they do for an
+    /// <c>InvokeFunction</c> of the same function: one the caller is attached to when there is one,
+    /// which is where a proxy has the type id from, and one that is connected before one that is not.
+    /// </summary>
+    EpResource RelayedResourceOf(RemoteTypeDef typeDef)
+    {
+        var candidates = Instance.Warehouse.Resources
+            .Select(reference => reference.TryGetTarget(out var resource) ? resource as EpResource : null)
+            .Where(resource => resource?.Instance?.Definition is RemoteTypeDef definition
+                && (ReferenceEquals(definition, typeDef)
+                    || (typeDef.ServedId != 0 && definition.ServedId == typeDef.ServedId)))
+            .ToList();
+
+        lock (_subscriptionsLock)
+            return candidates
+                .OrderByDescending(resource => _subscriptions.ContainsKey(resource))
+                .ThenByDescending(resource => resource.Status is ResourceStatus.Attached or ResourceStatus.Published)
+                .ThenBy(resource => resource.Instance.Id)
+                .FirstOrDefault();
     }
 
     /// <summary>
