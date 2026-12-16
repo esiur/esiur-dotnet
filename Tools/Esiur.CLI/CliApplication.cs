@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using Esiur.CLI.Authentication;
 using Esiur.CLI.Client;
 using Esiur.CLI.Configuration;
@@ -108,8 +109,10 @@ public sealed class CliApplication
     async Task<int> VersionAsync(List<string> tokens)
     {
         EnsureEmpty(tokens);
-        var assembly = typeof(CliApplication).Assembly.GetName();
-        await output.WriteLineAsync($"Esiur CLI {assembly.Version?.ToString(3) ?? "3.1.0"}");
+        // The package's version, "-preview.N" included; what follows a "+" is the commit.
+        var version = typeof(CliApplication).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
+        await output.WriteLineAsync($"Esiur CLI {version}");
         return ExitCodes.Success;
     }
 

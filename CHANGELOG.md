@@ -13,6 +13,7 @@ one of 4.0.0. "Migration notes" at the end of this section says what an applicat
 - **The shared conformance fixture has session token vectors**, read by
   `TensorConformanceFixtureTests` and `SessionTokenIntegrationTests` in place of hand-copied ones.
 
+- **`esiur version` prints the whole version**, `4.0.0-preview.2` and not `4.0.0`.
 - **A client finds a connection that died without closing** (docs/connection-state.md). The
   keep-alive timer was created and never started, so a client whose node was suspended, or whose
   network went away, stayed `Connected` for ever and `AutoReconnect` did nothing. A client now sends

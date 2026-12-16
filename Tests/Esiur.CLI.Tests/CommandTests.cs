@@ -50,6 +50,28 @@ public sealed class CommandTests
     }
 
     [Fact]
+    public async Task VersionIsThePackagesOwn()
+    {
+        var directory = Directory.CreateTempSubdirectory("esiur-cli-command-");
+        try
+        {
+            var credentials = new PromptCredentialService();
+            var stdout = new StringWriter();
+            var app = new CliApplication(
+                new ConfigurationStore(Path.Combine(directory.FullName, "config.json")),
+                credentials, new EsiurSessionFactory(credentials), new ResourceInspectionService(),
+                TextReader.Null, stdout, new StringWriter());
+            Assert.Equal(ExitCodes.Success, await app.RunAsync(new[] { "version" }, default));
+
+            // The pre-release label is what tells one preview from another.
+            var full = System.Diagnostics.FileVersionInfo
+                .GetVersionInfo(typeof(CliApplication).Assembly.Location).ProductVersion!;
+            Assert.Equal($"Esiur CLI {full.Split('+')[0]}", stdout.ToString().Trim());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public async Task UnknownCommandReturnsStableInvalidArgumentsCode()
     {
         var directory = Directory.CreateTempSubdirectory("esiur-cli-command-");
