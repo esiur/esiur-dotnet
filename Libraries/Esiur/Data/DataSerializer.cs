@@ -567,7 +567,7 @@ public static class DataSerializer
             // own; their composed value is a typed byte/dynamic map.
             var currentTru = tdu.Head || IndexedStructureCodec.ContainsStructure(i?.GetType())
                 ? null
-                : Tru.FromType(i?.GetType(), warehouse);
+                : DescriptorOf(i, tdu, warehouse);
 
             rt.AddItem(tdu, tdu.Class == TduClass.Typed && DeclaredTypeDescribes(tru, currentTru, tdu));
         }
@@ -1078,6 +1078,13 @@ public static class DataSerializer
     }
 
     /// <summary>
+    /// The type of a composed value, to compare with the one declared for it. The CLR type of a
+    /// <see cref="Record"/> does not say which record it is; what it was written as does.
+    /// </summary>
+    static Tru DescriptorOf(object value, in Tdu tdu, Warehouse warehouse)
+        => value is Record ? tdu.Metadata : Tru.FromType(value?.GetType(), warehouse);
+
+    /// <summary>
     /// Adds a field of a record or an element of a tuple: without its descriptor when the
     /// <paramref name="declared"/> type says everything.
     /// </summary>
@@ -1090,7 +1097,7 @@ public static class DataSerializer
             return;
         }
 
-        var tru = tdu.Head ? null : Tru.FromType(value?.GetType(), warehouse);
+        var tru = tdu.Head ? null : DescriptorOf(value, tdu, warehouse);
 
         // A head is written in full, even where the declared member fixes every size.
         if (!tdu.Head && tdu.Class == TduClass.Typed && DeclaredTypeDescribes(declared, tru, tdu))
@@ -1107,13 +1114,18 @@ public static class DataSerializer
         var rt = new TduBuffer();
         var record = (IRecord)value;
 
-        var recordTru = Tru.FromType(value.GetType(), warehouse);
+        // A record without a class of its own: its definition says what it is, and not its CLR type.
+        var dynamicRecord = value as Record;
+
+        var recordTru = dynamicRecord != null
+            ? new TruTypeDef(false, dynamicRecord.TypeDef)
+            : Tru.FromType(value.GetType(), warehouse);
 
         TypeDef typeDef = null;
 
-        if (value is Record typedRecord)
+        if (dynamicRecord != null)
         {
-            typeDef = typedRecord.TypeDef;
+            typeDef = dynamicRecord.TypeDef;
         }
         else if (recordTru is TruTypeDef recordTypeDefTru)
         {
@@ -1133,13 +1145,16 @@ public static class DataSerializer
         // A getter that computes its value may change the tensor another field gave, before or after.
         var stored = true;
 
-        foreach (var property in typeDef.Properties)
-            stored &= property.StoresValue;
+        if (dynamicRecord == null)
+            foreach (var property in typeDef.Properties)
+                stored &= property.StoresValue;
 
         for (var i = 0; i < typeDef.Properties.Length; i++)
         {
             var pt = typeDef.Properties[i];
-            var propValue = wire != null ? wire[i] : pt.PropertyInfo.GetValue(record, null);
+            var propValue = dynamicRecord != null ? dynamicRecord[pt.Name]
+                : wire != null ? wire[i]
+                : pt.PropertyInfo.GetValue(record, null);
 
             var tdu = Codec.ComposeInternal(propValue, warehouse, connection);
 

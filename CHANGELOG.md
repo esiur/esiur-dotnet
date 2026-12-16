@@ -7,6 +7,12 @@
   called on a proxy failed there. The relay now sends the call on, streams, deadlines, cancels and
   leases included, and the managers of the relayed resource judge it as they judge `InvokeFunction`.
   No wire change.
+- **A record received without a class of its own can be sent.** Sending a dynamic `Record` threw
+  `NullReferenceException`, so a client could not pass a record it had received as an argument, and
+  a relay without the class could not serve a resource that holds one: attaching it failed. A
+  `Record` is now written as the type it arrived as, its fields by name in the order of its
+  definition: in arguments, results, properties, events and streams, inside other records and in
+  lists, a `List<Record>` and a field declared `IRecord` included. No wire change.
 
 ## 4.0.0-preview.2 (2026-12-16)
 
