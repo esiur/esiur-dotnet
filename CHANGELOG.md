@@ -1,7 +1,15 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-preview.2 (2026-12-16)
 
+Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, model
+serving, and connections that notice when their peer is gone. The wire encoding is meant to be the
+one of 4.0.0. "Migration notes" at the end of this section says what an application has to change.
+
+- **Streams work through a relay** (docs/call-deadline.md, "Streams through a relay"). A call of a
+  stream function of a relayed resource was never answered: the caller waited for ever, or until its
+  deadline. The relay now passes the items, the end and an error of the next node on as they come,
+  and `PullStream`, `HaltExecution`, `ResumeExecution` and `TerminateExecution` to it.
 - **A static function of a relayed type can be called through a relay.** A relay answered
   `StaticCall` for a type it holds from another node with `MethodNotFound`, so a static function
   called on a proxy failed there. The relay now sends the call on, streams, deadlines, cancels and
@@ -19,17 +27,6 @@
   could not be attached through it (`TypeDef not found`), and a record could arrive as another type
   with the same id. A type is now taken for the peer's own when that connection received it, and
   only the domain of a node this side dialled says whose types they are. No wire change.
-
-## 4.0.0-preview.2 (2026-12-16)
-
-Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, model
-serving, and connections that notice when their peer is gone. The wire encoding is meant to be the
-one of 4.0.0. "Migration notes" at the end of this section says what an application has to change.
-
-- **Streams work through a relay** (docs/call-deadline.md, "Streams through a relay"). A call of a
-  stream function of a relayed resource was never answered: the caller waited for ever, or until its
-  deadline. The relay now passes the items, the end and an error of the next node on as they come,
-  and `PullStream`, `HaltExecution`, `ResumeExecution` and `TerminateExecution` to it.
 - **The shared conformance fixture has session token vectors**, read by
   `TensorConformanceFixtureTests` and `SessionTokenIntegrationTests` in place of hand-copied ones.
 
