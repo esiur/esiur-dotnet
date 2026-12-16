@@ -43,3 +43,7 @@ jobs:
 
       - name: Audit direct and transitive packages
         run: dotnet list Esiur.sln package --vulnerable --include-transitive
+
+      - name: Audit standalone web example npm packages
+        working-directory: Examples/StandaloneWebServer/Web
+        run: npm audit --package-lock-only
