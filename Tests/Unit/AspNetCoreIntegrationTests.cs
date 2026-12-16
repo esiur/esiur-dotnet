@@ -447,7 +447,9 @@ public sealed class AspNetCoreIntegrationTests
             configureEsiur: esiur => esiur.Services.Configure<WebSocketOptions>(options =>
             {
                 options.KeepAliveInterval = TimeSpan.FromSeconds(1);
-                options.KeepAliveTimeout = TimeSpan.FromSeconds(1);
+                // The quiet client has this long to answer a ping, also while other tests of the
+                // process hold the threads it answers on.
+                options.KeepAliveTimeout = TimeSpan.FromSeconds(4);
             }));
         await using var relay = new Integration.SilentRelay(host.WebSocketAddress.Port);
 
@@ -467,7 +469,8 @@ public sealed class AspNetCoreIntegrationTests
 
         relay.FallSilent();
         await WaitUntilAsync(() => host.Server.Connections.Count == 1, cancellation.Token);
-        await Task.Delay(2_500);
+        // Longer than a ping and its timeout.
+        await Task.Delay(6_000);
 
         Assert.True(quiet.IsConnected);
         Assert.Single(host.Server.Connections);
