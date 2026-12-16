@@ -498,7 +498,8 @@ esiur --endpoint "ep://localhost" generate typescript sys/counter --out counter.
 
 `esiur generate typescript <path> [--out <file>]` writes TypeScript stubs for a
 remote resource's definition (TypeScript is the only generator target today);
-without `--out` it writes to standard output. The CLI also browses and inspects
+without `--out` it writes to standard output. A function that streams is typed
+`AsyncStreamReply<T>`, to be read with `for await`. The CLI also browses and inspects
 resources (`query`, `describe`, `get`) and keeps connection profiles (`login`,
 `profile`); passwords are prompted for or read with `--password-stdin`, never
 taken on the command line. See [`Tools/Esiur.CLI/README.md`](Tools/Esiur.CLI/README.md)

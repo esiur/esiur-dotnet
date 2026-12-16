@@ -49,7 +49,10 @@ public static class TypeScriptStubGenerator
             || typeDef.Events.Any(e => TypeScriptTypeMapper.UsesQuantizedTensor(e.ArgumentType))
             || typeDef.Constants.Any(c => TypeScriptTypeMapper.UsesQuantizedTensor(c.ValueType)));
 
+        var usesStreams = order.Any(typeDef => typeDef.Functions.Any(f => f.StreamMode != StreamMode.None));
+
         var imports = new List<string>();
+        if (usesStreams) imports.Add("AsyncStreamReply");
         if (usesDecimal128) imports.Add("Decimal128");
         if (usesQuantizedTensor) imports.Add("QuantizedTensor");
         if (usesRaggedTensor) imports.Add("RaggedTensor");
@@ -183,7 +186,9 @@ public static class TypeScriptStubGenerator
                 sb.AppendLine("   */");
             }
 
-            sb.AppendLine($"  {function.Name}({args}): PromiseLike<{returnType}>;");
+            // A function that streams gives its items with `for await`; awaited, it gives none.
+            var replyType = function.StreamMode == StreamMode.None ? "PromiseLike" : "AsyncStreamReply";
+            sb.AppendLine($"  {function.Name}({args}): {replyType}<{returnType}>;");
         }
 
         // Events aren't interface members in TypeScript (no static member shape
