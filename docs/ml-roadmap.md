@@ -1,7 +1,8 @@
 # Machine-learning roadmap: work plan
 
-Status: plan. Workstreams A, K, B, C, D and E and steps 1 and 3 of I are implemented; nothing else here is. Written for an agent that takes one
-workstream at a time.
+Status: plan. Workstreams A, K, B, C, D and E and steps 1 to 3 of I are implemented. F (compression) was
+decided out of 4.0.0 (`tensor-compression.md`). Nothing else here is started. Written for an agent that
+takes one workstream at a time.
 Each workstream that changes the wire starts with a design document of its own; this file says what
 that document has to settle, what to build, and how to know it is done.
 

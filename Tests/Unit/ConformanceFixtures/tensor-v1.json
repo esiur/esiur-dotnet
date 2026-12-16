@@ -1286,5 +1286,60 @@
     {"name":"free-uniform-without-items","declared":"4a0a03fffffffffeffffffffffffff","value":[[],[]],"hex":null,"message":"dimension 2 has no item to take its size from"},
     {"name":"tensor-not-converted","declared":"4a0902fffffffffeffffff","value":{"tensor":{"dtype":"int32","shape":[2,3],"data":"010000000200000003000000040000000500000006000000"}},"hex":null,"message":"is declared Ragged<Int32>[*,~] and cannot hold Tensor<Int32>[2,3]."},
     {"name":"ragged-for-list-of-lists","declared":"484809","value":{"ragged":{"dtype":"int32","shape":[2,"~"],"offsets":[[0,3,4]],"data":"01000000020000000300000004000000"}},"hex":null,"message":"a ragged value converts to no list"}
+  ],
+  "tokenDerivations": [
+    {"name":"document","sessionKey":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f","idBytes":"fbffbf00112233445566778899aabbcc","id":"-_-_ABEiM0RVZneImaq7zA","secret":"973db98266eaf86831a7940d5ab4d88698a922bd54fc288e1929e70fc1ab77e6","verifier":"c76f38ba14598e10038d709748e9a8b69c8aa6edd1dfd2fb3df6e161102fb4e2"},
+    {"name":"zeros","sessionKey":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","idBytes":"00000000000000000000000000000000","id":"AAAAAAAAAAAAAAAAAAAAAA","secret":"1d1a8bfc0daddbec79d45c09b625059e8d02b5d514b1449a16b05edff677ebb0","verifier":"9e8bd624f9f784b7b03791ca3b9996e9f6e9788c85b6444956a58cf5208f2fb7"},
+    {"name":"ones","sessionKey":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","idBytes":"ffffffffffffffffffffffffffffffff","id":"_____________________w","secret":"3341296d4a3c861f0ac011aff3126a6168b3fe34dd48f67a373596834fa7bb92","verifier":"9b93c6865af85fe0edb8d3bc1f1911a8389a9e7e4b0274e32a343c1454340ee0"},
+    {"name":"a-key-of-32-bytes","sessionKey":"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f","idBytes":"101112131415161718191a1b1c1d1e1f","id":"EBESExQVFhcYGRobHB0eHw","secret":"1a0fb3e8f6ce5e05af446265c9d20c2a392392c1e15388eb1759645d08752940","verifier":"ae9bccc2860541fa6fd67ecfc4fa96883c9d67694a39ffa252a3e4cada8965b8"}
+  ],
+  "tokenIdRejects": [
+    {"name":"empty","text":""},
+    {"name":"21-characters","text":"-_-_ABEiM0RVZneImaq7z"},
+    {"name":"23-characters","text":"-_-_ABEiM0RVZneImaq7zAA"},
+    {"name":"padded","text":"-_-_ABEiM0RVZneImaq7zA=="},
+    {"name":"padding-in-place","text":"-_-_ABEiM0RVZneImaq7z="},
+    {"name":"base64-not-base64url","text":"+/+/ABEiM0RVZneImaq7zA"},
+    {"name":"bits-beyond-16-bytes","text":"-_-_ABEiM0RVZneImaq7zB"},
+    {"name":"another-character","text":"-_-_ABEiM0RVZneImaq7z."},
+    {"name":"a-space-before","text":" _-_ABEiM0RVZneImaq7zA"}
+  ],
+  "tokenHandshakes": [
+    {"name":"document","domain":"test","id":"-_-_ABEiM0RVZneImaq7zA","secret":"973db98266eaf86831a7940d5ab4d88698a922bd54fc288e1929e70fc1ab77e6","verifier":"c76f38ba14598e10038d709748e9a8b69c8aa6edd1dfd2fb3df6e161102fb4e2","initiatorNonce":"202122232425262728292a2b2c2d2e2f30313233","responderNonce":"404142434445464748494a4b4c4d4e4f50515253","messages":["4a2e4814202122232425262728292a2b2c2d2e2f3031323349162d5f2d5f414245694d3052565a6e65496d6171377a41","4a394814404142434445464748494a4b4c4d4e4f50515253404820d6be480d953384c4723110fb4bf4530a4874ac5317d4faae0b8c095cb3c76e3f","4a224820adf63453417c7bc1c68d94bf451c7b9a44d7ba412a9cc30a00663eba075df3ae"],"sessionKey":"ae0ff60a6a92a14a71188b86ad05eae59d230ddada9557a1ae82994f3cc30a1e2f4cbf8093896e3dfa078657dfb2ad272b90b2841a1176ceacd05ca3b708fa79"},
+    {"name":"zeros","domain":"test","id":"AAAAAAAAAAAAAAAAAAAAAA","secret":"1d1a8bfc0daddbec79d45c09b625059e8d02b5d514b1449a16b05edff677ebb0","verifier":"9e8bd624f9f784b7b03791ca3b9996e9f6e9788c85b6444956a58cf5208f2fb7","initiatorNonce":"0000000000000000000000000000000000000000","responderNonce":"ffffffffffffffffffffffffffffffffffffffff","messages":["4a2e48140000000000000000000000000000000000000000491641414141414141414141414141414141414141414141","4a394814ffffffffffffffffffffffffffffffffffffffff404820b1be8483ef873147f1a2f3b46ea3be052c0743e1ee98950ead3453aeef2451e9","4a224820a3448d3dbcf37c7af09c0537b9db7adfeb27176ce821f5e3add7759f2e3148e3"],"sessionKey":"89cf2e39430205adabadaaac5e703f0d9cf34eef300d7cd2951f3a6405e737b9509b6665ab5bec3aa1aa889170711f638a6b0e0452bd30a6e2baaa8eefe7c269"}
+  ],
+  "tokenRequests": [
+    {"name":"issue","callbackId":7,"arguments":[0,28800,"Chrome on Windows"],"composed":true,"error":null,"packet":"6d070000004a18080010807049114368726f6d65206f6e2057696e646f7773"},
+    {"name":"issue-node-default","callbackId":7,"arguments":[0,null,null],"composed":true,"error":null,"packet":"6d070000004a0408000000"},
+    {"name":"issue-shortest","callbackId":7,"arguments":[0,1,null],"composed":true,"error":null,"packet":"6d070000004a050800080100"},
+    {"name":"issue-longest","callbackId":7,"arguments":[0,4294967295,"\u00e9\u4e2d\ud83d\ude00"],"composed":true,"error":null,"packet":"6d070000004a12080018ffffffff4909c3a9e4b8adf09f9880"},
+    {"name":"issue-label-of-128","callbackId":7,"arguments":[0,60,"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"composed":true,"error":null,"packet":"6d070000004a860800083c49807878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878"},
+    {"name":"renew","callbackId":7,"arguments":[1,"-_-_ABEiM0RVZneImaq7zA"],"composed":true,"error":null,"packet":"6d070000004a1a080149162d5f2d5f414245694d3052565a6e65496d6171377a41"},
+    {"name":"renew-own","callbackId":7,"arguments":[1,null],"composed":true,"error":null,"packet":"6d070000004a03080100"},
+    {"name":"revoke","callbackId":7,"arguments":[2,"-_-_ABEiM0RVZneImaq7zA"],"composed":true,"error":null,"packet":"6d070000004a1a080249162d5f2d5f414245694d3052565a6e65496d6171377a41"},
+    {"name":"revoke-own","callbackId":7,"arguments":[2,null],"composed":true,"error":null,"packet":"6d070000004a03080200"},
+    {"name":"issue-lifetime-as-int64","callbackId":7,"arguments":[0,60,null],"composed":false,"error":null,"packet":"6d070000004a0c0800213c0000000000000000"},
+    {"name":"issue-with-more","callbackId":7,"arguments":[0,60,null,"a later item",42],"composed":false,"error":null,"packet":"6d070000004a150800083c00490c61206c61746572206974656d082a"},
+    {"name":"renew-with-more","callbackId":7,"arguments":[1,null,"a later item"],"composed":false,"error":null,"packet":"6d070000004a11080100490c61206c61746572206974656d"},
+    {"name":"no-arguments","callbackId":7,"arguments":[],"composed":false,"error":"ParseError","packet":"6d0700000042"},
+    {"name":"unknown-action","callbackId":7,"arguments":[3,null,null],"composed":false,"error":"ParseError","packet":"6d070000004a0408030000"},
+    {"name":"action-as-text","callbackId":7,"arguments":["issue",null,null],"composed":false,"error":"ParseError","packet":"6d070000004a09490569737375650000"},
+    {"name":"issue-too-few","callbackId":7,"arguments":[0,60],"composed":false,"error":"ParseError","packet":"6d070000004a040800083c"},
+    {"name":"issue-lifetime-0","callbackId":7,"arguments":[0,0,null],"composed":false,"error":"ParseError","packet":"6d070000004a050800080000"},
+    {"name":"issue-lifetime-above-the-bound","callbackId":7,"arguments":[0,4294967296,null],"composed":false,"error":"ParseError","packet":"6d070000004a0c080020000000000100000000"},
+    {"name":"issue-lifetime-as-text","callbackId":7,"arguments":[0,"an hour",null],"composed":false,"error":"ParseError","packet":"6d070000004a0c08004907616e20686f757200"},
+    {"name":"issue-lifetime-as-boolean","callbackId":7,"arguments":[0,true,null],"composed":false,"error":"ParseError","packet":"6d070000004a0408000200"},
+    {"name":"issue-label-not-text","callbackId":7,"arguments":[0,null,5],"composed":false,"error":"ParseError","packet":"6d070000004a050800000805"},
+    {"name":"issue-label-of-129","callbackId":7,"arguments":[0,null,"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"composed":false,"error":"ParseError","packet":"6d070000004a860800004981787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878"},
+    {"name":"renew-too-few","callbackId":7,"arguments":[1],"composed":false,"error":"ParseError","packet":"6d070000004a020801"},
+    {"name":"renew-id-not-text","callbackId":7,"arguments":[1,5],"composed":false,"error":"ParseError","packet":"6d070000004a0408010805"},
+    {"name":"revoke-too-few","callbackId":7,"arguments":[2],"composed":false,"error":"ParseError","packet":"6d070000004a020802"},
+    {"name":"revoke-id-not-text","callbackId":7,"arguments":[2,5],"composed":false,"error":"ParseError","packet":"6d070000004a0408020805"}
+  ],
+  "tokenReplies": [
+    {"name":"issued","callbackId":7,"id":"-_-_ABEiM0RVZneImaq7zA","expiry":"2026-12-14T20:00:00.000Z","packet":"a0070000004a2149162d5f2d5f414245694d3052565a6e65496d6171377a41230060a7d51c5adf08"},
+    {"name":"issued-to-the-millisecond","callbackId":7,"id":"AAAAAAAAAAAAAAAAAAAAAA","expiry":"2099-12-31T23:59:59.999Z","packet":"a0070000004a2149164141414141414141414141414141414141414141414123f0d8da997a3f3109"},
+    {"name":"revoked","callbackId":7,"count":1,"packet":"a0070000004a020801"},
+    {"name":"revoked-none","callbackId":7,"count":0,"packet":"a0070000004a020800"}
   ]
 }

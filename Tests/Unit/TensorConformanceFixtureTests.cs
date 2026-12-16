@@ -15,7 +15,7 @@ namespace Esiur.Tests.Unit;
 // to the same value.
 public partial class TensorConformanceFixtureTests
 {
-    static readonly JsonElement Fixture = ReadFixture();
+    internal static readonly JsonElement Fixture = ReadFixture();
 
     static JsonElement ReadFixture()
     {
@@ -78,6 +78,7 @@ public partial class TensorConformanceFixtureTests
                      "float8Narrowing", "wellKnown", "quantized", "quantizedAccepts", "quantizedRejects",
                      "quantizedFields",
                      "raggedDescriptors", "ragged", "raggedRejects", "raggedAccepts", "raggedJson", "raggedCasting",
+                     "tokenDerivations", "tokenIdRejects", "tokenHandshakes", "tokenRequests", "tokenReplies",
                  })
             Assert.NotEmpty(Fixture.GetProperty(section).EnumerateArray());
     }

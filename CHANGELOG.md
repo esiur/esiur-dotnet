@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Streams work through a relay** (docs/call-deadline.md, "Streams through a relay"). A call of a
+  stream function of a relayed resource was never answered: the caller waited for ever, or until its
+  deadline. The relay now passes the items, the end and an error of the next node on as they come,
+  and `PullStream`, `HaltExecution`, `ResumeExecution` and `TerminateExecution` to it.
+- **The shared conformance fixture has session token vectors**, read by
+  `TensorConformanceFixtureTests` and `SessionTokenIntegrationTests` in place of hand-copied ones.
+
 - **A client finds a connection that died without closing** (docs/connection-state.md). The
   keep-alive timer was created and never started, so a client whose node was suspended, or whose
   network went away, stayed `Connected` for ever and `AutoReconnect` did nothing. A client now sends

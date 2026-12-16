@@ -168,6 +168,23 @@ nothing on, when less than 1 is left. An error from upstream passes down as it i
 `DeadlineExceeded` reaches the original caller from whichever peer saw it first, and the number in
 its message can be smaller than the one the caller sent.
 
+### Streams through a relay
+
+A relay passes a stream on and holds nothing of it. It calls the next node first, and sends its own
+`Stream` reply when that node's arrives, so an error before the stream begins is the answer of the
+call. Then each `Chunk`, the final `Completed` and an error go down as they come, the error with its
+type, code and message.
+
+What the caller asks of the execution is asked of the next node, and that node's answer is the
+answer: `PullStream` (so an item is made only when the caller pulls it), `HaltExecution` and
+`ResumeExecution`. A refusal there, a stream that is not pausable for instance, does not end the
+stream at the relay. `TerminateExecution` is answered by the relay at once and sent on.
+
+The relay also sends `TerminateExecution` on when the stream ends at the relay alone: at its
+deadline, when the caller's connection closes, or when an item does not fit the caller's limits. A
+cancel before the stream has begun is passed on like that of any call. The argument leases of the
+call end with the stream. Progress and warnings are not passed on, as for any relayed call.
+
 A function that itself calls another resource does not pass its deadline on by itself. .NET and
 TypeScript give the time left in the invocation context; in Go it is in `ctx`; Python gives it in `esiur.net.current_call()`.
 

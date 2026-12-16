@@ -31,6 +31,12 @@ namespace Esiur.Core
         /// <summary>The call the execution serves, which is answered once.</summary>
         internal EpConnection.ServedCall Call { get; set; }
 
+        /// <summary>
+        /// At a relay, the stream at the next node that this execution passes on; it has no source
+        /// of its own then.
+        /// </summary>
+        internal AsyncStreamReply Upstream { get; set; }
+
         internal volatile bool Ended;
 
         /// <summary>
@@ -363,6 +369,8 @@ namespace Esiur.Core
                 Esiur.Misc.Global.Log(ex);
             }
 
+            TerminateUpstream();
+
             if (afterMove)
                 await _moveLock.WaitAsync();
 
@@ -377,6 +385,20 @@ namespace Esiur.Core
             {
                 if (afterMove)
                     _moveLock.Release();
+            }
+        }
+
+        /// <summary>Tells the next node, whose answer is not waited for; nothing once its stream has ended.</summary>
+        internal void TerminateUpstream()
+        {
+            try
+            {
+                Upstream?.Terminate();
+            }
+            catch (Exception ex)
+            {
+                // Its connection cannot send: the node ends the stream with the connection.
+                Esiur.Misc.Global.Log(ex);
             }
         }
 

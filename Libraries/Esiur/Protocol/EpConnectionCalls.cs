@@ -70,6 +70,12 @@ public sealed class EpCallOptions
     /// <summary>The connection whose <c>MaximumLeases</c> forwarding leases count against.</summary>
     internal EpConnection? CountAgainst { get; set; }
 
+    /// <summary>
+    /// Given the reply of a stream before its request is sent: a relay takes every item of it, and
+    /// none may arrive first.
+    /// </summary>
+    internal Action<AsyncStreamReply>? StreamCreated { get; set; }
+
     internal EpCallOptions Clone() => (EpCallOptions)MemberwiseClone();
 }
 

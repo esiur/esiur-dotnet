@@ -891,6 +891,37 @@ public class SessionTokenIntegrationTests
         Assert.True(connection.IsConnected);
     }
 
+    public static IEnumerable<object[]> FixtureRequests() => TensorConformanceFixtureTests.Names("tokenRequests");
+
+    /// <summary>The requests of the shared fixture, as bytes: which of them any node refuses.</summary>
+    [Theory]
+    [MemberData(nameof(FixtureRequests))]
+    public async Task ARequestOfTheFixture_IsRefusedWhenItSaysSo(string name)
+    {
+        await using var node = await StartAsync();
+        var entry = TensorConformanceFixtureTests.Fixture.GetProperty("tokenRequests").EnumerateArray()
+            .Single(x => x.GetProperty("name").GetString() == name);
+        var arguments = Convert.FromHexString(entry.GetProperty("packet").GetString()!)[5..];
+
+        var answer = await Task.Run(async () =>
+        {
+            try
+            {
+                await node.Password.SendComposedRequest(EpPacketRequest.Token, arguments).Reply;
+                return null;
+            }
+            catch (AsyncException ex)
+            {
+                return ex.Code.ToString();
+            }
+        }).WaitAsync(Timeout);
+
+        // A password session: there is a token to issue, and none to renew or revoke.
+        var accepted = entry.GetProperty("arguments").EnumerateArray().FirstOrDefault() is { ValueKind: System.Text.Json.JsonValueKind.Number } action
+            && action.GetInt32() == 0 ? null : nameof(ExceptionCode.UserOrTokenNotFound);
+        Assert.Equal(entry.GetProperty("error").GetString() ?? accepted, answer);
+    }
+
     [Fact]
     public async Task Token_IsRateControlledApartFromCalls()
     {

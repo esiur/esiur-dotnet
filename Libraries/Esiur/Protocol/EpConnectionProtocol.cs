@@ -476,7 +476,12 @@ partial class EpConnection
             () => SendRequest(EpPacketRequest.ResumeExecution, id));
 
         if (args.Length == 1 && args[0] is CallRequestValue call)
-            return SendCall(action, call, StreamReply);
+            return SendCall(action, call, id =>
+            {
+                var stream = StreamReply(id);
+                call.Options.StreamCreated?.Invoke(stream);
+                return stream;
+            });
 
         var callbackId = NextCallbackId();
         var reply = StreamReply(callbackId);
@@ -2751,6 +2756,7 @@ partial class EpConnection
                                     CountAgainst = this,
                                     Deadline = timeLeft,
                                     CancellationToken = RelayCancel(deadline),
+                                    StreamCreated = stream => RelayStream(ft, callback, remote, stream, served),
                                 });
                             }
                             catch (Exception ex)
@@ -2760,7 +2766,11 @@ partial class EpConnection
                                 return;
                             }
 
-                            if (rt != null)
+                            if (rt is AsyncStreamReply)
+                            {
+                                // RelayStream answers the call.
+                            }
+                            else if (rt != null)
                             {
                                 rt.Then(res => SendCallResult(ft, callback, res, served))
                                   .Error(ex => SendCallFailure(callback, ex, served));
@@ -2804,6 +2814,122 @@ partial class EpConnection
                 cancel.Cancel();
         });
         return cancel.Token;
+    }
+
+    /// <summary>
+    /// Passes a stream of the next node on (docs/call-deadline.md, "Streams through a relay"): its
+    /// <c>Stream</c> reply, its items and its end as they come, and an error as it is. What the
+    /// client asks of the execution, <c>PullStream</c>, <c>HaltExecution</c>,
+    /// <c>ResumeExecution</c> and <c>TerminateExecution</c>, is asked of the next node. Nothing is
+    /// held here. Called before the call is sent on.
+    /// </summary>
+    void RelayStream(FunctionDef ft, uint callback, EpResource remote, AsyncStreamReply upstream, ServedCall served)
+    {
+        const int failed = 2, begun = 1, waiting = 0;
+        var state = waiting;
+
+        var context = new InvocationContext(this, callback) { Call = served, Upstream = upstream };
+        context.BindOperation(remote, ft);
+        context.BindDeadline(served.Deadline);
+
+        bool Begin()
+        {
+            if (Interlocked.CompareExchange(ref state, begun, waiting) != waiting)
+                return false;
+
+            // Never after the answer of its deadline or of a cancel, nor for a client that has gone.
+            var open = false;
+            served.Deadline.SendPart(() =>
+            {
+                open = !served.IsAnswered && Answers(served);
+                if (open)
+                    context.InitializeStream(ft.StreamMode, ft.Pausable);
+            });
+
+            if (!open)
+            {
+                context.TerminateUpstream();
+                served.End();
+                return false;
+            }
+
+            // The argument leases of a streamed call end with the stream.
+            context.WhenEnded(served.End);
+            RegisterInvocation(callback, context, served.Deadline);
+            served.Deadline.SendPart(() => StartStream(callback, context));
+
+            // What ended it meanwhile, on another thread, did not find it registered.
+            if (upstream.GetStreamException() is { } error)
+                FailInvocation(callback, context, error);
+            else if (!Answers(served) && TakeInvocation(callback, context, out _))
+                _ = TerminateQuietly(context);
+
+            return true;
+        }
+
+        upstream.StartedByPeer = () => Begin();
+
+        upstream.CompletedByPeer = () =>
+        {
+            if (Volatile.Read(ref state) == begun || Begin())
+                CompleteInvocation(callback, context);
+        };
+
+        upstream.Chunk(value =>
+        {
+            if (Volatile.Read(ref state) != begun || context.Ended)
+                return;
+
+            try
+            {
+                context.Chunk(value);
+            }
+            catch (Exception ex)
+            {
+                // An item the client cannot be sent ends the stream, at the next node too.
+                FailInvocation(callback, context, ex);
+            }
+        });
+
+        upstream.Error(ex =>
+        {
+            if (Interlocked.CompareExchange(ref state, failed, waiting) == waiting)
+                SendCallFailure(callback, ex, served);
+            else
+                FailInvocation(callback, context, ex);
+        });
+    }
+
+    /// <summary>
+    /// Sends a request about a relayed stream on to the next node, and its answer back as it is. A
+    /// refusal there is an answer to the request and does not end the stream.
+    /// </summary>
+    async void RelayStreamRequest(uint callback, TimeSpan delay, Func<AsyncReply> request)
+    {
+        void Refuse(Exception exception)
+        {
+            if (Leases.Unwrap(exception) is AsyncException upstream)
+            {
+                SendError(upstream.Type, callback, (ushort)upstream.Code, upstream.Message);
+                return;
+            }
+
+            var (code, message) = SummerizeException(exception);
+            SendError(ErrorType.Exception, callback, code, message);
+        }
+
+        try
+        {
+            // Without a delay the requests of the client go on in their order.
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay).ConfigureAwait(false);
+
+            request().Then(_ => SendReply(EpPacketReply.Completed, callback)).Error(Refuse);
+        }
+        catch (Exception ex)
+        {
+            Refuse(ex);
+        }
     }
 
     void InvokeDynamicFunction(
@@ -3563,6 +3689,13 @@ partial class EpConnection
         if (!answers || exception is StreamItemRefusedException)
             return;
 
+        // A relay passes the error of the next node on as it is.
+        if (context.Upstream != null && Leases.Unwrap(exception) is AsyncException upstream)
+        {
+            SendError(upstream.Type, callback, (ushort)upstream.Code, upstream.Message);
+            return;
+        }
+
         var (code, message, _) = SummarizeFunctionError(exception);
         SendError(ErrorType.Exception, callback, code, message);
     }
@@ -3621,6 +3754,12 @@ partial class EpConnection
                 out var managerDelay,
                 supportsDelay: true))
             return;
+
+        if (context.Upstream is { } upstream)
+        {
+            RelayStreamRequest(callback, managerDelay, upstream.Pull);
+            return;
+        }
 
         Task.Run(async () =>
         {
@@ -3772,6 +3911,12 @@ partial class EpConnection
                 out _))
             return;
 
+        if (context.Upstream is { } upstream)
+        {
+            RelayStreamRequest(callback, TimeSpan.Zero, upstream.SendHalt);
+            return;
+        }
+
         if (!context.Halt())
         {
             SendError(ErrorType.Management, callback, (ushort)ExceptionCode.NotAllowed,
@@ -3803,6 +3948,12 @@ partial class EpConnection
                 ExceptionCode.NotAllowed,
                 out _))
             return;
+
+        if (context.Upstream is { } upstream)
+        {
+            RelayStreamRequest(callback, TimeSpan.Zero, upstream.SendResume);
+            return;
+        }
 
         if (!context.Resume())
         {

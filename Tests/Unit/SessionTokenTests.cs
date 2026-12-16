@@ -1,43 +1,37 @@
 using System.Reflection;
-using Esiur.Data;
-using Esiur.Resource;
+using System.Text.Json;
 using Esiur.Security.Authority;
 using Esiur.Security.Authority.Providers;
 
 namespace Esiur.Tests.Unit;
 
 /// <summary>
-/// The fixed functions of session tokens (docs/session-token.md, "Conformance vectors"): the id
-/// text, the secret, the verifier, a whole <c>token-sha3-v1</c> handshake with fixed nonces, and
-/// the bytes of one <c>Token</c> Issue. The expected values were computed apart from this library
-/// (Python's hashlib) and are what esiur-ts must produce too.
+/// Session tokens without a connection (docs/session-token.md): what is no id, secret or key, and
+/// every handshake that fails. The values that go right are in the shared fixture, and
+/// <see cref="TensorConformanceFixtureTests"/> checks them.
 /// </summary>
 public class SessionTokenTests
 {
-    // ---- the vectors ----------------------------------------------------------------------
+    // ---- the vectors, the first of the fixture --------------------------------------------
 
-    internal static readonly byte[] VectorSessionKey = Enumerable.Range(0, 64).Select(x => (byte)x).ToArray();
-    internal static readonly byte[] VectorIdBytes = Convert.FromHexString("fbffbf00112233445566778899aabbcc");
-    internal const string VectorIdText = "-_-_ABEiM0RVZneImaq7zA";
-    internal const string VectorSecret = "973db98266eaf86831a7940d5ab4d88698a922bd54fc288e1929e70fc1ab77e6";
-    internal const string VectorVerifier = "c76f38ba14598e10038d709748e9a8b69c8aa6edd1dfd2fb3df6e161102fb4e2";
+    static readonly JsonElement Vector = TensorConformanceFixtureTests.Fixture.GetProperty("tokenHandshakes")[0];
+    static readonly JsonElement Derived = TensorConformanceFixtureTests.Fixture.GetProperty("tokenDerivations")[0];
 
-    static readonly byte[] InitiatorNonce = Enumerable.Range(0x20, 20).Select(x => (byte)x).ToArray();
-    static readonly byte[] ResponderNonce = Enumerable.Range(0x40, 20).Select(x => (byte)x).ToArray();
-    const string ResponderChallenge = "d6be480d953384c4723110fb4bf4530a4874ac5317d4faae0b8c095cb3c76e3f";
-    const string InitiatorChallenge = "adf63453417c7bc1c68d94bf451c7b9a44d7ba412a9cc30a00663eba075df3ae";
-    const string HandshakeSessionKey = "ae0ff60a6a92a14a71188b86ad05eae59d230ddada9557a1ae82994f3cc30a1e"
-                                     + "2f4cbf8093896e3dfa078657dfb2ad272b90b2841a1176ceacd05ca3b708fa79";
+    static byte[] BytesOf(JsonElement entry, string property) => Convert.FromHexString(entry.GetProperty(property).GetString()!);
+
+    static readonly byte[] VectorSessionKey = BytesOf(Derived, "sessionKey");
+    static readonly byte[] VectorIdBytes = BytesOf(Derived, "idBytes");
+    static readonly string VectorIdText = Vector.GetProperty("id").GetString()!;
+    static readonly string VectorSecret = Vector.GetProperty("secret").GetString()!;
+    static readonly string VectorVerifier = Vector.GetProperty("verifier").GetString()!;
+    static readonly byte[] InitiatorNonce = BytesOf(Vector, "initiatorNonce");
+    static readonly byte[] ResponderNonce = BytesOf(Vector, "responderNonce");
 
     static string Hex(byte[] value) => Convert.ToHexString(value).ToLowerInvariant();
 
     [Fact]
-    public void TheIdIsWrittenAs22CharactersOfBase64UrlWithoutPadding()
+    public void ANewIdIsWrittenAs22CharactersOfBase64UrlWithoutPadding()
     {
-        Assert.Equal(VectorIdText, SessionTokenDerivation.EncodeId(VectorIdBytes));
-        Assert.True(SessionTokenDerivation.TryDecodeId(VectorIdText, out var decoded));
-        Assert.Equal(VectorIdBytes, decoded);
-
         var id = SessionTokenDerivation.NewIdBytes();
         Assert.Equal(16, id.Length);
         var text = SessionTokenDerivation.EncodeId(id);
@@ -45,28 +39,13 @@ public class SessionTokenTests
         Assert.Matches("^[A-Za-z0-9_-]{22}$", text);
     }
 
-    [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    [InlineData("-_-_ABEiM0RVZneImaq7z")]        // 21
-    [InlineData("-_-_ABEiM0RVZneImaq7zA=")]      // 23
-    [InlineData("-_-_ABEiM0RVZneImaq7zA==")]     // padded
-    [InlineData("+/+/ABEiM0RVZneImaq7zA")]       // base64, not base64url
-    [InlineData("-_-_ABEiM0RVZneImaq7zB")]       // bits beyond the 16 bytes
-    [InlineData("-_-_ABEiM0RVZneImaq7z.")]
-    public void OnlyTheCanonicalTextOfAnIdIsRead(string? text)
-        => Assert.False(SessionTokenDerivation.TryDecodeId(text, out _));
+    [Fact]
+    public void NoTextIsNoId() => Assert.False(SessionTokenDerivation.TryDecodeId(null, out _));
 
     [Fact]
-    public void TheSecretAndTheVerifierMatchTheVectors()
-    {
-        var secret = SessionTokenDerivation.DeriveSecret(VectorSessionKey, VectorIdBytes);
-        Assert.Equal(VectorSecret, Hex(secret));
-        Assert.Equal(VectorVerifier, Hex(SessionTokenDerivation.DeriveVerifier(secret)));
-
-        // The label keeps the secret apart from a plain hash of the same input.
-        Assert.NotEqual(VectorSecret, Hex(PasswordAuthenticationHandler.ComputeSha3(VectorSessionKey.Concat(VectorIdBytes).ToArray())));
-    }
+    public void TheLabelKeepsTheSecretApartFromAPlainHashOfTheSameInput()
+        => Assert.NotEqual(Hex(SessionTokenDerivation.DeriveSecret(VectorSessionKey, VectorIdBytes)),
+            Hex(PasswordAuthenticationHandler.ComputeSha3(VectorSessionKey.Concat(VectorIdBytes).ToArray())));
 
     [Fact]
     public void TheDerivationsRefuseWhatIsNotAKeyAnIdOrASecret()
@@ -85,7 +64,7 @@ public class SessionTokenTests
 
     static object[] DataOf(AuthenticationResult result) => ((List<object>)result.AuthenticationData).ToArray();
 
-    internal static SessionTokenRecord VectorRecord(DateTime now) => new()
+    static SessionTokenRecord VectorRecord(DateTime now) => new()
     {
         Id = VectorIdText,
         Verifier = Convert.FromHexString(VectorVerifier),
@@ -97,7 +76,7 @@ public class SessionTokenTests
     };
 
     static (IAuthenticationHandler Initiator, IAuthenticationHandler Responder) VectorPair(
-        SessionTokenAuthenticationProvider node, SessionToken token, string? identity = VectorIdText)
+        SessionTokenAuthenticationProvider node, SessionToken token)
     {
         var client = new SessionTokenCredentialProvider(token);
         var initiator = client.CreateAuthenticationHandler(new AuthenticationContext
@@ -106,7 +85,7 @@ public class SessionTokenTests
             Mode = AuthenticationMode.InitializerIdentity,
             Domain = "test",
             HostName = "localhost",
-            InitiatorIdentity = identity,
+            InitiatorIdentity = VectorIdText,
         });
         var responder = node.CreateAuthenticationHandler(new AuthenticationContext
         {
@@ -118,51 +97,6 @@ public class SessionTokenTests
         SetNonce(initiator, InitiatorNonce);
         SetNonce(responder, ResponderNonce);
         return (initiator, responder);
-    }
-
-    [Fact]
-    public async Task AHandshakeWithFixedNonces_MatchesTheVectorItemForItem()
-    {
-        var store = new InMemorySessionTokenStore();
-        await store.Add(VectorRecord(DateTime.UtcNow));
-        var node = new SessionTokenAuthenticationProvider(store);
-        var token = new SessionToken(VectorIdText, Convert.FromHexString(VectorSecret), DateTime.UtcNow.AddHours(1));
-
-        var (initiator, responder) = VectorPair(node, token);
-        Assert.Equal("token-sha3-v1", initiator.Protocol);
-        Assert.Equal("token-sha3-v1", responder.Protocol);
-
-        // Initiator: [nonce, id].
-        var first = initiator.Process(null);
-        Assert.Equal(AuthenticationRuling.InProgress, first.Ruling);
-        var firstData = DataOf(first);
-        Assert.Equal(2, firstData.Length);
-        Assert.Equal(Hex(InitiatorNonce), Hex((byte[])firstData[0]));
-        Assert.Equal(VectorIdText, firstData[1]);
-
-        // Responder: [nonce, empty salt, SHA3(responderNonce ‖ verifier ‖ initiatorNonce)].
-        var second = responder.Process(firstData);
-        Assert.Equal(AuthenticationRuling.InProgress, second.Ruling);
-        var secondData = DataOf(second);
-        Assert.Equal(3, secondData.Length);
-        Assert.Equal(Hex(ResponderNonce), Hex((byte[])secondData[0]));
-        Assert.Empty((byte[])secondData[1]);
-        Assert.Equal(ResponderChallenge, Hex((byte[])secondData[2]));
-
-        // Initiator: [SHA3(initiatorNonce ‖ verifier ‖ responderNonce)] and the session key.
-        var third = initiator.Process(secondData);
-        Assert.Equal(AuthenticationRuling.Succeeded, third.Ruling);
-        var thirdData = DataOf(third);
-        Assert.Single(thirdData);
-        Assert.Equal(InitiatorChallenge, Hex((byte[])thirdData[0]));
-        Assert.Equal(HandshakeSessionKey, Hex(third.SessionKey));
-        Assert.Equal(VectorIdText, third.LocalIdentity);
-
-        // Responder: the same key; the remote identity is the id until Login maps it.
-        var fourth = responder.Process(thirdData);
-        Assert.Equal(AuthenticationRuling.Succeeded, fourth.Ruling);
-        Assert.Equal(HandshakeSessionKey, Hex(fourth.SessionKey));
-        Assert.Equal(VectorIdText, fourth.RemoteIdentity);
     }
 
     public static IEnumerable<object[]> UnusableTokens()
@@ -291,33 +225,4 @@ public class SessionTokenTests
         Assert.DoesNotContain(VectorSecret[..8], token.ToString(), StringComparison.OrdinalIgnoreCase);
         Assert.Contains(VectorIdText, token.ToString());
     }
-
-    // ---- the request ----------------------------------------------------------------------
-
-    internal static readonly DateTime VectorExpiry = new DateTime(2026, 12, 14, 20, 0, 0, DateTimeKind.Utc);
-
-    [Fact]
-    public void AnIssueAndItsReply_HaveTheseBytes()
-    {
-        var warehouse = new Warehouse();
-
-        // Request 0xD with a value (0x60 | 0x0D), callback 7: [0, 28800, "Chrome on Windows"].
-        var request = Codec.ComposePacket(0x60 | 0x0D, 7,
-            new object[] { (byte)0, (uint)28800, "Chrome on Windows" }, warehouse, null);
-
-        // Reply Completed with a value (0xA0 | 0x00), callback 7: [Id, Expiry].
-        var reply = Codec.ComposePacket(0xA0 | 0x00, 7,
-            new object[] { VectorIdText, VectorExpiry }, warehouse, null);
-
-        // Reply to a Revoke: [Count].
-        var revoke = Codec.ComposePacket(0xA0 | 0x00, 7, new object[] { (uint)1 }, warehouse, null);
-
-        Assert.Equal(IssueRequestBytes, Hex(request));
-        Assert.Equal(IssueReplyBytes, Hex(reply));
-        Assert.Equal(RevokeReplyBytes, Hex(revoke));
-    }
-
-    internal const string IssueRequestBytes = "6d070000004a18080010807049114368726f6d65206f6e2057696e646f7773";
-    internal const string IssueReplyBytes = "a0070000004a2149162d5f2d5f414245694d3052565a6e65496d6171377a41230060a7d51c5adf08";
-    internal const string RevokeReplyBytes = "a0070000004a020801";
 }

@@ -78,6 +78,16 @@ public class AsyncStreamReply : AsyncReply
         }
     }
 
+    /// <summary>
+    /// Called when the peer says the stream has started, and when it says the stream has ended:
+    /// not when it fails, nor when it is terminated here. A relay sets them before the call is
+    /// sent (docs/call-deadline.md, "Streams through a relay").
+    /// </summary>
+    internal Action StartedByPeer { get; set; }
+
+    /// <inheritdoc cref="StartedByPeer"/>
+    internal Action CompletedByPeer { get; set; }
+
     internal AsyncStreamReply(
         StreamMode streamMode,
         Func<AsyncReply> pull,
@@ -163,6 +173,15 @@ public class AsyncStreamReply : AsyncReply
         return reply;
     }
 
+    /// <summary>
+    /// Sends <c>HaltExecution</c> for a relay, which passes the answer on: a refusal is not the end
+    /// of the stream, as it is for the caller of <see cref="Halt"/>.
+    /// </summary>
+    internal AsyncReply SendHalt() => _halt();
+
+    /// <summary>As <see cref="SendHalt"/>, <c>ResumeExecution</c>.</summary>
+    internal AsyncReply SendResume() => _resume();
+
     internal void TriggerStreamStarted()
     {
         lock (_streamLock)
@@ -175,6 +194,7 @@ public class AsyncStreamReply : AsyncReply
         }
 
         OnStreamStarted();
+        StartedByPeer?.Invoke();
     }
 
     internal void TriggerStreamCompleted()
@@ -189,6 +209,7 @@ public class AsyncStreamReply : AsyncReply
         }
 
         OnStreamCompleted();
+        CompletedByPeer?.Invoke();
     }
 
     internal void TriggerStreamError(AsyncException exception)
