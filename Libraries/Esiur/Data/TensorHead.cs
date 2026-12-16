@@ -90,7 +90,7 @@ public sealed class TensorHead
     {
     }
 
-    internal TensorHead(TruIdentifier elementType, int[] shape, RaggedHead? ragged)
+    internal TensorHead(TruIdentifier elementType, int[] shape, RaggedHead? ragged, bool allowEmpty = false)
     {
         if (!Tensor.IsElementType(elementType))
             throw new ArgumentException($"{elementType} is not a tensor element type.", nameof(elementType));
@@ -112,7 +112,7 @@ public sealed class TensorHead
         // The byte length has to be a number too.
         _ = checked(length * Tensor.GetElementSize(elementType));
 
-        if (length == 0)
+        if (length == 0 && !allowEmpty)
             throw new ArgumentException("A tensor without elements has no head.", nameof(shape));
 
         if (ragged != null && ragged.Descriptor.ElementType != elementType)
@@ -127,6 +127,14 @@ public sealed class TensorHead
     /// <summary>The head of a tensor.</summary>
     public static TensorHead Of(Tensor tensor)
         => new TensorHead(tensor.ElementType, tensor.ShapeArray);
+
+    /// <summary>
+    /// The element type and the shape of a tensor this side has, which may have no elements: what a
+    /// handle that holds no lease describes itself with (<see cref="Protocol.TensorLease.IsLocal"/>).
+    /// It is never sent: a tensor without elements travels inline.
+    /// </summary>
+    internal static TensorHead OfLocal(Tensor tensor)
+        => new TensorHead(tensor.ElementType, tensor.ShapeArray, null, allowEmpty: true);
 
     /// <summary>
     /// The head of a ragged value: the head of its values tensor with its offsets. A value without

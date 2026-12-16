@@ -26,6 +26,10 @@ one of 4.0.0. "Migration notes" at the end of this section says what an applicat
   its caller with the error.
 - **A value whose type the peer does not know fails its call.** When a type definition could not be
   fetched for a value or an item of a list, the error was dropped and the call was never answered.
+- **An empty file is a file** (docs/file-transfer.md). A `TensorLease<T>` parameter refused a tensor of
+  no elements ("A tensor without elements has no head"), so an empty file could not be uploaded, and
+  an empty `TensorSource` in a field of a returned record arrived as null, with an
+  `InvalidCastException` in the node's log. Both arrive as an empty tensor now. No wire change.
 - **Streams work through a relay** (docs/call-deadline.md, "Streams through a relay"). A call of a
   stream function of a relayed resource was never answered: the caller waited for ever, or until its
   deadline. The relay now passes the items, the end and an error of the next node on as they come,

@@ -363,7 +363,10 @@ differently where the wire is not involved; where it is, "Facts for the other li
    that took a source is not sent. `Dispose` closes a source no message took over and is a no-op
    after: a `using` around a source passed to a call is safe.
 4. **A source of length 0 is sent inline** as an empty `UInt8` tensor, because a head of no
-   elements is not valid. Its file is closed at once.
+   elements is not valid. Its file is closed at once. It arrives as any file does: a
+   `TensorLease<byte>` parameter gets a handle that holds no lease, with the shape `[0]`, which
+   loads, copies and streams 0 bytes, and a field of a returned record or an element of a returned
+   tuple is the empty tensor.
 5. **A source above 2^31 - 1 bytes is refused when it is made**, before it is offered, with
    `ArgumentOutOfRangeException`.
 6. **Accounting.** A source counts 0 bytes against `MaximumLeasedBytes` and

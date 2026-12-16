@@ -192,7 +192,7 @@ public abstract class TensorLease : IDisposable
     /// </summary>
     internal static TensorLease Local(Tensor tensor, ConnectionLeases owner)
     {
-        var record = new HeldLease(0, TensorHead.Of(tensor), LeaseKind.Argument, new LeaseSession(), owner)
+        var record = new HeldLease(0, TensorHead.OfLocal(tensor), LeaseKind.Argument, new LeaseSession(), owner)
         {
             State = HeldLeaseState.Local,
             Loaded = tensor,

@@ -1074,7 +1074,7 @@ partial class EpConnection
         if (value is LeasedComposite composite)
         {
             var members = composite.Values.ToArray();
-            return MemberPositions(value, members, replaced => composite.With(replaced), keepComposite: true);
+            return MemberPositions(value, members, replaced => composite.With(replaced));
         }
 
         if (value is IRecord record)
@@ -1111,7 +1111,7 @@ partial class EpConnection
                 return LeasePositions.None(value);
             }
 
-            return MemberPositions(value, fields, replaced => new LeasedRecord(typeDef, replaced), keepComposite: false);
+            return MemberPositions(value, fields, replaced => new LeasedRecord(typeDef, replaced));
         }
 
         var type = value.GetType();
@@ -1138,19 +1138,18 @@ partial class EpConnection
                 return LeasePositions.None(value);
             }
 
-            return MemberPositions(value, elements, replaced => new LeasedTuple(types, replaced), keepComposite: false);
+            return MemberPositions(value, elements, replaced => new LeasedTuple(types, replaced));
         }
 
         return LeasePositions.None(value);
     }
 
     /// <summary>
-    /// The slots among the members of a record or a tuple. Rebuilt with a lease among them, it is
-    /// a <see cref="LeasedComposite"/>; without one, the record or tuple itself, copied when a
-    /// member changed.
+    /// The slots among the members of a record or a tuple. Rebuilt, it is a
+    /// <see cref="LeasedComposite"/> when a member changed, with a lease among them or not; the
+    /// record or tuple itself when none did.
     /// </summary>
-    static LeasePositions MemberPositions(object value, object?[] members, Func<object?[], LeasedComposite> make,
-        bool keepComposite)
+    static LeasePositions MemberPositions(object value, object?[] members, Func<object?[], LeasedComposite> make)
     {
         var slots = members.Select(member => IsLeasable(member) ? new LeaseSlot(member!) : null).ToArray();
         var present = slots.Where(slot => slot != null).Cast<LeaseSlot>().ToArray();
@@ -1172,12 +1171,10 @@ partial class EpConnection
             if (!changed)
                 return value;
 
-            var leased = make(replaced);
-
-            if (keepComposite || replaced.Any(member => member is LeaseRef))
-                return leased;
-
-            return leased.Materialize(lease => lease);
+            // Never the record itself with the members put back into it: a property declared as a
+            // source or a handle cannot hold the tensor that is sent for it, an empty source's
+            // among them. What is sent needs the members and their type, which this has.
+            return make(replaced);
         });
     }
 
