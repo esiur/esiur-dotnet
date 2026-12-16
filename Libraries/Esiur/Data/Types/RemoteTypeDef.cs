@@ -36,6 +36,13 @@ public class RemoteTypeDef:TypeDef
     /// </summary>
     public bool Removed { get; internal set; }
 
+    /// <summary>
+    /// True when the definition came from a peer that dialled this node. The <see cref="Domain"/> is
+    /// then the name that peer used for this node: it does not say whose definition this is, and
+    /// definitions of several peers may have the same one.
+    /// </summary>
+    internal bool FromCaller { get; set; }
+
     internal TypeDefLayout CaptureLayout() => TypeDefLayout.Of(this);
 
     public uint _localTypeDefId;
@@ -62,7 +69,7 @@ public class RemoteTypeDef:TypeDef
         // A parent this warehouse never received has no id here; sending none is better than
         // sending one that names another type.
         var parent = warehouse.GetRemoteTypeDefById(domain, _parentTypeId.Value);
-        return parent == null || parent.LocalTypeDefId == 0 ? null : parent.LocalTypeDefId;
+        return parent == null || parent.LocalTypeDefId == 0 || parent.FromCaller != FromCaller ? null : parent.LocalTypeDefId;
     }
 
     public static AsyncReply<RemoteTypeDef> Parse(RemoteTypeDef od, string domain, byte[] data, EpConnection connection, ulong[] requestSequence)
@@ -213,7 +220,7 @@ public class RemoteTypeDef:TypeDef
         }
 
         // register in warehouse
-        // @TOOD check who is the initiator
+        od.FromCaller = connection.PeerDialled;
         connection.Instance?.Warehouse?.TryRegisterRemoteTypeDef(connection.RemoteDomain, od);
 
         return od;
@@ -354,6 +361,7 @@ public class RemoteTypeDef:TypeDef
 
     private static void CompleteRegistration(RemoteTypeDef definition, EpConnection connection)
     {
+        definition.FromCaller = connection.PeerDialled;
         definition._proxyType = connection.Instance?.Warehouse?.TryGetProxyType(
             definition.Kind, definition.Domain, definition.Name);
 

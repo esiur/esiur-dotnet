@@ -73,6 +73,15 @@ public partial class DynamicRecordModel
     [Export] public string DescribeAll(DynamicPart[] values) => string.Join(";", values.Select(Show));
     [Export] public string DescribeAny(object value) => value is IRecord record ? Show(record) : $"not a record: {value}";
 
+    /// <summary>The type and the fields of a record, whatever it is.</summary>
+    [Export] public string Name(object value) => value switch
+    {
+        Record record => $"{record.TypeDef.Name}:{string.Join(",", record.Select(field => $"{field.Key}={field.Value}"))}",
+        _ => $"{value.GetType().FullName}:{string.Join(",", value.GetType().GetProperties().Select(field => $"{field.Name}={field.GetValue(value)}"))}",
+    };
+
+    [Export] public object Echo(object value) => value;
+
     [Export]
     public async IAsyncEnumerable<DynamicPart> Sequence(int count)
     {
@@ -119,12 +128,12 @@ public class DynamicRecordIntegrationTests
         return Task.CompletedTask;
     }
 
-    static async Task<(IntegrationCluster Cluster, DynamicRecordModel Model, EpResource Remote)> Origin()
+    static async Task<(IntegrationCluster Cluster, DynamicRecordModel Model, EpResource Remote)> Origin(bool anonymous = false)
     {
         DynamicRecordModel model = null!;
         var cluster = await IntegrationCluster.StartAsync(async warehouse =>
             model = await warehouse.Put("sys/model", new DynamicRecordModel()),
-            populateClient: Fill).WaitAsync(Timeout);
+            anonymous: anonymous, populateClient: Fill).WaitAsync(Timeout);
         var remote = (EpResource)await Task.Run(async () => await cluster.Connection.Get("sys/model")).WaitAsync(Timeout);
         return (cluster, model, remote);
     }
@@ -145,9 +154,11 @@ public class DynamicRecordIntegrationTests
         }
     }
 
-    static async Task<Relay> StartRelay()
+    static async Task<Relay> StartRelay(bool sharedDomain = false)
     {
-        var (cluster, model, _) = await Origin();
+        // A client with no domain of its own gives the host name it dialled, as the relay does to
+        // an origin that is anonymous: both are then `localhost` to the relay.
+        var (cluster, model, _) = await Origin(sharedDomain);
         var relay = new Relay { Cluster = cluster, Model = model };
 
         try
@@ -173,7 +184,9 @@ public class DynamicRecordIntegrationTests
                 }
             }
 
-            relay.Downstream = await Task.Run(async () => await new Warehouse().Get<EpConnection>(
+            var client = new Warehouse();
+            await Fill(client);
+            relay.Downstream = await Task.Run(async () => await client.Get<EpConnection>(
                 $"ep://localhost:{relay.Server.Port}", new EpConnectionContext
                 {
                     AuthenticationMode = AuthenticationMode.None,
@@ -274,10 +287,12 @@ public class DynamicRecordIntegrationTests
         Assert.Equal(Parts, await Call(remote, "DescribeAll", new object[] { records.ToArray() }));
     }
 
-    [Fact]
-    public async Task ARelay_ServesRecordsItHasNoClassFor_InProperties()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARelay_ServesRecordsItHasNoClassFor_InProperties(bool sharedDomain)
     {
-        await using var relay = await StartRelay();
+        await using var relay = await StartRelay(sharedDomain);
         Assert.Equal(Tree(1), Show(Property(relay.Remote, "Part")));
         Assert.Equal(Parts, ShowAll(Property(relay.Remote, "Parts")));
         Assert.Equal("Note(any)", Show(Property(relay.Remote, "Any")));
@@ -286,20 +301,24 @@ public class DynamicRecordIntegrationTests
         await WaitUntil(() => Show(Property(relay.Remote, "Part")) == Tree(30), "the new value");
     }
 
-    [Fact]
-    public async Task ARelay_PassesRecordsOn_AsArgumentsAndResults()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARelay_PassesRecordsOn_AsArgumentsAndResults(bool sharedDomain)
     {
-        await using var relay = await StartRelay();
+        await using var relay = await StartRelay(sharedDomain);
         var result = await Call(relay.Remote, "Next", 5);
         Assert.Equal(Tree(5), Show(result));
         Assert.Equal(Tree(5), await Call(relay.Remote, "Describe", result!));
         Assert.Equal(Parts, await Call(relay.Remote, "DescribeAll", Property(relay.Remote, "Parts")!));
     }
 
-    [Fact]
-    public async Task ARelay_PassesRecordsOn_InEvents()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARelay_PassesRecordsOn_InEvents(bool sharedDomain)
     {
-        await using var relay = await StartRelay();
+        await using var relay = await StartRelay(sharedDomain);
         var seen = new List<object?>();
         await Await(relay.Remote.OnAsync("Made", value =>
         {
@@ -312,10 +331,12 @@ public class DynamicRecordIntegrationTests
         Assert.Equal(Tree(7), Show(seen[0]));
     }
 
-    [Fact]
-    public async Task ARelay_PassesRecordsOn_AsTheItemsOfAStream()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARelay_PassesRecordsOn_AsTheItemsOfAStream(bool sharedDomain)
     {
-        await using var relay = await StartRelay();
+        await using var relay = await StartRelay(sharedDomain);
         var items = new List<string>();
         var stream = relay.Remote._InvokeStream<object>(
             relay.Remote.Instance.Definition.GetFunctionDefByName("Sequence")!.Index, new object[] { 3 });
@@ -325,6 +346,87 @@ public class DynamicRecordIntegrationTests
             items.Add(Show(source.Current));
 
         Assert.Equal(new[] { Tree(1), Tree(2), Tree(3) }, items);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARelay_PassesOnRecordsOfTheClientsOwnTypes(bool sharedDomain)
+    {
+        await using var relay = await StartRelay(sharedDomain);
+
+        // The client gives its types the same ids as the origin gives others, and the relay
+        // must not take one for the other.
+        var origin = ((Record)Property(relay.Remote, "Part")!).TypeDef;
+        var originId = relay.Cluster.ServerWarehouse.GetLocalTypeDefByType(typeof(DynamicPart))!.Id;
+        var own = new IRecord[]
+        {
+            new DynamicFillerA { A = "a" }, new DynamicFillerB { B = "b" }, new DynamicFillerC { C = "c" },
+            new DynamicFillerD { D = "d" }, new DynamicFillerE { E = "e" }, new DynamicFillerF { F = "f" },
+        };
+        var client = relay.Downstream.Instance!.Warehouse;
+        Assert.Contains(own, record => client.GetLocalTypeDefByType(record.GetType())!.Id == originId);
+
+        foreach (var record in own)
+        {
+            var field = record.GetType().GetProperties().Single();
+            Assert.Equal($"{record.GetType().FullName}:{field.Name}={field.GetValue(record)}",
+                await Call(relay.Remote, "Name", record));
+
+            // And back to the client that has the type.
+            var returned = await Call(relay.Remote, "Echo", record);
+            Assert.Equal(field.GetValue(record), returned is Record dynamic ? dynamic[field.Name] : field.GetValue(returned));
+        }
+
+        Assert.Equal(Tree(1), await Call(relay.Remote, "Describe", Property(relay.Remote, "Part")!));
+        Assert.Same(origin, ((Record)Property(relay.Remote, "Part")!).TypeDef);
+
+        // When the relay validates what it holds with the origin, the client's types are not offered.
+        RemoteTypeDef[] OfClient() => relay.Cluster.ClientWarehouse.GetCachedRemoteTypeDefs("localhost")
+            .Where(definition => definition.FromCaller).ToArray();
+        var held = OfClient();
+        Assert.NotEmpty(held);
+        Assert.True(await Await(relay.Cluster.Connection.SyncTypeDefCache()));
+        Assert.Equal(held, OfClient());
+        Assert.DoesNotContain(held, definition => definition.Removed);
+        Assert.Equal(Tree(1), await Call(relay.Remote, "Describe", Property(relay.Remote, "Part")!));
+    }
+
+    [Fact]
+    public async Task ARelaysClients_WithOtherTypesUnderTheSameIds_AreNotMixedUp()
+    {
+        await using var relay = await StartRelay(sharedDomain: true);
+
+        // A second client, whose first types are other ones.
+        var second = new Warehouse();
+        second.GetLocalTypeDefByType(typeof(DynamicNote));
+        second.GetLocalTypeDefByType(typeof(DynamicFillerF));
+        var connection = await Task.Run(async () => await second.Get<EpConnection>(
+            $"ep://localhost:{relay.Server.Port}", new EpConnectionContext
+            {
+                AuthenticationMode = AuthenticationMode.None,
+                EncryptionMode = EncryptionMode.None,
+            })).WaitAsync(Timeout);
+
+        try
+        {
+            var remote = (EpResource)await Task.Run(async () =>
+                await connection.Get(relay.Cluster.Connection.Instance!.Name + "/sys/model")).WaitAsync(Timeout);
+            var first = relay.Downstream.Instance!.Warehouse;
+            Assert.Equal(first.GetLocalTypeDefByType(typeof(DynamicFillerA))!.Id,
+                second.GetLocalTypeDefByType(typeof(DynamicNote))!.Id);
+
+            for (var i = 0; i < 2; i++)
+            {
+                Assert.Equal($"{typeof(DynamicFillerA).FullName}:A=a", await Call(relay.Remote, "Name", new DynamicFillerA { A = "a" }));
+                Assert.Equal($"{typeof(DynamicNote).FullName}:Text=b", await Call(remote, "Name", new DynamicNote { Text = "b" }));
+                Assert.Equal($"{typeof(DynamicFillerF).FullName}:F=f", await Call(remote, "Name", new DynamicFillerF { F = "f" }));
+            }
+        }
+        finally
+        {
+            connection.Destroy();
+        }
     }
 
     [Fact]

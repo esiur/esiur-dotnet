@@ -13,6 +13,12 @@
   `Record` is now written as the type it arrived as, its fields by name in the order of its
   definition: in arguments, results, properties, events and streams, inside other records and in
   lists, a `List<Record>` and a field declared `IRecord` included. No wire change.
+- **A relay no longer mixes up the types of nodes that share a domain name.** A client with no domain
+  of its own gives the host name it dialled, so an origin and a client both on `localhost`, or of
+  one domain, looked like one node to the relay: a resource that refers to a record or enum type
+  could not be attached through it (`TypeDef not found`), and a record could arrive as another type
+  with the same id. A type is now taken for the peer's own when that connection received it, and
+  only the domain of a node this side dialled says whose types they are. No wire change.
 
 ## 4.0.0-preview.2 (2026-12-16)
 

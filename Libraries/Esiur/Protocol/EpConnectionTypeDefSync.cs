@@ -10,6 +10,7 @@ using Esiur.Data.Types;
 using Esiur.Misc;
 using Esiur.Net.Packets;
 using Esiur.Resource;
+using Esiur.Security.Authority;
 
 namespace Esiur.Protocol;
 
@@ -35,7 +36,8 @@ partial class EpConnection
         var warehouse = Instance?.Warehouse;
 
         var cached = warehouse?.GetCachedRemoteTypeDefs(_remoteDomain)
-                         .Where(definition => definition.Id != 0 && !string.IsNullOrEmpty(definition.Name)
+                         // Those of a peer that dialled this node are not this node's to validate.
+                         .Where(definition => !definition.FromCaller && definition.Id != 0 && !string.IsNullOrEmpty(definition.Name)
                                               // A well-known id is never synced (docs/tensor-quantized.md).
                                               && !WellKnownTypeDefs.IsWellKnown(definition.Id))
                          .ToList()
@@ -130,6 +132,27 @@ partial class EpConnection
         return reply;
     }
 
+    /// <summary>
+    /// Whether the peer knows <paramref name="definition"/> as its own, by the id it carries. Any
+    /// other is one of another node, which this node relays under an id of its own.
+    /// </summary>
+    internal bool IsTypeDefOfPeer(RemoteTypeDef definition)
+    {
+        var known = _cachedTypeDefs[definition.Id] ?? _neededTypeDefs[definition.Id];
+
+        // The same type parsed again, such as one from before a reconnect, is the peer's too.
+        if (known != null)
+            return ReferenceEquals(known, definition)
+                || (known.Kind == definition.Kind && known.Name == definition.Name
+                    && known.Signature == definition.Signature);
+
+        // Only the domain of a node that was dialled says whose types they are.
+        return !PeerDialled && !definition.FromCaller && _remoteDomain == definition.Domain;
+    }
+
+    /// <summary>Whether the peer opened this connection.</summary>
+    internal bool PeerDialled => _authDirection == AuthenticationDirection.Responder;
+
     internal AsyncReply<bool> ApplyTypeDefSync(List<RemoteTypeDef> requested, TypeDefSyncInfo info)
     {
         var warehouse = Instance.Warehouse;
@@ -184,7 +207,7 @@ partial class EpConnection
         // uses now. Built before any definition is parsed, so references between definitions
         // resolve to the existing objects and never need an id patch.
         _cachedTypeDefs.Clear();
-        foreach (var definition in warehouse.GetCachedRemoteTypeDefs(_remoteDomain))
+        foreach (var definition in warehouse.GetCachedRemoteTypeDefs(_remoteDomain).Where(x => !x.FromCaller))
             _cachedTypeDefs[definition.Id] = definition;
 
         void Finished()

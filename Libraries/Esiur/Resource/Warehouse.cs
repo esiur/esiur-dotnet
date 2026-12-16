@@ -1486,6 +1486,30 @@ public class Warehouse
                 // producer's wire id, which can collide with an unrelated
                 // local CLR definition.
                 var existing = _remoteTypeDefs[domain][typeDef.Id];
+
+                // The place belongs to the node the domain names (RemoteTypeDef.FromCaller).
+                if (existing.FromCaller && !typeDef.FromCaller)
+                    _remoteTypeDefs[domain][typeDef.Id] = typeDef;
+
+                // Peers that dialled this node give the same domain and number their types each on
+                // its own: another type under the id has a local id of its own, the same one each
+                // time it is received.
+                if (existing.Kind != typeDef.Kind || existing.Name != typeDef.Name
+                    || ((existing.FromCaller || typeDef.FromCaller) && existing.Signature != typeDef.Signature))
+                {
+                    existing = _localTypeDefs.Values.OfType<RemoteTypeDef>().FirstOrDefault(x =>
+                        x.Id == typeDef.Id && x.Kind == typeDef.Kind && x.Name == typeDef.Name
+                        && x.Signature == typeDef.Signature
+                        && (string.IsNullOrWhiteSpace(x.Domain) ? "anonymous" : x.Domain) == domain);
+
+                    if (existing == null)
+                    {
+                        typeDef.LocalTypeDefId = (uint)Interlocked.Increment(ref _typeDefsCounter);
+                        _localTypeDefs[typeDef.LocalTypeDefId] = typeDef;
+                        return false;
+                    }
+                }
+
                 typeDef.LocalTypeDefId = existing.LocalTypeDefId;
                 return false;
             }

@@ -100,7 +100,7 @@ namespace Esiur.Data
 
             if (TypeDef is RemoteTypeDef remoteTypeDef)
             {
-                if (connection.RemoteDomain == remoteTypeDef.Domain)
+                if (connection.IsTypeDefOfPeer(remoteTypeDef))
                     // this is local in respect to the connection, send the remote typdef id.
                     WriteTypeReference(rt, isLocal: true, Nullable, remoteTypeDef.Id);
                 else

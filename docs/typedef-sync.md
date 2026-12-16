@@ -35,6 +35,9 @@ identified by its **full class name** and validated by a **signature**.
 * **Domain** - the identity of the serving node's type id space. Cached
   definitions are scoped to `(domain, full class name)`. One domain must not be
   served by nodes with different type id spaces on concurrent connections.
+  Only a node that was dialled has one: a client gives the name it used for the
+  node, so the types it sends are known by its connection, are never synced, and
+  several clients may give the same name.
 
 ## Signature
 
