@@ -118,6 +118,16 @@ needs no feature number:
   cancels only streams answers `NotAllowed`, which the caller ignores.
 - **Exception code** 51 `Cancelled`, a Management error ("The call was cancelled.").
 
+`stream-items.md` puts these items in the baseline:
+
+- **Reply `Chunk` (0x9)** is `[Value]`, a `List` that starts with the item, and not the bare item.
+  The list is not a level of nesting of the item.
+- **Request `PullStream` (0x1C)** is `[Execution]`, a `List` that starts with the callback id of the
+  stream, and not the bare id. `TerminateExecution`, `HaltExecution` and `ResumeExecution` stay a
+  bare id.
+- A value that is not such a list is a `ParseError`: it ends the request a `Chunk` answers, and
+  answers a `PullStream`. Items after the first are ignored.
+
 The serving library (`serving.md`) changes no request either:
 
 - **Exception code** 52 `Busy`, an Execution error: the node's queue is full, or it is stopping.
@@ -234,6 +244,7 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Call deadlines: sends `Deadline` and ends a call at it (baseline) | yes | yes | yes | yes |
 | Cancels any call with `TerminateExecution`, code 51 `Cancelled` | yes | yes | yes | yes |
 | Knows code 52 `Busy` | yes | yes | yes | yes |
+| `Chunk` as `[Value]` and `PullStream` as `[Execution]` (`stream-items.md`, baseline) | yes | yes | no streams; not checked | no streams; not checked |
 | Serves batched functions (`serving.md`) | yes | no | yes | no |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |

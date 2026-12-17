@@ -1,5 +1,25 @@
 # Release notes
 
+## Unreleased
+
+- **Breaking for 4.0 previews.** Two messages of a stream are lists now (`docs/stream-items.md`), so
+  that they can be given more items later without another break: the reply `Chunk` is `[Value]`
+  instead of the bare item, and the request `PullStream` is `[Execution]` instead of the bare
+  callback id. It stays protocol version 2, so a connection with 4.0.0-preview.2 or earlier is **not**
+  refused, but its streams fail: a client of the other version gets a `ParseError`, a cast error, or,
+  where the item is itself a list or its type is dynamic, a wrong value with no error at all.
+  Upgrade a node and its clients together. Calls that do not stream are not affected, unless
+  the function sends chunks of its own. An application changes nothing: the same functions,
+  `InvocationContext.Chunk(value)` and `await foreach`.
+- **A `Chunk` that is no such list ends its request** with `ParseError` ("A stream item must be a list
+  that starts with its value."), and a `PullStream` that is none is answered `ParseError` ("PullStream
+  must be a list that starts with the callback id of the stream."). The connection stays open. Items
+  after the first are ignored.
+- An item costs 2 to 4 bytes more, so one within 4 bytes of the peer's packet limit, which passed
+  before, now ends its stream with `ParserLimitExceeded`.
+- **The shared conformance fixture has stream vectors**: `streamItems`, `streamItemRejects`, `pulls`
+  and `pullRejects`, 25 entries.
+
 ## 4.0.0-preview.2 (2026-12-16)
 
 Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, model

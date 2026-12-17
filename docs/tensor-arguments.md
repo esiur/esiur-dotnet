@@ -704,9 +704,11 @@ at both call sites, the live event and the journal replay. Before K, .NET and Ty
 the emitter and skipped later subscribers, and Python and Go sent the value and made the receiver
 close the connection. A head in `EventOccurred` stays a value that cannot be decoded.
 
-A stream item (`Chunk`) cannot carry a head. An item that does not fit ends the stream with
-`ParserLimitExceeded`, and the stream stops (before K the TypeScript node kept pulling after such
-an error).
+A stream item cannot carry a head. A `Chunk` is `[Value]` (`stream-items.md`), and its `Value` is
+decoded as any other value. An item that does not fit ends the stream with `ParserLimitExceeded`,
+and the stream stops (before K the TypeScript node kept pulling after such an error). The list
+around the item leaves room for `Leases` after it; leased items are sketched in `stream-items.md`
+and not part of 4.0.
 
 Python and Go have no streaming functions and no journal replay, so of this section only the
 refusal of a live event applies to them.
@@ -720,7 +722,7 @@ refusal of a live event applies to them.
   (`protocol-compatibility.md`, "Reserved identifiers"), and F's codec items follow it. An owner
   compresses a lease read as a node compresses a property read.
 * **Q2 (bulk streams).** A head as the `Value` of a region reply is undecodable in K (see "Where a
-  head is valid"). Q2 can give it a meaning under feature 5 without changing the shape: "the
+  head is valid"). Q2 can give it a meaning under its feature without changing the shape: "the
   elements of exactly this region follow on the bulk stream bound to this reply's callback id". A
   lease read has no ordering duty toward notifications and a constant age, so it is the easiest case
   to move.
@@ -1126,7 +1128,9 @@ changed no entry of the K sections for leases (the snapshot rule changes no byte
 in `leasedCalls` and `leasedReplies` have the six fields, and the value kinds gain
 `{"uint32List":[n, ...]}` for `Blocks` (`tensor-quantized.md`, "Conformance"), which made 1197
 entries. `review-follow-ups.md` changed no entry of the K sections and added three to
-`quantizedRejects` (`tensor-quantized.md`, "Conformance"). The file now has 1200 entries.
+`quantizedRejects` (`tensor-quantized.md`, "Conformance"), which made 1200. The sections of
+`session-token.md` (45) and of `stream-items.md` (25) change no entry of the K sections either. The
+file now has 1270 entries.
 
 Tests, in each library and across them (the esiur-ts interop .NET node, which needs a mode with
 small limits as the journal mode is a separate node; the Python and Go harnesses against esiur-ts
@@ -1181,7 +1185,8 @@ the 100 Mbit link, against the same bytes inline with raised limits.
    40 MiB/s. Should the window adapt, or is Q2 the answer?
 6. **Leases in stream items and map values.** A stream item could be leased (its stream bounds the
    lease's life), and E's `Map<String, Tensor>` for dynamic names would want map values as a head
-   position. Neither is in K; nothing in this wire forbids adding them.
+   position. Neither is in K; nothing in this wire forbids adding them. A `Chunk` has a place for
+   the `Leases` of an item since `stream-items.md`.
 7. **Audit.** With decision 3 no manager sees a lease read. A deployment that audits every read loses
    that for leases.
 8. **Repeated reads.** A holder may read a region again (a `TensorLease` parameter that revisits

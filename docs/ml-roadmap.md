@@ -86,8 +86,13 @@ it is written into `protocol-compatibility.md`; `0x19`, `0x1A`, `0x1B` and `0x4A
 | TRU | `0x1B` | `Float8E5M2`, final (`tensor-quantized.md`) | B |
 | TRU | `0x4A` | `Ragged`, the ragged tensor, final (`tensor-ragged.md`) | C |
 | TRU | `0x4B` | sparse tensor, if F decides on a TRU | F |
-| Feature | 5 | `QuicStreams` (depends on the transport) | Q2 |
+| Feature | next free | `QuicStreams` (depends on the transport). 5, once set aside for it, is `SessionToken` (`protocol-compatibility.md`); QUIC streams take the next free number when they are built. | Q2 |
 | Feature | 6 | optional region codecs beyond the mandatory one, if F needs a number | F |
+
+The two messages of a stream that were one bare value are lists since `stream-items.md`: the reply
+`Chunk` is `[Value]` and the request `PullStream` is `[Execution]`. That is the baseline change which
+leased stream items and pulling several items at once build on; both follow after 4.0.0, and neither
+needs another break.
 
 TRU `0x1C`–`0x1F` and `0x4C`–`0x4F` stay reserved and unassigned. Request and reply codes are
 taken from the next free value in their group when a design needs one.
@@ -474,7 +479,7 @@ where QUIC is expected to show its advantage; the numbers are in `quic-transport
 ### Q2. Bulk streams (wire, medium, after Q1 and K)
 
 On one stream QUIC removes none of EP's own head-of-line blocking: a large `GetPropertyRegion`
-reply still delays everything queued behind it. Feature 5, and the one wire item here that is a
+reply still delays everything queued behind it. The feature `QuicStreams`, and the one wire item here that is a
 feature and not baseline, because it exists only on a transport with streams and so does not have
 to make the 4.0 release: the value of a region reply travels on a stream of its own, and the reply
 on the control stream names that stream. K and F should leave room for it: a region reply that can

@@ -1283,7 +1283,7 @@ sections of the later designs (`tensor-large.md`, `tensor-reattach.md`, `tensor-
 `tensor-arguments.md`, `tensor-quantized.md`, `tensor-ragged.md` and `call-deadline.md`, the
 record sections that `pre-freeze-changes.md` generated again, and the three entries
 `review-follow-ups.md` added to `quantizedRejects`). The five token sections of `session-token.md`
-made it 1245.
+made it 1245, and the four stream sections of `stream-items.md` 1270.
 The stored form has no vectors of its own: it is the `hex` of each `tensors` entry, which both
 libraries compose with `Tensor.Compose` and read with `Tensor.Parse`, and both refuse
 the float lists, the lists of tensors and the `rejects` as stored tensors. The full set:
