@@ -912,8 +912,6 @@ public class QuantizedBoundaryIntegrationTests
         }
     }
 
-    static int _relayPort = 15700;
-
     static async Task<Relayed> StartRelayAsync()
     {
         var origin = await StartAsync();
@@ -933,7 +931,7 @@ public class QuantizedBoundaryIntegrationTests
             {
                 server = await relayWarehouse.Put("sys/server" + attempt, new EpServer
                 {
-                    Port = (ushort)Interlocked.Increment(ref _relayPort),
+                    Port = TestPorts.Next(),
                     AllowUnauthorizedAccess = true,
                     AllowedAuthenticationProviders = Array.Empty<string>(),
                     AllowedEncryptionProviders = Array.Empty<string>(),

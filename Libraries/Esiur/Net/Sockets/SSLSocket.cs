@@ -241,14 +241,23 @@ public class SSLSocket : ISocket, IBoundedSendSocket
                                          SocketType.Stream,
                                          ProtocolType.Tcp);
 
+        try
+        {
+            TcpSocket.HoldPortExclusively(sock);
+
+            // bind
+            sock.Bind(localEndPoint);
+
+            // start listening
+            sock.Listen(UInt16.MaxValue);
+        }
+        catch
+        {
+            sock.Dispose();
+            throw;
+        }
+
         state = SocketState.Listening;
-
-        // bind
-        sock.Bind(localEndPoint);
-
-        // start listening
-        sock.Listen(UInt16.MaxValue);
-
         cert = certificate;
     }
 

@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Esiur.Core;
@@ -111,8 +112,18 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
         sock = CreateSocket();
         receiveBuffer = new byte[Math.Max(sock.ReceiveBufferSize, 8192)];
 
-        sock.Bind(localEndPoint);
-        sock.Listen(ushort.MaxValue);
+        try
+        {
+            HoldPortExclusively(sock);
+            sock.Bind(localEndPoint);
+            sock.Listen(ushort.MaxValue);
+        }
+        catch
+        {
+            sock.Dispose();
+            throw;
+        }
+
         state = SocketState.Listening;
     }
 
@@ -141,7 +152,25 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
         s.NoDelay = true;
 
         try { s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
-        try { s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch { }
+
+        // Outside Windows only. There it lets a server bind its port while a connection of this
+        // library still uses that port. On Windows it would let any other socket share the port,
+        // without an error.
+        if (!IsWindows)
+            try { s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch { }
+    }
+
+    private static readonly bool IsWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+
+    /// <summary>
+    /// Keeps the port of a listener to it on Windows, where by default another socket may listen on
+    /// the same port of a more specific address and take its connections. Call it before the bind.
+    /// The port is free again when the listener is closed, whatever its connections do.
+    /// </summary>
+    internal static void HoldPortExclusively(Socket listener)
+    {
+        if (IsWindows)
+            listener.ExclusiveAddressUse = true;
     }
 
     public AsyncReply<bool> Connect(string hostname, ushort port)

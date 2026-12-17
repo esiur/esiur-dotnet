@@ -180,8 +180,6 @@ public class RelayedStreamIntegrationTests
         }
     }
 
-    static int _port = 15900;
-
     static async Task<StreamRelay> Start(Action<Warehouse>? client = null)
     {
         RelayedStreamModel model = null!;
@@ -199,7 +197,7 @@ public class RelayedStreamIntegrationTests
             {
                 server = await relay.Put("sys/server" + attempt, new EpServer
                 {
-                    Port = (ushort)Interlocked.Increment(ref _port),
+                    Port = TestPorts.Next(),
                     AllowUnauthorizedAccess = true,
                     AllowedAuthenticationProviders = Array.Empty<string>(),
                     AllowedEncryptionProviders = Array.Empty<string>(),

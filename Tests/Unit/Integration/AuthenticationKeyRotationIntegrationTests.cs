@@ -194,8 +194,6 @@ internal sealed class TestRotatingAuthenticationHandler :
 
 internal sealed class CustomAuthenticationIntegrationCluster : IAsyncDisposable
 {
-    static int _portCounter = 16400;
-
     public Warehouse ServerWarehouse { get; }
     public Warehouse ClientWarehouse { get; }
     public EpServer Server { get; }
@@ -222,7 +220,7 @@ internal sealed class CustomAuthenticationIntegrationCluster : IAsyncDisposable
         string? domain = "test",
         Action<EpServer>? serverCreated = null)
     {
-        var port = Interlocked.Increment(ref _portCounter);
+        var port = TestPorts.Next();
         var serverWarehouse = new Warehouse();
         var clientWarehouse = new Warehouse();
 
@@ -238,7 +236,7 @@ internal sealed class CustomAuthenticationIntegrationCluster : IAsyncDisposable
         await serverWarehouse.Put("sys", new MemoryStore());
         var server = await serverWarehouse.Put("sys/server", new EpServer
         {
-            Port = (ushort)port,
+            Port = port,
             AllowedAuthenticationProviders = new[] { serverProvider.DefaultName },
             AllowedEncryptionProviders = encrypted
                 ? new[] { AesEncryptionProvider.Name }

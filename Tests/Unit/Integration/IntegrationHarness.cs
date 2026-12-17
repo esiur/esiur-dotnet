@@ -151,31 +151,6 @@ internal sealed class OneStepAuthenticationHandler :
 /// </summary>
 internal sealed class IntegrationCluster : IAsyncDisposable
 {
-    static int _portCounter = 14400;
-
-    static int NextAvailablePort()
-    {
-        while (true)
-        {
-            var candidate = Interlocked.Increment(ref _portCounter);
-            using var probe = new Socket(
-                AddressFamily.InterNetwork,
-                SocketType.Stream,
-                ProtocolType.Tcp);
-
-            try
-            {
-                probe.Bind(new IPEndPoint(IPAddress.Any, candidate));
-                return candidate;
-            }
-            catch (SocketException)
-            {
-                // Tests share the host with other applications. Skip ports already
-                // bound or reserved instead of making the suite environment-dependent.
-            }
-        }
-    }
-
     public Warehouse ServerWarehouse { get; }
     public Warehouse ClientWarehouse { get; }
     public EpServer Server { get; }
@@ -212,7 +187,7 @@ internal sealed class IntegrationCluster : IAsyncDisposable
         Func<Warehouse, Task> populateClient = null,
         IAuthenticationProvider clientAuthenticationProvider = null)
     {
-        var port = NextAvailablePort();
+        var port = TestPorts.Next();
 
         var serverWh = new Warehouse();
         if (registerServerAuthenticationProvider)
@@ -227,7 +202,7 @@ internal sealed class IntegrationCluster : IAsyncDisposable
             new MemoryStore(new ResourceJournalBuffer(resourceJournalCapacity)));
         var server = await serverWh.Put("sys/server", new EpServer
         {
-            Port = (ushort)port,
+            Port = port,
             AllowUnauthorizedAccess = anonymous,
             AllowedAuthenticationProviders = allowAuthentication
                 ? new[]

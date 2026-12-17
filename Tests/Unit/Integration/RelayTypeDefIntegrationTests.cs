@@ -33,7 +33,6 @@ public partial class RelayProbe
 public class RelayTypeDefIntegrationTests
 {
     static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
-    static int _relayPort = 15700;
 
     [Fact]
     public async Task ARelay_ServesARelayedTypeUnderItsOwnId_WhenTheUpstreamIdNamesAnotherClassThere()
@@ -77,7 +76,7 @@ public class RelayTypeDefIntegrationTests
             {
                 server = await relayWarehouse.Put("sys/server" + attempt, new EpServer
                 {
-                    Port = (ushort)Interlocked.Increment(ref _relayPort),
+                    Port = TestPorts.Next(),
                     AllowUnauthorizedAccess = true,
                     AllowedAuthenticationProviders = Array.Empty<string>(),
                     AllowedEncryptionProviders = Array.Empty<string>(),

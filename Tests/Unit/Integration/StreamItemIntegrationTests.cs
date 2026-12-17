@@ -115,8 +115,6 @@ public class StreamItemIntegrationTests
         }
     }
 
-    static int _port = 16700;
-
     /// <summary>A client of the node of the model, directly or through a relay.</summary>
     static async Task<Running> Start(bool relayed = false, params object?[] items)
     {
@@ -142,7 +140,7 @@ public class StreamItemIntegrationTests
                 {
                     running.Relays.Add(await relay.Put("sys/server" + attempt, new EpServer
                     {
-                        Port = (ushort)Interlocked.Increment(ref _port),
+                        Port = TestPorts.Next(),
                         AllowUnauthorizedAccess = true,
                         AllowedAuthenticationProviders = Array.Empty<string>(),
                         AllowedEncryptionProviders = Array.Empty<string>(),

@@ -115,8 +115,6 @@ public partial class DynamicRecordModel
 [Collection("Integration")]
 public class DynamicRecordIntegrationTests
 {
-    static int _port = 16200;
-
     static Task Fill(Warehouse warehouse)
     {
         foreach (var type in new[]
@@ -171,7 +169,7 @@ public class DynamicRecordIntegrationTests
                 {
                     relay.Server = await cluster.ClientWarehouse.Put("sys/server" + attempt, new EpServer
                     {
-                        Port = (ushort)Interlocked.Increment(ref _port),
+                        Port = TestPorts.Next(),
                         AllowUnauthorizedAccess = true,
                         AllowedAuthenticationProviders = Array.Empty<string>(),
                         AllowedEncryptionProviders = Array.Empty<string>(),

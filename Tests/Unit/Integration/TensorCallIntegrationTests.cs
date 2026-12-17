@@ -1130,8 +1130,6 @@ public class TensorCallIntegrationTests
         }
     }
 
-    static int _relayPort = 15400;
-
     internal static async Task<Relay> StartRelay(long? downstreamInline = null, long? upstreamInline = null)
     {
         var origin = await StartNode();
@@ -1149,7 +1147,7 @@ public class TensorCallIntegrationTests
             {
                 server = await relayWarehouse.Put("sys/server" + attempt, new EpServer
                 {
-                    Port = (ushort)Interlocked.Increment(ref _relayPort),
+                    Port = TestPorts.Next(),
                     AllowUnauthorizedAccess = true,
                     AllowedAuthenticationProviders = Array.Empty<string>(),
                     AllowedEncryptionProviders = Array.Empty<string>(),

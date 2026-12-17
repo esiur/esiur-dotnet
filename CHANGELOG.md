@@ -34,6 +34,12 @@
   logged now, the others are restored, and the next reconnect asks for it again.
 - **A restored value that refers to another restored resource holds the proxy the application has.**
   When that one came later in the restore, the reference was to a second proxy of it.
+- **On Windows a listener has its port to itself.** `EpServer`, `TcpServer` and `HttpServer` set
+  `ReuseAddress`, with which Windows let a second server, or another program, listen on the same port
+  without an error, and take its connections. The second one now fails to open with a
+  `SocketException` (`AddressAlreadyInUse`, or `AccessDenied` where one of the two listens on all
+  addresses and the other on one). A server still opens again on its port at once, also when it was
+  closed with clients connected. Nothing changes on Linux and macOS.
 
 ## 4.0.0-preview.2 (2026-12-16)
 
