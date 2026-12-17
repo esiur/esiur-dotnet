@@ -4,7 +4,7 @@
 		<Description>ASP.NET Core hosting and endpoint routing for the Esiur distributed resource framework</Description>
 		<Copyright>Ahmed Kh. Zamil</Copyright>
 		<PackageProjectUrl>https://www.esiur.com</PackageProjectUrl>
-		<Version>4.0.0-preview.2</Version>
+		<Version>4.0.0-preview.3</Version>
 		<Authors>Ahmed Kh. Zamil</Authors>
 		<Company>Esiur Foundation</Company>
 

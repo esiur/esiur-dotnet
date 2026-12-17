@@ -1,6 +1,10 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-preview.3 (2026-12-17)
+
+Stream messages in the form 4.0.0 keeps, relays that pass on what a call sends, and a faster restore
+after a reconnect. Streams do not work between this version and 4.0.0-preview.2: upgrade a node and
+its clients together.
 
 - **Breaking for 4.0 previews.** Two messages of a stream are lists now (`docs/stream-items.md`), so
   that they can be given more items later without another break: the reply `Chunk` is `[Value]`
