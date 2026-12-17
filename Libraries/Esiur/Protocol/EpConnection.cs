@@ -3976,53 +3976,7 @@ public partial class EpConnection : NetworkConnection, IStore
                         toBeRestored.Add(r);
                 }
 
-                foreach (var r in toBeRestored)
-                {
-
-                    Global.Log("EpConnection", LogType.Debug, "Restoreing " + r.ResourceLink);
-
-                    try
-                    {
-                        // remove from suspended — Reattach(link, ...) below re-resolves
-                        // and re-registers it under whatever id the server currently
-                        // has (not necessarily the one we last knew — see Reattach's
-                        // doc comment: the remote node's instance id is not permanent,
-                        // only the link is), in a single round trip.
-                        _suspendedResources.Remove(r.ResourceInstanceId);
-
-                        // Reattach using the last-known age so only properties modified while
-                        // disconnected are transferred and merged, instead of re-fetching all.
-                        await Reattach(r.ResourceLink, r.ReattachCursor, r);
-
-                        Global.Log("EpConnection", LogType.Debug, "Restored " + r.ResourceInstanceId);
-
-                    }
-                    catch (AsyncException ex)
-                    {
-                        if (ex.Code == ExceptionCode.ResourceNotFound)
-                        {
-                            // skip this resource
-                        }
-                        else if (QuantizedTensor.IsRefusal(ex))
-                        {
-                            // A record its reply held broke its own rules: this resource is not
-                            // restored, and the others still are (docs/tensor-quantized.md).
-                            Global.Log("EpConnection", LogType.Warning,
-                                $"Could not restore {r.ResourceLink}: {ex.Message}");
-                        }
-                        else
-                        {
-                            Global.Log(ex);
-
-                            // The new session was lost too: this resource is as suspended as
-                            // those still to come, and the next reconnect restores it.
-                            if (SessionEnded() && AutoReconnect && !_closedByApplication)
-                                _suspendedResources[r.ResourceInstanceId] =
-                                    new WeakReference<EpResource>(r);
-                            break;
-                        }
-                    }
-                }
+                await RestoreResources(toBeRestored, SessionEnded).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

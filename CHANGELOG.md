@@ -26,6 +26,14 @@
   sends `TerminateExecution` for it, as it does when it leaves a stream early.
 - **The result or error of a call comes after its chunks**, also when a chunk waits for the definition
   of its type to be fetched. It could overtake them, and they were then delivered after the end.
+- **A reconnect restores resources many at a time** (docs/connection-state.md, "Restoring"): up to 64
+  reattaches wait for their answer at once, where each waited for the one before it. On a link with a
+  long round trip this was most of the time a reconnect took. No wire change.
+- **One resource that cannot be restored no longer ends the restore.** A refused attach, for
+  instance, left every resource after it suspended, while `OnResumed` was raised all the same. It is
+  logged now, the others are restored, and the next reconnect asks for it again.
+- **A restored value that refers to another restored resource holds the proxy the application has.**
+  When that one came later in the restore, the reference was to a second proxy of it.
 
 ## 4.0.0-preview.2 (2026-12-16)
 

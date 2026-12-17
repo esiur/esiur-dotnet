@@ -5219,6 +5219,16 @@ partial class EpConnection
 
     public AsyncReply<EpResource> FetchResource(uint id, uint[] requestSequence)
     {
+        // While a reconnect restores resources, an id can be one of theirs.
+        if (Volatile.Read(ref _restore) is { } restore
+            && restore.TryFetch(id, requestSequence, out var restoring))
+            return restoring;
+
+        return FetchResourceNow(id, requestSequence);
+    }
+
+    AsyncReply<EpResource> FetchResourceNow(uint id, uint[] requestSequence)
+    {
         //lock (fetchLock)
         //{
         EpResource resource = null;
@@ -5635,6 +5645,10 @@ partial class EpConnection
         var reply = new AsyncReply<EpResource>();
         ResourceAttachRequestCount++;
 
+        var restore = Volatile.Read(ref _restore);
+        if (restore != null && !restore.Expects(resource))
+            restore = null;
+
         // The age of each tensor this proxy holds, so that the node answers with the elements
         // that changed and not with the tensor (docs/tensor-reattach.md).
         var proxyAges = resource._ReattachAges(ReattachWithAges);
@@ -5676,6 +5690,9 @@ partial class EpConnection
             var sequence = new uint[] { resolvedId };
             var oldId = resource.ResourceInstanceId;
             var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
+
+            // Before the delta is read: what it refers to may wait for this id.
+            restore?.Identified(resource, resolvedId, reply);
 
             (whole
                 ? ParseWholeState(deltaData, sequence)
@@ -5740,7 +5757,7 @@ partial class EpConnection
                     {
                         // No prior state to merge into — perform a full attach instead.
                         ReleaseResourceRequest(resolvedId);
-                        FetchResource(resolvedId, null).Then(r => reply.Trigger(r)).Error(ex => reply.TriggerError(ex));
+                        FetchResourceNow(resolvedId, null).Then(r => reply.Trigger(r)).Error(ex => reply.TriggerError(ex));
                         return;
                     }
 

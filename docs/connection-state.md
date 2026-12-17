@@ -83,6 +83,26 @@ that accepts and stays silent therefore fails within that time, and with `AutoRe
 one follows. An attempt whose session dies while resources are being restored is not a reconnect:
 `OnResumed` is not raised, and the next attempt restores them all.
 
+## Restoring
+
+After a reconnect the client reattaches every resource the application still holds, and the node
+answers each with what changed meanwhile. `OnResumed` is raised when all of them are done.
+
+- **Up to 64 requests wait for their answer at once**, or `ResourceAttachmentConfiguration.MaximumPendingAttachmentsPerConnection`
+  if that is lower. A round trip is therefore paid once per 64 resources and not once per resource.
+- **One that fails costs itself and not the others.** It is logged (`EpConnection`, `Warning`), stays
+  suspended, and the next reconnect asks for it again. Two are not asked for again: one the node no
+  longer has, and one whose state holds a record that breaks its rules (`tensor-quantized.md`).
+- **A node with a lower limit** answers some with `AttachmentLimitExceeded`. Those are asked for
+  again, one at a time, once the others are answered.
+- **A reference to a resource that is being restored is the proxy the application holds**, also when
+  the node was restarted and gives every resource another id. A value that refers to an id waits
+  until the ids of all of them are known, and so do notifications and an attach the application asks
+  for meanwhile.
+
+Nothing of this changes the wire: it is `ReattachResource`, or `AttachResource` for a node without
+the `Reattach` feature, as before.
+
 ## The node
 
 A node keeps the session of a client that died (its subscriptions, its leases, its place in
