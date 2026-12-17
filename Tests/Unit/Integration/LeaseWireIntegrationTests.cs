@@ -262,11 +262,14 @@ public class LeaseWireIntegrationTests
 
         var serverConnection = Assert.Single(cluster.Server.Connections);
         var stream = remote._InvokeStream<int>(Index(remote, "Forever"), new object[0]);
-        serverConnection.Send(ReplyPacket(EpPacketReply.Chunk, LastCallback(cluster.Connection), Head));
+        // [Value], the head as the value: an item is a list that starts with it (docs/stream-items.md).
+        var item = new byte[] { 0x4a, (byte)Head.Length }.Concat(Head).ToArray();
+        serverConnection.Send(ReplyPacket(EpPacketReply.Chunk, LastCallback(cluster.Connection), item));
 
         var error = await ErrorOf(() => stream);
         Assert.Equal(ErrorType.Management, error.Type);
         Assert.Equal(ExceptionCode.ParseError, error.Code);
+        Assert.NotEqual(StreamItems.ItemError, error.Message);
 
         Assert.True(cluster.Connection.IsConnected);
         Assert.Equal(5, Convert.ToInt32(await Await(() => remote._Invoke(Index(remote, "Add"), new object[] { 2, 3 }))));

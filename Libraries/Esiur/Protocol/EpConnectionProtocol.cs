@@ -470,7 +470,7 @@ partial class EpConnection
     {
         AsyncStreamReply StreamReply(uint id) => new AsyncStreamReply(
             streamMode,
-            () => SendRequest(EpPacketRequest.PullStream, id),
+            () => SendRequest(EpPacketRequest.PullStream, StreamItems.ComposePull(id)),
             () => SendRequest(EpPacketRequest.TerminateExecution, id),
             () => SendRequest(EpPacketRequest.HaltExecution, id),
             () => SendRequest(EpPacketRequest.ResumeExecution, id));
@@ -509,7 +509,7 @@ partial class EpConnection
     {
         AsyncStreamReply<T> StreamReply(uint id) => new AsyncStreamReply<T>(
             streamMode,
-            () => SendRequest(EpPacketRequest.PullStream, id),
+            () => SendRequest(EpPacketRequest.PullStream, StreamItems.ComposePull(id)),
             () => SendRequest(EpPacketRequest.TerminateExecution, id),
             () => SendRequest(EpPacketRequest.HaltExecution, id),
             () => SendRequest(EpPacketRequest.ResumeExecution, id));
@@ -909,13 +909,14 @@ partial class EpConnection
 
 
     /// <summary>
-    /// Sends a chunk of a call, or an item of its stream, within <see cref="ServedDeadline.SendPart"/>.
+    /// Sends a chunk of a call, or an item of its stream, within <see cref="ServedDeadline.SendPart"/>:
+    /// <c>[Value]</c> (docs/stream-items.md).
     /// One the peer's limits refuse cannot be a head (docs/tensor-arguments.md, "Events and stream
     /// items"): the call is answered with Execution <c>ParserLimitExceeded</c> and the result is
     /// false. What the function sends or returns after it is dropped, a call having one ending reply.
     /// </summary>
     internal bool SendCallChunk(uint callbackId, object chunk, ServedCall call)
-        => !call.IsAnswered && SendCallReply(call, EpPacketReply.Chunk, callbackId, new[] { chunk });
+        => !call.IsAnswered && SendCallReply(call, EpPacketReply.Chunk, callbackId, StreamItems.ComposeItem(chunk));
 
     /// <summary>
     /// The error a request fails with when the value of its reply cannot be read:
@@ -1178,7 +1179,7 @@ partial class EpConnection
     readonly object _chunkOrderLock = new object();
     readonly Dictionary<uint, Task> _chunkTails = new Dictionary<uint, Task>();
 
-    void EpReplyChunk(uint callbackId, PlainTdu tdu)
+    void EpReplyChunk(uint callbackId, PlainTdu? tdu)
     {
         var req = _requests[callbackId];
 
@@ -1195,7 +1196,8 @@ partial class EpConnection
         var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
         try
         {
-            value = Codec.Parse(tdu, this, null);
+            // [Value]; the items after it are not read (docs/stream-items.md).
+            value = Codec.Parse(StreamItems.ReadItem(tdu), this, null);
         }
         catch (Exception ex)
         {
@@ -3795,7 +3797,18 @@ partial class EpConnection
 
     void EpRequestPullStream(uint callback, PlainTdu tdu)
     {
-        var executionCallback = ParseExecutionCallback(tdu);
+        uint executionCallback;
+        try
+        {
+            // [Execution], unlike the other three requests that name a running execution.
+            executionCallback = StreamItems.ReadPull(tdu, Instance.Warehouse);
+        }
+        catch (CallValueException ex)
+        {
+            SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ParseError, ex.Message);
+            return;
+        }
+
         var context = GetInvocation(executionCallback);
 
         if (context == null || context.StreamMode != StreamMode.Pull)

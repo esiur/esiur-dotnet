@@ -75,6 +75,7 @@ public partial class TensorConformanceFixtureTests
                      "reattach",
                      "leasedCalls", "leasedReplies", "leaseReads", "leaseChoices", "leaseRejects", "leaseScripts",
                      "callDeadlines",
+                     "streamItems", "streamItemRejects", "pulls", "pullRejects",
                      "float8Narrowing", "wellKnown", "quantized", "quantizedAccepts", "quantizedRejects",
                      "quantizedFields",
                      "raggedDescriptors", "ragged", "raggedRejects", "raggedAccepts", "raggedJson", "raggedCasting",

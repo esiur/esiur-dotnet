@@ -1350,7 +1350,7 @@ public static class Leases
     }
 
     /// <summary>An integer that is not negative, of any width.</summary>
-    static bool TryUnsigned(object? value, out ulong number)
+    internal static bool TryUnsigned(object? value, out ulong number)
     {
         switch (value)
         {

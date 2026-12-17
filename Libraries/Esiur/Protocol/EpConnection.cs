@@ -1696,8 +1696,7 @@ public partial class EpConnection : NetworkConnection, IStore
                             break;
 
                         case EpPacketReply.Chunk:
-                            if (dt.HasValue)
-                                EpReplyChunk(_packet.CallbackId, dt.Value);
+                            EpReplyChunk(_packet.CallbackId, dt);
                             break;
 
                         case EpPacketReply.Warning:

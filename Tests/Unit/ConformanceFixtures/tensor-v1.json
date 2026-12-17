@@ -1072,6 +1072,39 @@
     {"name":"boolean","request":"InvokeFunction","callbackId":5,"target":{"resourceId":7,"index":0},"arguments":[{"index":0,"value":{"text":"x"}}],"leases":[],"deadline":null,"composed":false,"error":"The deadline must be an integer from 0 to 2147483647.","packet":"60050000004a0b080708004a034901780002"},
     {"name":"float","request":"InvokeFunction","callbackId":5,"target":{"resourceId":7,"index":0},"arguments":[{"index":0,"value":{"text":"x"}}],"leases":[],"deadline":null,"composed":false,"error":"The deadline must be an integer from 0 to 2147483647.","packet":"60050000004a0f080708004a03490178001a00007a43"}
   ],
+  "streamItems": [
+    {"name":"null","callbackId":5,"value":{"null":true},"records":[],"composed":true,"packet":"a9050000004a0100"},
+    {"name":"integer","callbackId":5,"value":{"uint8":5},"records":[],"composed":true,"packet":"a9050000004a020805"},
+    {"name":"text","callbackId":5,"value":{"text":"Hello"},"records":[],"composed":true,"packet":"a9050000004a07490548656c6c6f"},
+    {"name":"text-of-300","callbackId":5,"value":{"text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"records":[],"composed":true,"packet":"a90500000052012f51012c787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878"},
+    {"name":"empty-list","callbackId":5,"value":{"list":[]},"records":[],"composed":true,"packet":"a9050000004a0142"},
+    {"name":"list","callbackId":5,"value":{"list":[{"uint8":1},{"uint8":2}]},"records":[],"composed":true,"packet":"a9050000004a064a0408010802"},
+    {"name":"tensor","callbackId":5,"value":{"tensor":{"dtype":"float32","shape":[2,3],"data":"0000003f0000803e0000803f000000400000404000008040"}},"records":[],"composed":true,"packet":"a9050000004a258823490a0202000000030000000000003f0000803e0000803f000000400000404000008040"},
+    {"name":"record","callbackId":5,"value":{"record":{"typeDefId":"2","fields":[{"text":"a"},{"text":"b"}]}},"records":[{"typeDefId":"2","name":"LeasedOuter","fields":[{"name":"inner","type":"01"},{"name":"step","type":"12"}]}],"composed":true,"packet":"a9050000004a0a88084002490161490162"},
+    {"name":"two-items-after-the-value","callbackId":5,"value":{"text":"Hello"},"records":[],"composed":false,"packet":"a9050000004a1b490548656c6c6f880448080103490c61206c61746572206974656d"}
+  ],
+  "streamItemRejects": [
+    {"name":"no-value","callbackId":5,"message":"A stream item must be a list that starts with its value.","packet":"8905000000"},
+    {"name":"bare-text","callbackId":5,"message":"A stream item must be a list that starts with its value.","packet":"a905000000490548656c6c6f"},
+    {"name":"bare-null","callbackId":5,"message":"A stream item must be a list that starts with its value.","packet":"a90500000000"},
+    {"name":"bare-typed-list","callbackId":5,"message":"A stream item must be a list that starts with its value.","packet":"a905000000880448080102"},
+    {"name":"empty-list","callbackId":5,"message":"A stream item must be a list that starts with its value.","packet":"a90500000042"}
+  ],
+  "pulls": [
+    {"name":"one-byte","callbackId":7,"execution":5,"composed":true,"packet":"7c070000004a020805"},
+    {"name":"two-bytes","callbackId":7,"execution":300,"composed":true,"packet":"7c070000004a03102c01"},
+    {"name":"four-bytes","callbackId":7,"execution":70000,"composed":true,"packet":"7c070000004a051870110100"},
+    {"name":"largest","callbackId":7,"execution":4294967295,"composed":true,"packet":"7c070000004a0518ffffffff"},
+    {"name":"as-int64","callbackId":7,"execution":5,"composed":false,"packet":"7c070000004a09210500000000000000"},
+    {"name":"an-item-after-the-id","callbackId":7,"execution":5,"composed":false,"packet":"7c070000004a0408050810"}
+  ],
+  "pullRejects": [
+    {"name":"bare-id","callbackId":7,"message":"PullStream must be a list that starts with the callback id of the stream.","packet":"7c070000000805"},
+    {"name":"empty-list","callbackId":7,"message":"PullStream must be a list that starts with the callback id of the stream.","packet":"7c0700000042"},
+    {"name":"text-first","callbackId":7,"message":"PullStream must be a list that starts with the callback id of the stream.","packet":"7c070000004a03490135"},
+    {"name":"float-first","callbackId":7,"message":"PullStream must be a list that starts with the callback id of the stream.","packet":"7c070000004a051a0000a040"},
+    {"name":"negative-first","callbackId":7,"message":"PullStream must be a list that starts with the callback id of the stream.","packet":"7c070000004a0209ff"}
+  ],
   "wellKnown": [
     {"name":"quantized-tensor","kind":"definition","typeDefId":"18446744073709551361","typeName":"Esiur.QuantizedTensor","fields":[{"name":"Blocks","type":"c808"},{"name":"Packing","type":"03"},{"name":"Scale","type":"01"},{"name":"Values","type":"01"},{"name":"Width","type":"08"},{"name":"ZeroPoint","type":"01"}],"canonical":"91012190011e510301c91008000801080208040806080708080809d1010609010800491545736975722e5175616e74697a656454656e736f7208014ae48827510301c90c080008010802080308040805c91408004906426c6f636b7309008a02c80809000900c824c90c080008010802080308040805c914080149075061636b696e6709008a010309000900c822c90c080008010802080308040805c912080249055363616c6509008a010109000900c823c90c080008010802080308040805c9130803490656616c75657309008a010109000900c822c90c080008010802080308040805c91208044905576964746809008a010809000900c826c90c080008010802080308040805c916080549095a65726f506f696e7409008a010109000900424242","answer":"910133900130510301c91208000801080208040806080708080809080ad1011609012001ffffffffffffff491545736975722e5175616e74697a656454656e736f7208014ae48827510301c90c080008010802080308040805c91408004906426c6f636b7309008a02c80809000900c824c90c080008010802080308040805c914080149075061636b696e6709008a010309000900c822c90c080008010802080308040805c912080249055363616c6509008a010109000900c823c90c080008010802080308040805c9130803490656616c75657309008a010109000900c822c90c080008010802080308040805c91208044905576964746809008a010809000900c826c90c080008010802080308040805c916080549095a65726f506f696e7409008a01010900090042424220f27300acdee1c656","signature":"6252933479135212530"},
     {"name":"quantized-tensor-reference","kind":"reference","hex":"4601ffffffffffffff","typeDefId":"18446744073709551361","nullable":false},
