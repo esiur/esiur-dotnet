@@ -97,7 +97,9 @@ The packet before the value is 5 bytes in both cases. A token of five letters go
    request at the caller with Management `ParseError`: "A stream item must be a list that starts
    with its value." The connection stays open.
 2. A `Value` that cannot be decoded ends the stream as it does today, and the items before it stay
-   delivered. Items whose decoding waits for a type definition keep their order.
+   delivered. Items whose decoding waits for a type definition keep their order, and the result or
+   error of the call comes after them. The caller then sends `TerminateExecution` for a stream that
+   has not ended, whose answer it does not wait for: the node would otherwise keep the source open.
 3. A `PullStream` whose value is not a list that starts with an unsigned integer is answered
    `ParseError`: "PullStream must be a list that starts with the callback id of the stream." An id
    with no active pull stream is answered `NotAllowed`, as today. One without a value is answered
@@ -111,6 +113,10 @@ The packet before the value is 5 bytes in both cases. A token of five letters go
 A relay (.NET and TypeScript) is a caller to one node and a node to the other. It reads `[Value]` and
 composes `[Value]`. It does not pass on items of the list it does not know: what they mean may
 belong to the connection, as a lease id does.
+
+The chunks of a call that is not a stream are passed on too, in their order and before the result.
+One the caller's limits refuse ends the call with Execution `ParserLimitExceeded`, and nothing is
+sent after it.
 
 ## Choice of form
 

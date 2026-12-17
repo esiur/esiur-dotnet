@@ -24,15 +24,28 @@ public partial class StreamItemModel
 
     public readonly TaskCompletionSource Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>How many streams of <see cref="Pulled"/> were closed.</summary>
+    public int Closed;
+
     [Export]
     public async IAsyncEnumerable<object?> Pulled()
     {
-        foreach (var item in Items)
+        try
         {
-            await Task.Yield();
-            yield return item;
+            foreach (var item in Items)
+            {
+                await Task.Yield();
+                yield return item;
+            }
+        }
+        finally
+        {
+            Interlocked.Increment(ref Closed);
         }
     }
+
+    [Export]
+    public object? First() => Items[0];
 
     [Export]
     public IEnumerable<object?> Pushed() => Items;
@@ -63,6 +76,9 @@ public class StreamItemIntegrationTests
         /// <summary>The caller's connection, and the end of it at the node it is connected to.</summary>
         public EpConnection Client = null!;
         public EpConnection Node = null!;
+
+        /// <summary>The end at the node of the model: of the client's connection, or of the relay's.</summary>
+        public EpConnection Origin = null!;
 
         public List<EpServer> Relays = new();
         public List<byte[]> Requests = null!;
@@ -114,6 +130,7 @@ public class StreamItemIntegrationTests
             Client = cluster.Connection,
             Remote = (EpResource)await Task.Run(async () => await cluster.Connection.Get("sys/model")).WaitAsync(Timeout),
             Node = Assert.Single(cluster.Server.Connections),
+            Origin = Assert.Single(cluster.Server.Connections),
         };
 
         if (relayed)
@@ -380,5 +397,94 @@ public class StreamItemIntegrationTests
 
         var error = await FailureOf(() => items.MoveNextAsync().AsTask().WaitAsync(Timeout));
         Assert.Equal((ErrorType.Management, ExceptionCode.ParserLimitExceeded), (error.Type, error.Code));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnItemTheCallerCannotTake_StopsTheSourceAtTheNode(bool relayed)
+    {
+        await using var running = await Start(relayed, "kept", "never asked for");
+        var requests = relayed ? Capture(running.Cluster.Connection) : running.Requests;
+        var stream = running.Stream("Pulled");
+        await using var items = stream.GetAsyncEnumerator();
+        Assert.True(await items.MoveNextAsync().AsTask().WaitAsync(Timeout));
+
+        // The node of the model sends one that the connection next to it cannot read.
+        var id = BitConverter.ToUInt32(
+            Snapshot(requests).Last(x => x[0] == (0x60 | (byte)EpPacketRequest.InvokeFunction)), 1);
+        running.Origin.Send(new[] { (byte)0xA9 }.Concat(BitConverter.GetBytes(id))
+            .Concat(Convert.FromHexString("490548656c6c6f")).ToArray());
+
+        await WaitUntil(() => stream.Failed, "the stream to fail");
+        AssertParseError(
+            await FailureOf(() => items.MoveNextAsync().AsTask().WaitAsync(Timeout)), StreamItems.ItemError);
+        await WaitUntil(() => running.Model.Closed == 1, "the source to be closed");
+
+        Assert.Single(Snapshot(requests), x => x[0] == (0x60 | (byte)EpPacketRequest.TerminateExecution));
+        Assert.True(running.Client.IsConnected);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheChunksOfACallThatIsNoStream_ArriveInOrderBeforeItsResult(bool relayed)
+    {
+        // The first waits for its type to be fetched, and the others and the result for it.
+        await using var running = await Start(relayed, new StreamedLabel { Text = "kept" }, new object[] { 1, 2 }, "last");
+        running.Model.Gate.SetResult();
+        var received = new List<object?>();
+        var call = running.Remote._Invoke(running.Index("Chunks"), Array.Empty<object>(), new EpCallOptions
+        {
+            // Set before the request is sent, as the chunks may come before this thread goes on.
+            ChunkReceived = item => { lock (received) received.Add(item); },
+        });
+
+        Assert.Equal("done", await Await(call));
+        lock (received)
+        {
+            Assert.Equal(3, received.Count);
+            Assert.Equal("kept", LabelOf(received[0]!));
+            Assert.Equal("[1,2] 'last'", string.Join(" ", received.Skip(1).Select(Text)));
+        }
+    }
+
+    [Fact]
+    public async Task ARelayedChunkAboveTheLimitsOfTheCaller_EndsTheCallOnce()
+    {
+        await using var running = await Start(true, "first", new string('x', 3000), "dropped");
+        running.Node.Session.RemoteHeaders.MaximumPacketSize = 2000;
+        running.Model.Gate.SetResult();
+        var received = new List<object?>();
+        var call = running.Remote._Invoke(running.Index("Chunks"), Array.Empty<object>(), new EpCallOptions
+        {
+            ChunkReceived = item => { lock (received) received.Add(item); },
+        });
+
+        var error = await Failure(call);
+        Assert.Equal((ErrorType.Exception, ExceptionCode.ParserLimitExceeded), (error.Type, error.Code));
+        Assert.Equal("first", Assert.Single(received));
+
+        // A later call is answered after whatever the first one would still have sent.
+        running.Node.Session.RemoteHeaders.MaximumPacketSize = 0;
+        running.Model.Items = new object?[] { "next" };
+        Assert.Equal("next", await Await(running.Remote._Invoke(running.Index("First"), Array.Empty<object>())));
+        Assert.Equal(
+            new[] { EpPacketReply.Chunk, EpPacketReply.ExecutionError, EpPacketReply.Completed },
+            Snapshot(running.Replies).Where(x => (x[0] & 0xC0) == 0x80).Select(x => (EpPacketReply)(x[0] & 0x1F)));
+    }
+
+    [Fact]
+    public async Task AResourceARelayMeetsInAResult_IsPutInItsWarehouse_AndReachesTheCaller()
+    {
+        await using var running = await Start(true);
+        running.Model.Items = new object?[]
+        {
+            await running.Cluster.ServerWarehouse.Put("sys/other", new StreamItemModel { Items = new object?[] { "other" } }),
+        };
+
+        var other = Assert.IsAssignableFrom<EpResource>(
+            await Await(running.Remote._Invoke(running.Index("First"), Array.Empty<object>())));
+        Assert.Equal("other", await Await(other._Invoke(running.Index("First"), Array.Empty<object>())));
     }
 }

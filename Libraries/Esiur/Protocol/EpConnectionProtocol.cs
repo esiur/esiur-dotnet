@@ -414,7 +414,13 @@ partial class EpConnection
 #endif
         // A call decides its leases as it is composed (docs/tensor-arguments.md, "Caller").
         if (args.Length == 1 && args[0] is CallRequestValue call)
-            return SendCall(action, call, _ => new AsyncReply());
+            return SendCall(action, call, _ =>
+            {
+                var answer = new AsyncReply();
+                if (call.Options.ChunkReceived is { } received)
+                    answer.Chunk(received);
+                return answer;
+            });
 
         var reply = new AsyncReply();
         var c = NextCallbackId();
@@ -963,21 +969,13 @@ partial class EpConnection
         if (req is AsyncStreamReply streamReply)
         {
             // After the items still being decoded: one of them may end the stream with an error.
-            Task pending;
-            lock (_chunkOrderLock)
-                _chunkTails.TryGetValue(callbackId, out pending);
-
-            if (pending == null)
-                streamReply.TriggerStreamCompleted();
-            else
-                pending.ContinueWith(_ => streamReply.TriggerStreamCompleted(), TaskScheduler.Default);
-
+            AfterChunks(callbackId, streamReply.TriggerStreamCompleted);
             return;
         }
 
         if (tdu == null)
         {
-            req.Trigger(null);
+            AfterChunks(callbackId, () => req.Trigger(null));
             return;
         }
 
@@ -1003,7 +1001,7 @@ partial class EpConnection
             if (refused != null)
                 req.TriggerError(refused);
             else
-                req.Trigger(value);
+                AfterChunks(callbackId, () => req.Trigger(value));
         }
 
         if (pr is AsyncReply asyncReply)
@@ -1125,9 +1123,10 @@ partial class EpConnection
             errorMsg = $"The error could not be read: {ex.Message}";
         }
 
-        // The call's argument leases end before the caller hears of the failure.
+        // The call's argument leases end before the caller hears of the failure, which comes after
+        // the items before it.
         EndCall(callbackId);
-        req.TriggerError(new AsyncException(type, errorCode, errorMsg));
+        AfterChunks(callbackId, () => req.TriggerError(new AsyncException(type, errorCode, errorMsg)));
     }
 
     void EpReplyProgress(uint callbackId, PlainTdu plainTdu)
@@ -1179,6 +1178,47 @@ partial class EpConnection
     readonly object _chunkOrderLock = new object();
     readonly Dictionary<uint, Task> _chunkTails = new Dictionary<uint, Task>();
 
+    /// <summary>Runs <paramref name="then"/> after the chunks of a request that are still decoded, or now.</summary>
+    void AfterChunks(uint callbackId, Action then)
+    {
+        Task pending;
+        lock (_chunkOrderLock)
+            _chunkTails.TryGetValue(callbackId, out pending);
+
+        if (pending == null)
+            then();
+        else
+            pending.ContinueWith(_ => then(), TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Ends a request whose chunk this side cannot take. The node knows nothing of it, so the
+    /// source of a stream that is still running there is stopped; the answer is not waited for.
+    /// </summary>
+    void FailByChunk(uint callbackId, AsyncReply req, AsyncException error)
+    {
+        // Its ending reply may have been taken already, while the item was decoded; the request
+        // then fails with the error all the same, and there is nothing to stop.
+        var pending = _requests.Take(callbackId) != null;
+        if (pending)
+            EndCall(callbackId);
+
+        req.TriggerError(error);
+
+        if (!pending || !(req is AsyncStreamReply))
+            return;
+
+        try
+        {
+            SendRequest(EpPacketRequest.TerminateExecution, callbackId).Error(_ => { });
+        }
+        catch (Exception ex)
+        {
+            // The connection cannot send: the node ends the stream with it.
+            Global.Log(ex);
+        }
+    }
+
     void EpReplyChunk(uint callbackId, PlainTdu? tdu)
     {
         var req = _requests[callbackId];
@@ -1192,7 +1232,8 @@ partial class EpConnection
             _calls.TryGetValue(callbackId, out callState);
         var checkRecord = callState == null || !callState.Options.Forward;
 
-        object value;
+        object value = null;
+        Exception unreadable = null;
         var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
         try
         {
@@ -1201,10 +1242,7 @@ partial class EpConnection
         }
         catch (Exception ex)
         {
-            _requests.Take(callbackId);
-            EndCall(callbackId);
-            req.TriggerError(DecodeFailure(ex));
-            return;
+            unreadable = ex;
         }
 
         // An item with a QuantizedTensor that breaks a rule of its own ends the stream with
@@ -1212,6 +1250,10 @@ partial class EpConnection
         // ends it; the items before it stay delivered (docs/tensor-quantized.md, "Validation").
         void Deliver(object item)
         {
+            // An item before this one ended the request.
+            if (req.Failed)
+                return;
+
             var refused = checkRecord ? QuantizedTensor.RefusalOfReceived(item, decodedBefore, ParsingWarehouse) : null;
 
             if (refused == null)
@@ -1220,12 +1262,7 @@ partial class EpConnection
                 return;
             }
 
-            // Its ending reply may have been taken already, while the item was decoded; the
-            // stream then ends with the error all the same.
-            if (_requests.Take(callbackId) != null)
-                EndCall(callbackId);
-
-            req.TriggerError(refused);
+            FailByChunk(callbackId, req, refused);
         }
 
         Task previous;
@@ -1244,7 +1281,10 @@ partial class EpConnection
 
         if (decoded == null)
         {
-            Deliver(value);
+            if (unreadable != null)
+                FailByChunk(callbackId, req, DecodeFailure(unreadable));
+            else
+                Deliver(value);
             return;
         }
 
@@ -1257,14 +1297,14 @@ partial class EpConnection
                 if (previous != null)
                     await previous;
 
+                if (unreadable != null)
+                    throw unreadable;
+
                 Deliver(value is AsyncReply asyncReply ? await asyncReply : value);
             }
             catch (Exception ex)
             {
-                if (_requests.Take(callbackId) != null)
-                    EndCall(callbackId);
-
-                req.TriggerError(DecodeFailure(ex));
+                FailByChunk(callbackId, req, DecodeFailure(ex));
             }
             finally
             {
@@ -2813,6 +2853,7 @@ partial class EpConnection
                     Deadline = timeLeft,
                     CancellationToken = RelayCancel(deadline),
                     StreamCreated = stream => RelayStream(ft, callback, remote, stream, served),
+                    ChunkReceived = chunk => RelayChunk(callback, chunk, served),
                 });
             }
             catch (Exception ex)
@@ -2838,6 +2879,26 @@ partial class EpConnection
                 SendCallError(deadline, ErrorType.Management, callback, (ushort)ExceptionCode.MethodNotFound);
             }
         }, served.End, deadline);
+    }
+
+    /// <summary>
+    /// Passes on a chunk of a relayed call that is not a stream. One the client cannot be sent is
+    /// answered with its error, and what comes after it is dropped, as at the node that runs the
+    /// function (<see cref="SendCallChunk"/>).
+    /// </summary>
+    void RelayChunk(uint callback, object chunk, ServedCall served)
+    {
+        if (!Answers(served))
+            return;
+
+        try
+        {
+            served.Deadline.SendPart(() => SendCallChunk(callback, chunk, served));
+        }
+        catch (Exception ex)
+        {
+            SendCallFailure(callback, ex, served);
+        }
     }
 
     /// <summary>

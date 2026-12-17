@@ -183,7 +183,8 @@ stream at the relay. `TerminateExecution` is answered by the relay at once and s
 The relay also sends `TerminateExecution` on when the stream ends at the relay alone: at its
 deadline, when the caller's connection closes, or when an item does not fit the caller's limits. A
 cancel before the stream has begun is passed on like that of any call. The argument leases of the
-call end with the stream. Progress and warnings are not passed on, as for any relayed call.
+call end with the stream. Progress and warnings are not passed on, as for any relayed call. The
+chunks of a call that is not a stream are (`stream-items.md`, "Relay").
 
 A function that itself calls another resource does not pass its deadline on by itself. .NET and
 TypeScript give the time left in the invocation context; in Go it is in `ctx`; Python gives it in `esiur.net.current_call()`.

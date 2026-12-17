@@ -19,6 +19,13 @@
   before, now ends its stream with `ParserLimitExceeded`.
 - **The shared conformance fixture has stream vectors**: `streamItems`, `streamItemRejects`, `pulls`
   and `pullRejects`, 25 entries.
+- **A relay passes on the chunks of a call that is not a stream.** What the function sent with
+  `InvocationContext.Chunk` was dropped at the relay, and only the result arrived.
+- **A stream whose item the caller cannot read is stopped at the node.** Only the caller's end failed
+  before, so the function stayed open at the node until the connection closed. The caller now
+  sends `TerminateExecution` for it, as it does when it leaves a stream early.
+- **The result or error of a call comes after its chunks**, also when a chunk waits for the definition
+  of its type to be fetched. It could overtake them, and they were then delivered after the end.
 
 ## 4.0.0-preview.2 (2026-12-16)
 

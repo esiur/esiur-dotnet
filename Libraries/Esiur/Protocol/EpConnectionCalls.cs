@@ -76,6 +76,12 @@ public sealed class EpCallOptions
     /// </summary>
     internal Action<AsyncStreamReply>? StreamCreated { get; set; }
 
+    /// <summary>
+    /// Given the chunks of a call that is not a stream, in their order and before its result: a
+    /// relay passes them on. Set before the request is sent, so that none arrives first.
+    /// </summary>
+    internal Action<object>? ChunkReceived { get; set; }
+
     internal EpCallOptions Clone() => (EpCallOptions)MemberwiseClone();
 }
 
@@ -1246,7 +1252,7 @@ partial class EpConnection
         }
 
         TakeCallState(callbackId);
-        _ = ReceiveLeased(req, state, tdu);
+        _ = ReceiveLeased(callbackId, req, state, tdu);
     }
 
     /// <summary>Releases the leases a <c>Leased</c> reply names, when nothing waits for its value.</summary>
@@ -1282,11 +1288,11 @@ partial class EpConnection
         }
     }
 
-    async Task ReceiveLeased(AsyncReply req, CallState state, PlainTdu? tdu)
+    async Task ReceiveLeased(uint callbackId, AsyncReply req, CallState state, PlainTdu? tdu)
     {
         try
         {
-            await ReceiveLeasedCore(req, state, tdu);
+            await ReceiveLeasedCore(callbackId, req, state, tdu);
         }
         catch (Exception ex)
         {
@@ -1295,7 +1301,7 @@ partial class EpConnection
         }
     }
 
-    async Task ReceiveLeasedCore(AsyncReply req, CallState state, PlainTdu? tdu)
+    async Task ReceiveLeasedCore(uint callbackId, AsyncReply req, CallState state, PlainTdu? tdu)
     {
         var session = LeaseTables.SessionToken;
         LeasedReplyRead read;
@@ -1391,7 +1397,8 @@ partial class EpConnection
 
             // A caller that gave up meanwhile takes no handle.
             req.Error(_ => LeaseTables.ReleaseHandles(handles));
-            req.Trigger(ReplaceLeaseRefs(read.Value, reference => values[reference], keepRecord: true));
+            var handed = ReplaceLeaseRefs(read.Value, reference => values[reference], keepRecord: true);
+            AfterChunks(callbackId, () => req.Trigger(handed));
             return;
         }
 
@@ -1475,7 +1482,7 @@ partial class EpConnection
             return;
         }
 
-        req.Trigger(result);
+        AfterChunks(callbackId, () => req.Trigger(result));
     }
 
     /// <summary>
