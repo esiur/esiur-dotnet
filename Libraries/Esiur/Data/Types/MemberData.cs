@@ -1,6 +1,7 @@
 ﻿using Esiur.Resource;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 
@@ -49,15 +50,55 @@ public class MemberData
             }
             else
             {
-                this.PropertyPermission = (pi.CanRead && pi.CanWrite) ? PropertyPermission.ReadWrite 
-                                                                      : pi.CanWrite ? PropertyPermission.Write 
-                                                                                    : PropertyPermission.Read;
+                var writable = pi.CanWrite && !(IsResourceMember(pi) && HasRestrictedSetter(pi));
+
+                this.PropertyPermission = (pi.CanRead && writable) ? PropertyPermission.ReadWrite 
+                                                                   : writable ? PropertyPermission.Write 
+                                                                              : PropertyPermission.Read;
             }
         }
 
         this.Name = exportAttr?.Name ?? info.Name;
         this.Info = info;
         this.Order = order;
+    }
+
+    // Only a resource has properties a peer can set. How a record is built is not its definition's business.
+    static bool IsResourceMember(PropertyInfo pi)
+        => pi.DeclaringType != null && typeof(IResource).IsAssignableFrom(pi.DeclaringType);
+
+    /// <summary>
+    /// Whether the author keeps the setter from code that can use the property: an accessor
+    /// modifier (<c>private set</c>) or <c>init</c>. A property that is private as a whole and
+    /// exported explicitly keeps nothing back, just like an exported private field.
+    /// </summary>
+    static bool HasRestrictedSetter(PropertyInfo pi)
+    {
+        var setter = pi.SetMethod;
+
+        if (setter == null || setter.IsPublic)
+            return setter != null && setter.ReturnParameter.GetRequiredCustomModifiers()
+                .Any(x => x.FullName == "System.Runtime.CompilerServices.IsExternalInit");
+
+        var getter = pi.GetMethod;
+        var access = MethodAttributes.MemberAccessMask;
+
+        return getter != null && (getter.Attributes & access) != (setter.Attributes & access);
+    }
+
+    /// <summary>
+    /// The permission of the property a type exports: that of the member that first declares
+    /// it, unless an override of it is declared read-only. An override that only leaves the
+    /// setter out declares nothing.
+    /// </summary>
+    internal PropertyPermission GetPropertyPermission()
+    {
+        for (var md = Child; md != null; md = md.Child)
+            if (md.Info.GetCustomAttribute<ReadOnlyAttribute>() != null
+                || md.Info.GetCustomAttribute<ExportAttribute>()?.Permission == PropertyPermission.Read)
+                return PropertyPermission.Read;
+
+        return PropertyPermission;
     }
 
     public MemberInfo GetMemberInfo()

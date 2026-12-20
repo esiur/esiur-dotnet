@@ -4548,6 +4548,12 @@ partial class EpConnection
                     supportsDelay: true))
                 return;
 
+            // The definition decides, not the setter: local code may well have one.
+            if (pt.ReadOnly)
+            {
+                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.ReadOnlyProperty);
+                return;
+            }
 
             // The parser's note, read before the value is decoded: a written value in which it
             // decoded a well-known record is walked (docs/tensor-quantized.md, "Validation").

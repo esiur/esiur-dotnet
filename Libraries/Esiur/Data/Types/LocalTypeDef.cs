@@ -300,7 +300,7 @@ public class LocalTypeDef:TypeDef
             foreach (var pd in hierarchy[MemberTypes.Property])
             {
                 _properties.Add(PropertyDef.MakePropertyDef
-                    ( warehouse, type, (PropertyInfo)pd.GetMemberInfo(), pd.Name, pd.Index, pd.PropertyPermission, this));
+                    ( warehouse, type, (PropertyInfo)pd.GetMemberInfo(), pd.Name, pd.Index, pd.GetPropertyPermission(), this));
             }
         }
 
