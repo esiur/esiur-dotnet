@@ -8,7 +8,7 @@ Esiur is a distributed resource framework for building real-time services withou
 maintaining a separate RPC contract. A resource can expose properties, methods,
 events, records, and related resources over the self-describing EP protocol.
 
-Version 4 (now `4.0.0-preview.3`) focuses on a smaller public API, first-class ASP.NET Core hosting,
+Version 4 (now `4.0.0-beta.1`) focuses on a smaller public API, first-class ASP.NET Core hosting,
 extensible authentication, authenticated encryption, bounded resource usage, and
 predictable lifecycle behavior. The protocol remains designed for multiple
 language implementations: wire concepts and protocol names stay consistent,
@@ -52,13 +52,13 @@ newer toolchain, such as .NET SDK 8 or newer. Building this repository requires
 For an ASP.NET Core service:
 
 ```shell
-dotnet add package Esiur.AspNetCore --version 4.0.0-preview.3
+dotnet add package Esiur.AspNetCore --version 4.0.0-beta.1
 ```
 
 For the standalone runtime or a client:
 
 ```shell
-dotnet add package Esiur --version 4.0.0-preview.3
+dotnet add package Esiur --version 4.0.0-beta.1
 ```
 
 ## Define a resource
@@ -431,7 +431,7 @@ case-sensitive; Esiur does not negotiate legacy aliases.
 with EF Core 10.
 
 ```shell
-dotnet add package Esiur.Stores.EntityCore --version 4.0.0-preview.3
+dotnet add package Esiur.Stores.EntityCore --version 4.0.0-beta.1
 dotnet add package Microsoft.EntityFrameworkCore.Sqlite --version 10.0.10
 ```
 
@@ -492,7 +492,7 @@ EP is self-describing, so clients can work dynamically or generate strongly
 typed models. Install the CLI as a .NET tool:
 
 ```shell
-dotnet tool install --global Esiur.CLI --version 4.0.0-preview.3
+dotnet tool install --global Esiur.CLI --version 4.0.0-beta.1
 esiur --endpoint "ep://localhost" generate typescript sys/counter --out counter.ts
 ```
 

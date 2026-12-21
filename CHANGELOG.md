@@ -1,5 +1,21 @@
 # Release notes
 
+## 4.0.0-beta.1 (2026-12-21)
+
+The first 4.0 version on NuGet. It is 4.0.0-preview.3 with one security fix, and the wire encoding
+is unchanged. Coming from 3.2, read the sections of the 4.0 previews below as well: they hold what
+is new in 4.0, and "Migration notes" at the end of the one of 4.0.0-preview.2 says what an
+application has to change. A version range sorts `beta` before `preview`, so an application on a 4.0
+preview has to name this version.
+
+- **Security, breaking: a peer cannot write a read-only property.** A node took a write to a
+  property marked `[ReadOnly]` or `[Export(PropertyPermission.Read)]` that has a setter, and a
+  region write to the latter. It now answers both with `ReadOnlyProperty` (29), a relay included,
+  after the permission check. A resource property whose setter is less accessible than its getter
+  (`private set`) or is `init` is now read-only too, in its definition as well; export it with
+  `PropertyPermission.ReadWrite` to let peers write it. So is one that an override declares
+  read-only. Local code and stores set these properties as before.
+
 ## 4.0.0-preview.3 (2026-12-17)
 
 Stream messages in the form 4.0.0 keeps, relays that pass on what a call sends, and a faster restore
@@ -531,13 +547,6 @@ Coming from 3.2, read the notes of 4.0.0-preview.1 below as well.
 - `WarehouseConfiguration.MaximumLeasedBytes` and `MaximumArgumentLoad` are 1 GiB by default. A node
   that moves more at once raises them.
 - `dotnet build` no longer writes packages; run `dotnet pack`.
-- **Security: a peer cannot write a read-only property.** A node took a write to a property marked
-  `[ReadOnly]` or `[Export(PropertyPermission.Read)]` that has a setter, and a region write to the
-  latter. It now answers both with `ReadOnlyProperty` (29), a relay included, after the permission
-  check. A resource property whose setter is less accessible than its getter (`private set`) or is
-  `init` is now read-only too, in its definition as well; export it with
-  `PropertyPermission.ReadWrite` to let peers write it. So is one that an override declares
-  read-only. Local code and stores set these properties as before.
 
 ## 4.0.0-preview.1
 

@@ -9,7 +9,7 @@
     <Copyright>Ahmed Kh. Zamil</Copyright>
     <PackageProjectUrl>http://www.esiur.com</PackageProjectUrl>
     <RepositoryUrl>https://github.com/esiur/esiur-dotnet/</RepositoryUrl>
-    <Version>4.0.0-preview.3</Version>
+    <Version>4.0.0-beta.1</Version>
     <PackageId>Esiur.Stores.MongoDB</PackageId>
 	<LangVersion>latest</LangVersion>
 	<PackageLicenseExpression>MIT</PackageLicenseExpression>
