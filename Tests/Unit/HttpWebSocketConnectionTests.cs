@@ -322,6 +322,52 @@ public class HttpWebSocketConnectionTests
     }
 
     [Fact]
+    public async Task Filter_ThatHasNotAnswered_IsWaitedForByOnlySoManyRequests()
+    {
+        var server = new HttpServer { MaximumWaitingFilters = 1 };
+        var filter = new PendingFilter();
+        SetFilters(server, filter);
+        var request = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        var held = new TestSocket();
+        var first = new HttpConnection { Server = server };
+        first.Assign(held);
+        var waiting = Task.Run(() => Receive(first, held, request));
+        await filter.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var refused = new TestSocket();
+        var second = new HttpConnection { Server = server };
+        second.Assign(refused);
+        Receive(second, refused, request);
+        Assert.StartsWith("HTTP/1.1 503", Encoding.ASCII.GetString(Assert.Single(refused.Sent)));
+
+        filter.Reply.Trigger(true);
+        await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(held.Sent);
+    }
+
+    private sealed class PendingFilter : HttpFilter
+    {
+        public AsyncReply<bool> Reply { get; } = new();
+        public TaskCompletionSource<bool> Entered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int calls;
+
+        public override AsyncReply<bool> Execute(HttpConnection sender)
+        {
+            // The second request would wait for a reply of its own, were it let in.
+            if (Interlocked.Increment(ref calls) > 1)
+                return new AsyncReply<bool>();
+            Entered.TrySetResult(true);
+            return Reply;
+        }
+
+        public override AsyncReply<bool> Handle(
+            ResourceOperation operation,
+            IResourceContext? context = null) => new(true);
+    }
+
+    [Fact]
     public void ExceptionDetails_AreGenericByDefaultAndEncodedWhenOptedIn()
     {
         var server = new HttpServer();

@@ -141,6 +141,39 @@ public class SessionHeadersIntegrationTests
         Assert.Equal(818, Convert.ToInt32(exported.Id));
     }
 
+    [Theory]
+    [InlineData("https://elsewhere.example", "403")]
+    [InlineData("https://app.example", "101")]
+    [InlineData(null, "101")]
+    public async Task WebSocketUpgrade_IsRefusedFromAnOriginThatIsNotAllowed(string? origin, string status)
+    {
+        await using var cluster = await IntegrationCluster
+            .StartAsync(
+                _ => Task.CompletedTask,
+                serverCreated: server => server.AllowedOrigins = new[] { "https://app.example" })
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        using var client = new System.Net.Sockets.TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, cluster.Port).WaitAsync(TimeSpan.FromSeconds(5));
+        var request =
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + FrameworkWebSocket.SubProtocol + "\r\n" +
+            $"Sec-WebSocket-Key: {Convert.ToBase64String(new byte[16])}\r\n" +
+            (origin is null ? "" : $"Origin: {origin}\r\n") + "\r\n";
+        var stream = client.GetStream();
+        await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(request));
+        var buffer = new byte[12];
+        var read = 0;
+        while (read < buffer.Length)
+        {
+            var count = await stream.ReadAsync(buffer.AsMemory(read)).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            if (count == 0) break;
+            read += count;
+        }
+
+        Assert.Equal($"HTTP/1.1 {status}", System.Text.Encoding.ASCII.GetString(buffer, 0, read));
+    }
+
     [Fact]
     public async Task AcceptedConnection_IsRefusedTheInitiatorsResourcesUnlessItServes()
     {

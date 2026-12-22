@@ -1810,6 +1810,19 @@ public partial class EpConnection : NetworkConnection, IStore
 
                             Socket?.Unhold();
 
+                            if (_server != null && !_server.IsOriginAllowed(req.Headers["Origin"]))
+                            {
+                                var refusal = new HttpResponsePacket
+                                {
+                                    Number = HttpResponseCode.Forbidden,
+                                    Text = "This origin may not connect."
+                                };
+                                refusal.Compose(HttpComposeOption.AllCalculateLength);
+                                Send(refusal.Data);
+                                CloseTransport();
+                                return ends;
+                            }
+
                             var res = new HttpResponsePacket();
                             HttpConnection.Upgrade(
                                 req,
@@ -1844,7 +1857,8 @@ public partial class EpConnection : NetworkConnection, IStore
                             res.Number = HttpResponseCode.BadRequest;
                             res.Compose(HttpComposeOption.AllCalculateLength);
                             Send(res.Data);
-                            //@TODO: kill the connection
+                            CloseTransport();
+                            return ends;
                         }
                     }
                     else if (pSize < 0)

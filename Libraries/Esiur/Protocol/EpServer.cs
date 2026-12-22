@@ -94,6 +94,27 @@ public class EpServer : NetworkServer<EpConnection>, IResource
     public string[] AllowedEncryptionProviders { get; set; } = Array.Empty<string>();
 
     /// <summary>
+    /// The origins whose pages may open a WebSocket to this server, as a browser sends them in
+    /// <c>Origin</c>: <c>https://app.example.com</c>. <c>null</c>, the default, accepts any. With
+    /// a list, an upgrade from another origin is refused; one with no <c>Origin</c>, which is
+    /// any client that is not a browser, is accepted. Set it on a server a browser can reach
+    /// that accepts unauthenticated peers, or any page the user visits can connect to it.
+    /// </summary>
+    public string[] AllowedOrigins { get; set; }
+
+    /// <summary>Whether a WebSocket upgrade that names <paramref name="origin"/> may proceed.</summary>
+    public bool IsOriginAllowed(string origin)
+    {
+        var allowed = AllowedOrigins;
+        if (allowed == null || string.IsNullOrEmpty(origin))
+            return true;
+        foreach (var candidate in allowed)
+            if (string.Equals(candidate, origin, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    /// <summary>
     /// The session-token provider of this node (docs/session-token.md): the one registered in
     /// the server's warehouse under <c>token-sha3-v1</c>, when that protocol is also allowed in
     /// <see cref="AllowedAuthenticationProviders"/>; otherwise <c>null</c>. With one, the node lists

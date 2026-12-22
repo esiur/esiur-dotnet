@@ -71,6 +71,44 @@ public class RatePolicyTests
     }
 
     [Fact]
+    public void BurstPolicy_CountsAnAccountOnEveryConnectionTogether()
+    {
+        var policy = new BurstRatePolicy("standard-call") { PermitLimit = 1, Period = TimeSpan.FromHours(1) };
+        static Session As(string identity) => new() { Authenticated = true, RemoteIdentity = identity };
+
+        Assert.Equal(Ruling.Allowed, policy.Applicable(CreateContext(session: As("alice"))));
+        // Another connection of the same account has no allowance of its own.
+        Assert.Equal(Ruling.Denied, policy.Applicable(CreateContext(session: As("alice"))));
+        Assert.Equal(Ruling.Allowed, policy.Applicable(CreateContext(session: As("bob"))));
+
+        policy = new BurstRatePolicy("standard-call")
+        {
+            PermitLimit = 1,
+            Period = TimeSpan.FromHours(1),
+            Partition = RatePartition.Connection,
+        };
+        Assert.Equal(Ruling.Allowed, policy.Applicable(CreateContext(session: As("alice"))));
+        Assert.Equal(Ruling.Allowed, policy.Applicable(CreateContext(session: As("alice"))));
+    }
+
+    [Fact]
+    public void BurstPolicy_SharesOneCountPastItsPartitions()
+    {
+        var policy = new BurstRatePolicy("standard-call")
+        {
+            PermitLimit = 1,
+            Period = TimeSpan.FromHours(1),
+            MaximumPartitions = 2,
+        };
+        static Session As(string identity) => new() { Authenticated = true, RemoteIdentity = identity };
+
+        Assert.Equal(Ruling.Allowed, policy.Applicable(CreateContext(session: As("one"))));
+        Assert.Equal(Ruling.Allowed, policy.Applicable(CreateContext(session: As("two"))));
+        Assert.Equal(Ruling.Allowed, policy.Applicable(CreateContext(session: As("three"))));
+        Assert.Equal(Ruling.Denied, policy.Applicable(CreateContext(session: As("four"))));
+    }
+
+    [Fact]
     public void WarehouseConfiguration_IsIsolatedPerWarehouse()
     {
         var configured = new Warehouse(new WarehouseConfiguration
@@ -88,11 +126,11 @@ public class RatePolicyTests
         Assert.Equal(5, defaults.Configuration.RateControl.DenialsBeforeConnectionBlock);
     }
 
-    static RateControlContext CreateContext(EpConnection? connection = null)
+    static RateControlContext CreateContext(EpConnection? connection = null, Session? session = null)
         => new(
             new Warehouse(),
             connection ?? new EpConnection(),
-            new Session(),
+            session ?? new Session(),
             null,
             new FunctionDef { Name = "Call" },
             ActionType.Execute);

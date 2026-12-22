@@ -51,6 +51,13 @@ public class EpOverWebsocket : HttpFilter
             if (Server == null)
                 return new AsyncReply<bool>(false);
 
+            // The handshake is already answered: all that is left is to close.
+            if (!Server.IsOriginAllowed(sender.Request?.Headers["Origin"]))
+            {
+                sender.Close();
+                return new AsyncReply<bool>(true);
+            }
+
             var tcpSocket = sender.Unassign();
 
             if (tcpSocket == null)

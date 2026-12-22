@@ -4,6 +4,19 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **Security, breaking: `BurstRatePolicy` counts an account, not a connection.** A peer had a
+  full allowance on each connection it opened, and a new one by reconnecting. `Partition` is
+  `RatePartition.Peer` by default: the account on however many connections, or the address of
+  a peer that did not authenticate. `Address` and `Connection` are the others;
+  `MaximumPartitions` (65536) bounds the table.
+- **Security: `EpServer.AllowedOrigins`.** A page on any site can open a WebSocket to a server
+  its visitor can reach. With a list, an upgrade from another origin is answered 403; any
+  origin by default, and a client that sends none is accepted. The ASP.NET Core endpoint has
+  its own check already.
+- **Security: an `HttpServer` filter that does not answer at once is waited for by 64 requests
+  at most** (`MaximumWaitingFilters`), each for `FilterTimeout`. Every waiting request holds a
+  thread; past the limit a request is answered 503. A filter that answers at once is unaffected.
+- A request to `EpServer` that is not a WebSocket upgrade is closed after its 400.
 - **Security, breaking: a connection a node opens serves nothing unless asked to.** The node it
   is opened to could attach to whatever the connecting warehouse holds, the resources of its
   other connections included, by trying ids in turn. Requests that concern resources are now

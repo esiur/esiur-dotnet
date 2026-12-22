@@ -350,6 +350,34 @@ public class HttpServer : NetworkServer<HttpConnection>, IResource
 
 
 
+    int waitingFilters;
+
+    /// <summary>
+    /// How long a filter that does not answer at once is waited for, in milliseconds, before the
+    /// request fails. 30 seconds by default.
+    /// </summary>
+    public virtual int FilterTimeout { get; set; } = 30000;
+
+    /// <summary>
+    /// How many requests may wait together for a filter that has not answered. Each holds a
+    /// thread while it waits; a request past the limit is answered 503 and closed. 64 by
+    /// default; zero removes the limit.
+    /// </summary>
+    public virtual int MaximumWaitingFilters { get; set; } = 64;
+
+    static void RefuseBusy(HttpConnection sender)
+    {
+        if (!sender.WSMode)
+        {
+            sender.Response.Number = HttpResponseCode.ServiceUnavailable;
+            sender.Response.Text = "Service Unavailable";
+            sender.Response.Headers["Connection"] = "close";
+            sender.Send("The server is busy.");
+        }
+
+        sender.Close();
+    }
+
     internal bool Execute(HttpConnection sender)
     {
         if (!sender.WSMode)
@@ -359,8 +387,37 @@ public class HttpServer : NetworkServer<HttpConnection>, IResource
 
 
         foreach (var resource in filters)
-            if (resource.Execute(sender).Wait(30000))
+        {
+            var reply = resource.Execute(sender);
+            if (reply == null)
+                continue;
+
+            // A filter that answered at once holds nothing. One that has not holds the thread
+            // the request came on until it does, so only so many may be waited for together:
+            // past that a request is refused, and slow filters cannot take every thread.
+            if (!reply.Ready)
+            {
+                var limit = MaximumWaitingFilters;
+                if (Interlocked.Increment(ref waitingFilters) > limit && limit > 0)
+                {
+                    Interlocked.Decrement(ref waitingFilters);
+                    RefuseBusy(sender);
+                    return true;
+                }
+
+                try
+                {
+                    if ((bool)reply.Wait(FilterTimeout))
+                        return true;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref waitingFilters);
+                }
+            }
+            else if ((bool)reply.Wait(FilterTimeout))
                 return true;
+        }
 
 
 

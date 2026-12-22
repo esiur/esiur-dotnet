@@ -26,5 +26,6 @@ namespace Esiur.Net.Packets.Http
         UnsupportedMediaType = 415,
         InternalServerError = 500,
         NotImplemented = 501,
+        ServiceUnavailable = 503,
     }
 }
