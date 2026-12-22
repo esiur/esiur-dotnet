@@ -197,6 +197,30 @@ public partial class EpConnection : NetworkConnection, IStore
     public ExceptionLevel ExceptionLevel { get; set; }
         = ExceptionLevel.Code | ExceptionLevel.Message;
 
+    /// <summary>
+    /// On a connection this node opened: whether the node it is opened to may use this node's
+    /// resources through it. Off unless asked for. A node that connects out is a client of the
+    /// other, and without this the other could attach to whatever this warehouse holds, the
+    /// resources of its other connections included, by trying ids in turn. With it off the
+    /// requests that concern resources are answered <c>NotAllowed</c>; type definitions, the
+    /// leases of this node's own calls and keep-alives are still served, as a call needs them.
+    /// A connection a server accepted always serves, under the server's managers.
+    /// </summary>
+    public bool ServeRequests { get; set; }
+
+    // The requests a node answers for the calls it makes itself, whatever it serves.
+    static bool ConcernsOwnCalls(EpPacketRequest request)
+        => request == EpPacketRequest.GetLeaseRegion
+        || request == EpPacketRequest.TypeDefIdsByNames
+        || request == EpPacketRequest.TypeDefById
+        || request == EpPacketRequest.LinkTypeDefs
+        || request == EpPacketRequest.SyncTypeDefs
+        || request == EpPacketRequest.KeepAlive
+        || request == EpPacketRequest.PullStream
+        || request == EpPacketRequest.TerminateExecution
+        || request == EpPacketRequest.HaltExecution
+        || request == EpPacketRequest.ResumeExecution;
+
 
 
     /// <summary>
@@ -1564,6 +1588,16 @@ public partial class EpConnection : NetworkConnection, IStore
                         return offset;
 
                     var dt = _packet.Tdu.Value;
+
+                    if (_authDirection == AuthenticationDirection.Initiator
+                        && !ServeRequests
+                        && !ConcernsOwnCalls(_packet.Request))
+                    {
+                        SendError(ErrorType.Management, _packet.CallbackId,
+                            (ushort)ExceptionCode.NotAllowed,
+                            "This connection does not serve requests.");
+                        return offset;
+                    }
 
                     switch (_packet.Request)
                     {
@@ -3555,6 +3589,7 @@ public partial class EpConnection : NetworkConnection, IStore
                 AuthenticationTimeout = epContext.AuthenticationTimeout;
                 ApplyLeaseSettings(epContext);
                 ExceptionLevel = epContext.ExceptionLevel;
+                ServeRequests = epContext.ServeRequests;
                 WebSocketUri = epContext.WebSocketUri;
                 AutoReconnect = epContext.AutoReconnect;
                 _hostname = address;

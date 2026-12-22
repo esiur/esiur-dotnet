@@ -20,6 +20,13 @@ public class EpConnectionContext : IResourceContext
     public ExceptionLevel ExceptionLevel { get; set; }
         = ExceptionLevel.Code | ExceptionLevel.Message;
 
+    /// <summary>
+    /// Whether the node this connection is opened to may use this node's resources through it:
+    /// attach to them, query them, call them, create and delete them. Off unless asked for, so
+    /// that connecting to a node hands it nothing; see <see cref="EpConnection.ServeRequests"/>.
+    /// </summary>
+    public bool ServeRequests { get; set; }
+
     //public Func<AuthorizationRequest, AsyncReply<object>> Authenticator { get; set; }
     //public Func<AuthorizationRequest, AsyncReply<object>> Authenticator { get; set; }
 

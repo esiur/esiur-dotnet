@@ -185,7 +185,8 @@ internal sealed class IntegrationCluster : IAsyncDisposable
         int resourceJournalCapacity = 10000,
         Action<EpServer> serverCreated = null,
         Func<Warehouse, Task> populateClient = null,
-        IAuthenticationProvider clientAuthenticationProvider = null)
+        IAuthenticationProvider clientAuthenticationProvider = null,
+        bool? serveRequests = null)
     {
         var port = TestPorts.Next();
 
@@ -256,6 +257,8 @@ internal sealed class IntegrationCluster : IAsyncDisposable
                         ? encryptionMode
                         : EncryptionMode.None,
                     EncryptionProviders = new[] { AesEncryptionProvider.Name },
+                    // A client that holds resources of its own means the server to reach them.
+                    ServeRequests = serveRequests ?? populateClient is not null,
                     WebSocketUri = useWebSocket
                         ? new Uri($"ws://127.0.0.1:{port}")
                         : null,

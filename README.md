@@ -365,6 +365,11 @@ Esiur 4 currently includes these canonical protocol names:
 | `ppap-mlkem768-v1` | ML-KEM-768 authentication with password-derived or static identities |
 | `aes-gcm` | AES-256-GCM record protection derived from the authenticated session key |
 
+Use `ppap-mlkem768-v1` for passwords. Whoever records a `password-sha3-v1` handshake, or
+starts one, can guess the password offline, and its session key follows from the password;
+it remains for peers that have nothing else, and a server accepts it only when
+`AllowedAuthenticationProviders` names it. A TypeScript node speaks PPAP as well.
+
 The authentication provider abstraction supports multi-message handshakes.
 PPAP uses that pipeline for initializer, responder, or dual identity
 authentication and supports password-derived Argon2id identities as well as

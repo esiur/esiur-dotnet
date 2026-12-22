@@ -4,6 +4,13 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **Security, breaking: a connection a node opens serves nothing unless asked to.** The node it
+  is opened to could attach to whatever the connecting warehouse holds, the resources of its
+  other connections included, by trying ids in turn. Requests that concern resources are now
+  answered `NotAllowed` on such a connection; type definitions, the leases of the node's own
+  calls, stream control and keep-alives are served as before. `EpConnectionContext.ServeRequests`
+  (and `EpConnection.ServeRequests`) turns serving on for a peer that is meant to call back.
+  Connections a server accepts are unchanged.
 - **Security, breaking: a resource link is resolved by the peer that sent it.** A node resolved a
   link it received in its own warehouse: a local path reached a resource without a permission
   check, and a link written as a URL had the node open a connection to that host. It now asks the

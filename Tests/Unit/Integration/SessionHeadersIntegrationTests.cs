@@ -142,6 +142,41 @@ public class SessionHeadersIntegrationTests
     }
 
     [Fact]
+    public async Task AcceptedConnection_IsRefusedTheInitiatorsResourcesUnlessItServes()
+    {
+        var fetched = new TaskCompletionSource<IResource>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var cluster = await IntegrationCluster
+            .StartAsync(
+                _ => Task.CompletedTask,
+                serverCreated: server => server.ConnectionReady += connection =>
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            fetched.TrySetResult(await connection.Get("client/exported"));
+                        }
+                        catch (Exception exception)
+                        {
+                            fetched.TrySetException(exception);
+                        }
+                    }),
+                populateClient: async warehouse =>
+                {
+                    await warehouse.Put("client", new MemoryStore());
+                    await warehouse.Put("client/exported", new Node { Id = 818 });
+                },
+                serveRequests: false)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(cluster.Connection.ServeRequests);
+        var refused = await Assert.ThrowsAnyAsync<Exception>(
+            () => fetched.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.IsNotType<TimeoutException>(refused);
+    }
+
+    [Fact]
     public async Task AuthenticatedHandshake_StoresTypedHeadersWithoutAuthenticationData()
     {
         await using var cluster = await IntegrationCluster
