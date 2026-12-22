@@ -1962,7 +1962,9 @@ partial class EpConnection
             // Get store
             var sc = path.Split('/');
 
-            Instance.Warehouse.Get<IResource>(string.Join("/", sc.Take(sc.Length - 1)))
+            // Query, not Get: the parent is a resource of this node, and a path written as a URL
+            // must not have it open a connection.
+            Instance.Warehouse.Query(string.Join("/", sc.Take(sc.Length - 1)))
                  .Then(r =>
                  {
                      if (r == null)
@@ -4292,11 +4294,27 @@ partial class EpConnection
 
             if (r is EpResource)
             {
+                // Only a peer that subscribed through this connection ends the subscription:
+                // the request upstream is this node's own, and is not made for a stranger.
+                lock (_subscriptionsLock)
+                {
+                    if (!_subscriptions.ContainsKey(r))
+                    {
+                        SendError(ErrorType.Management, callback, (ushort)ExceptionCode.NotAttached);
+                        return;
+                    }
+
+                    if (!_subscriptions[r].Contains(index))
+                    {
+                        SendError(ErrorType.Management, callback, (ushort)ExceptionCode.AlreadyUnsubscribed);
+                        return;
+                    }
+
+                    _subscriptions[r].Remove(index);
+                }
+
                 (r as EpResource).Unsubscribe(et).Then(x =>
                 {
-                    lock (_subscriptionsLock)
-                        if (_subscriptions.ContainsKey(r))
-                            _subscriptions[r].Remove(index);
                     SendReply(EpPacketReply.Completed, callback);
                 }).Error(x => SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.GeneralFailure));
             }

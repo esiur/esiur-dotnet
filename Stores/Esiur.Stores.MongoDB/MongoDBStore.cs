@@ -131,7 +131,8 @@ public class MongoDBStore : IStore, IRegionStore
         return true;
     }
 
-    [Export]
+    // Not exported: a peer deletes a resource with a DeleteResource request, which asks the
+    // permissions managers first.
     public AsyncReply<bool> Remove(IResource resource)
     {
         var objectId = resource.Instance.Variables["objectId"].ToString();

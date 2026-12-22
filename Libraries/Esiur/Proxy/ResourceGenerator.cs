@@ -262,6 +262,10 @@ namespace Esiur.Proxy
         // === Emission helpers (ported from your original generator) ===
         private static void EmitTypeDefs(SourceProductionContext spc, RemoteTypeDef[] typeDefs)
         {
+            // The names end up in typeof() below as well, also those of types no code is made for.
+            foreach (var typeDef in typeDefs)
+                TypeDefGenerator.EnsureGeneratable(typeDef, typeDefs);
+
             foreach (var typeDef in typeDefs)
             {
                 if (typeDef.Kind == TypeDefKind.Resource)

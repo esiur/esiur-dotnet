@@ -40,6 +40,11 @@ namespace Esiur.Data
 
         public static async AsyncReply<ParsedTdu> ParseAsync(byte[] data, uint offset, uint ends, EpConnection connection)
         {
+            // A header that would be read at or past the end is missing data, not a value: the
+            // length checks below subtract in unsigned arithmetic and would pass.
+            if (offset >= ends)
+                return new ParsedTdu() { Class = TduClass.Invalid, TotalLength = 1 };
+
             var h = data[offset++];
 
             var cls = (TduClass)(h >> 6);
@@ -177,6 +182,11 @@ namespace Esiur.Data
 
         public static object Parse(byte[] data, uint offset, uint ends, EpConnection connection)
         {
+            // A header that would be read at or past the end is missing data, not a value: the
+            // length checks below subtract in unsigned arithmetic and would pass.
+            if (offset >= ends)
+                return new ParsedTdu() { Class = TduClass.Invalid, TotalLength = 1 };
+
             var h = data[offset++];
 
             var cls = (TduClass)(h >> 6);
@@ -375,6 +385,11 @@ namespace Esiur.Data
 
         public static ParsedTdu ParseSync(byte[] data, uint offset, uint ends, Warehouse warehouse)
         {
+            // A header that would be read at or past the end is missing data, not a value: the
+            // length checks below subtract in unsigned arithmetic and would pass.
+            if (offset >= ends)
+                return new ParsedTdu() { Class = TduClass.Invalid, TotalLength = 1 };
+
             var h = data[offset++];
 
             var cls = (TduClass)(h >> 6);

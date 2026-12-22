@@ -348,7 +348,11 @@ public static class DataDeserializer
         }
         else
         {
-            return connection.Instance.Warehouse.Get<IResource>(link);
+            // A link names a resource of the peer that sent it, so the peer resolves it, as it
+            // would a request of this node's own. Resolved in this node's warehouse it would
+            // reach a local resource without a permission check, or, written as a URL, have
+            // this node open a connection to a host of the peer's choosing.
+            return connection.Get(link);
         }
     }
 
@@ -1193,7 +1197,7 @@ public static class DataDeserializer
 
         var valuesTdu = await ParsedTdu.ParseAsync(tdu.Data,
                                         (uint)(keysTdu.PayloadOffset + keysTdu.PayloadLength),
-                                        tdu.Ends, connection);
+                                        (uint)(tdu.PayloadOffset + tdu.PayloadLength), connection);
 
         keysTdu.Depth = valuesTdu.Depth = tdu.Depth;
 
@@ -1604,7 +1608,7 @@ public static class DataDeserializer
 
         var valuesTdu = ParsedTdu.ParseSync(tdu.Data,
                                         (uint)(keysTdu.PayloadOffset + keysTdu.PayloadLength),
-                                        tdu.Ends, warehouse);
+                                        (uint)(tdu.PayloadOffset + tdu.PayloadLength), warehouse);
 
         keysTdu.Depth = valuesTdu.Depth = tdu.Depth;
 

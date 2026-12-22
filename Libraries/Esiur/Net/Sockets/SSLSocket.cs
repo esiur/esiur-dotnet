@@ -665,14 +665,34 @@ public class SSLSocket : ISocket, IBoundedSendSocket
 
     public ISocket Accept()
     {
-        try
+        while (true)
         {
-            return new SSLSocket(sock.Accept(), cert, true);
-        }
-        catch
-        {
-            state = SocketState.Closed;// .Terminated;
-            return null;
+            Socket s;
+
+            try
+            {
+                s = sock.Accept();
+            }
+            catch (SocketException ex) when (TcpSocket.IsConnectionAcceptError(ex.SocketErrorCode))
+            {
+                // As in TcpSocket.Accept: a failed connection does not end the listener.
+                TcpSocket.PauseAfterAcceptError(ex.SocketErrorCode);
+                continue;
+            }
+            catch
+            {
+                state = SocketState.Closed;// .Terminated;
+                return null;
+            }
+
+            try
+            {
+                return new SSLSocket(s, cert, true);
+            }
+            catch
+            {
+                try { s.Dispose(); } catch { }
+            }
         }
     }
 }

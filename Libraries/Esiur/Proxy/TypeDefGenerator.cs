@@ -62,8 +62,110 @@ public static class TypeDefGenerator
     }
 
 
+    static readonly Regex identifierRegex = new Regex(@"^[\p{L}_][\p{L}\p{Nd}_]*$", RegexOptions.CultureInvariant);
+
+    static readonly HashSet<string> reservedWords = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class",
+        "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event",
+        "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if",
+        "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null",
+        "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly",
+        "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct",
+        "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe",
+        "ushort", "using", "virtual", "void", "volatile", "while",
+    };
+
+    /// <summary>
+    /// Whether a name a remote node sent can be written into generated source as an identifier.
+    /// Anything else is refused: written as it is, it would be code of that node's choosing in
+    /// the project that compiles the proxy.
+    /// </summary>
+    internal static bool IsIdentifier(string name)
+        => !string.IsNullOrEmpty(name) && identifierRegex.IsMatch(name) && !reservedWords.Contains(name);
+
+    static void EnsureIdentifier(string name, string what, string owner)
+    {
+        if (!IsIdentifier(name))
+            throw new InvalidDataException(
+                $"The {what} {ToLiteral(name)} of remote type {ToLiteral(owner)} is not a valid identifier; no code is generated for it.");
+    }
+
+    static void EnsureTypeName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !name.Split('.').All(IsIdentifier))
+            throw new InvalidDataException(
+                $"The remote type name {ToLiteral(name)} is not a valid type name; no code is generated for it.");
+    }
+
+    /// <summary>
+    /// Refuses a type definition whose names cannot be written as identifiers. Every generator
+    /// calls it first, for the type and for the types it may refer to.
+    /// </summary>
+    internal static void EnsureGeneratable(RemoteTypeDef typeDef, TypeDef[] typeDefs)
+    {
+        EnsureTypeName(typeDef.Name);
+
+        if (typeDefs != null)
+            foreach (var other in typeDefs)
+                if (other != null)
+                    EnsureTypeName(other.Name);
+
+        foreach (var p in typeDef.Properties ?? Array.Empty<PropertyDef>())
+            EnsureIdentifier(p.Name, "property name", typeDef.Name);
+
+        foreach (var c in typeDef.Constants ?? Array.Empty<ConstantDef>())
+            EnsureIdentifier(c.Name, "constant name", typeDef.Name);
+
+        foreach (var e in typeDef.Events ?? Array.Empty<EventDef>())
+            EnsureIdentifier(e.Name, "event name", typeDef.Name);
+
+        foreach (var f in typeDef.Functions ?? Array.Empty<FunctionDef>())
+        {
+            EnsureIdentifier(f.Name, "function name", typeDef.Name);
+            foreach (var a in f.Arguments ?? Array.Empty<ArgumentDef>())
+                EnsureIdentifier(a.Name, "argument name", typeDef.Name + "." + f.Name);
+        }
+    }
+
+    /// <summary>The C# literal of a constant's value; a value that has none is refused.</summary>
+    internal static string ToConstantLiteral(object value, string owner, string name)
+    {
+        var invariant = System.Globalization.CultureInfo.InvariantCulture;
+
+        switch (value)
+        {
+            case null: return "default";
+            case bool b: return b ? "true" : "false";
+            case string s: return ToLiteral(s);
+            case char c: return "(char)" + ((int)c).ToString(invariant);
+            case sbyte or byte or short or ushort or int or uint or long or ulong:
+                return ((IFormattable)value).ToString(null, invariant);
+            case float f when !float.IsNaN(f) && !float.IsInfinity(f):
+                return f.ToString("R", invariant) + "f";
+            case double d when !double.IsNaN(d) && !double.IsInfinity(d):
+                return d.ToString("R", invariant) + "d";
+            case decimal m: return m.ToString(invariant) + "m";
+        }
+
+        throw new InvalidDataException(
+            $"The value of constant {ToLiteral(name)} of remote type {ToLiteral(owner)} has no C# literal; no code is generated for it.");
+    }
+
+    static string ToEnumMemberLiteral(object value, string owner, string name)
+    {
+        if (value is sbyte or byte or short or ushort or int or uint or long or ulong)
+            return ((IFormattable)value).ToString(null, System.Globalization.CultureInfo.InvariantCulture);
+
+        throw new InvalidDataException(
+            $"The value of enum member {ToLiteral(name)} of remote type {ToLiteral(owner)} is not an integer; no code is generated for it.");
+    }
+
+
     internal static string GenerateRecord(RemoteTypeDef typeDef, TypeDef[] typeDefs)
     {
+        EnsureGeneratable(typeDef, typeDefs);
+
         var cls = typeDef.Name.Split('.');
 
         var nameSpace = string.Join(".", cls.Take(cls.Length - 1));
@@ -84,7 +186,7 @@ public static class TypeDefGenerator
         }
 
         //rt.AppendLine($"[TypeId(\"{typeDef.Id.Data.ToHex(0, 16, null)}\")]");
-        rt.AppendLine($"[Remote(\"{typeDef.Name}\", \"{typeDef.Domain}\")]");
+        rt.AppendLine($"[Remote({ToLiteral(typeDef.Name)}, {ToLiteral(typeDef.Domain ?? "")})]");
         rt.AppendLine($"[Export] public class {className} : IRecord {{");
 
 
@@ -113,6 +215,8 @@ public static class TypeDefGenerator
 
     internal static string GenerateEnum(RemoteTypeDef typeDef, TypeDef[] typeDefs)
     {
+        EnsureGeneratable(typeDef, typeDefs);
+
         var cls = typeDef.Name.Split('.');
 
         var nameSpace = string.Join(".", cls.Take(cls.Length - 1));
@@ -132,11 +236,11 @@ public static class TypeDefGenerator
         }
 
         //rt.AppendLine($"[TypeId(\"{typeDef.Id.Data.ToHex(0, 16, null)}\")]");
-        rt.AppendLine($"[Remote(\"{typeDef.Name}\", \"{typeDef.Domain}\")]");
+        rt.AppendLine($"[Remote({ToLiteral(typeDef.Name)}, {ToLiteral(typeDef.Domain ?? "")})]");
 
         rt.AppendLine($"[Export] public enum {className} {{");
 
-        rt.AppendLine(String.Join(",\r\n", typeDef.Constants.Select(x => $"{x.Name}={x.Value}")));
+        rt.AppendLine(String.Join(",\r\n", typeDef.Constants.Select(x => $"{x.Name}={ToEnumMemberLiteral(x.Value, typeDef.Name, x.Name)}")));
 
         rt.AppendLine("\r\n}\r\n}");
 
@@ -454,6 +558,8 @@ public static class TypeDefGenerator
 
     internal static string GenerateClass(RemoteTypeDef typeDef, TypeDef[] typeDefs, bool asyncSetters)
     {
+        EnsureGeneratable(typeDef, typeDefs);
+
         var cls = typeDef.Name.Split('.');
 
         var nameSpace = string.Join(".", cls.Take(cls.Length - 1));
@@ -475,7 +581,7 @@ public static class TypeDefGenerator
         }
 
 
-        rt.AppendLine($"[Remote(\"{typeDef.Name}\", \"{typeDef.Domain}\")]");
+        rt.AppendLine($"[Remote({ToLiteral(typeDef.Name)}, {ToLiteral(typeDef.Domain ?? "")})]");
         //rt.AppendLine($"[TypeId(\"{typeDef.Id.Data.ToHex(0, 16, null)}\")]");
 
         // extends
@@ -619,7 +725,7 @@ public static class TypeDefGenerator
             }
 
             var ctTypeName = GetTypeName(c.ValueType, typeDefs);
-            rt.AppendLine($"[Export] public const {ctTypeName} {c.Name} = {c.Value};");
+            rt.AppendLine($"[Export] public const {ctTypeName} {c.Name} = {ToConstantLiteral(c.Value, typeDef.Name, c.Name)};");
         }
 
 

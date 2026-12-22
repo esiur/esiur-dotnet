@@ -429,16 +429,66 @@ public class TcpSocket : ISocket, IOwnedSendSocket, IBoundedSendSocket
 
     public ISocket Accept()
     {
-        try
+        while (true)
         {
-            var s = sock.Accept();
-            return new TcpSocket(s);
+            Socket s;
+
+            try
+            {
+                s = sock.Accept();
+            }
+            catch (SocketException ex) when (IsConnectionAcceptError(ex.SocketErrorCode))
+            {
+                // One connection failed, or there is no room for one right now. The listener
+                // is as good as it was, and a peer must not be able to end it this way.
+                PauseAfterAcceptError(ex.SocketErrorCode);
+                continue;
+            }
+            catch
+            {
+                state = SocketState.Closed;
+                return null;
+            }
+
+            try
+            {
+                return new TcpSocket(s);
+            }
+            catch
+            {
+                // The peer left before its socket was set up.
+                try { s.Dispose(); } catch { }
+            }
         }
-        catch
+    }
+
+    /// <summary>
+    /// Whether an error of Accept concerns the connection being accepted, or a shortage that
+    /// passes, and not the listening socket.
+    /// </summary>
+    internal static bool IsConnectionAcceptError(SocketError error)
+    {
+        switch (error)
         {
-            state = SocketState.Closed;
-            return null;
+            case SocketError.ConnectionAborted:
+            case SocketError.ConnectionReset:
+            case SocketError.TimedOut:
+            case SocketError.HostUnreachable:
+            case SocketError.NetworkUnreachable:
+            case SocketError.NetworkDown:
+            case SocketError.TooManyOpenSockets:
+            case SocketError.NoBufferSpaceAvailable:
+                return true;
+            default:
+                return false;
         }
+    }
+
+    /// <summary>Waits when Accept failed for want of handles or buffers, so that it is not retried in a tight loop.</summary>
+    internal static void PauseAfterAcceptError(SocketError error)
+    {
+        if (error == SocketError.TooManyOpenSockets || error == SocketError.NoBufferSpaceAvailable)
+            Thread.Sleep(50);
     }
 
     public async AsyncReply<ISocket> AcceptAsync()

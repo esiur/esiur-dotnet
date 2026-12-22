@@ -137,6 +137,20 @@ public static class TypeScriptStubGenerator
         return cleaned.Length > 0 && char.IsDigit(cleaned[0]) ? "_" + cleaned : cleaned;
     }
 
+    /// <summary>
+    /// A member name as the server gave it, written so that it can only be a name: as it is when
+    /// it is an identifier, and as a quoted key otherwise. Written raw, any other text would be
+    /// code of the server's choosing in the generated module.
+    /// </summary>
+    static string Member(string name)
+        => Regex.IsMatch(name ?? "", "^[A-Za-z_$][A-Za-z0-9_$]*$")
+            ? name!
+            : System.Text.Json.JsonSerializer.Serialize(name ?? "");
+
+    /// <summary>Text for inside a comment: it cannot end the comment or start a new line.</summary>
+    static string Comment(string text)
+        => Regex.Replace(text ?? "", @"[\u0000-\u001f\u007f\u0085\u2028\u2029]", " ").Replace("*/", "* /");
+
     static void EmitType(StringBuilder sb, TypeDef typeDef, IReadOnlyDictionary<ulong, string> names)
     {
         if (typeDef.Kind == TypeDefKind.Enum) EmitEnum(sb, typeDef, names);
@@ -147,7 +161,7 @@ public static class TypeScriptStubGenerator
     {
         sb.AppendLine($"export enum {names[typeDef.Id]} {{");
         foreach (var constant in typeDef.Constants.OrderBy(c => c.Index))
-            sb.AppendLine($"  {constant.Name} = {Convert.ToInt64(constant.Value)},");
+            sb.AppendLine($"  {Member(constant.Name)} = {Convert.ToInt64(constant.Value)},");
         sb.AppendLine("}");
         sb.AppendLine();
     }
@@ -160,35 +174,35 @@ public static class TypeScriptStubGenerator
         {
             var readonlyModifier = property.ReadOnly || property.Constant ? "readonly " : "";
             var wireType = TypeScriptTypeMapper.DescribeTensors(property.ValueType);
-            if (wireType is not null) sb.AppendLine($"  /** {wireType} */");
+            if (wireType is not null) sb.AppendLine($"  /** {Comment(wireType)} */");
             sb.AppendLine(
-                $"  {readonlyModifier}{property.Name}: {TypeScriptTypeMapper.Map(property.ValueType, names)};");
+                $"  {readonlyModifier}{Member(property.Name)}: {TypeScriptTypeMapper.Map(property.ValueType, names)};");
         }
 
         foreach (var function in typeDef.Functions.OrderBy(f => f.Index))
         {
             var args = string.Join(", ", (function.Arguments ?? [])
                 .OrderBy(a => a.Index)
-                .Select(a => $"{a.Name}{(a.Optional ? "?" : "")}: {TypeScriptTypeMapper.Map(a.Type, names)}"));
+                .Select(a => $"{Sanitize(a.Name)}{(a.Optional ? "?" : "")}: {TypeScriptTypeMapper.Map(a.Type, names)}"));
             var returnType = TypeScriptTypeMapper.Map(function.ReturnType, names);
 
             // The declared element type and shape of every tensor the function takes or returns.
             var tensorNotes = (function.Arguments ?? [])
                 .OrderBy(a => a.Index)
-                .Select(a => (Tag: $"@param {a.Name}", Type: TypeScriptTypeMapper.DescribeTensors(a.Type)))
+                .Select(a => (Tag: $"@param {Sanitize(a.Name)}", Type: TypeScriptTypeMapper.DescribeTensors(a.Type)))
                 .Append((Tag: "@returns", Type: TypeScriptTypeMapper.DescribeTensors(function.ReturnType)))
                 .Where(note => note.Type is not null)
                 .ToArray();
             if (tensorNotes.Length > 0)
             {
                 sb.AppendLine("  /**");
-                foreach (var note in tensorNotes) sb.AppendLine($"   * {note.Tag} {note.Type}");
+                foreach (var note in tensorNotes) sb.AppendLine($"   * {note.Tag} {Comment(note.Type!)}");
                 sb.AppendLine("   */");
             }
 
             // A function that streams gives its items with `for await`; awaited, it gives none.
             var replyType = function.StreamMode == StreamMode.None ? "PromiseLike" : "AsyncStreamReply";
-            sb.AppendLine($"  {function.Name}({args}): {replyType}<{returnType}>;");
+            sb.AppendLine($"  {Member(function.Name)}({args}): {replyType}<{returnType}>;");
         }
 
         // Events aren't interface members in TypeScript (no static member shape
@@ -200,7 +214,7 @@ public static class TypeScriptStubGenerator
             var wire = evt.Subscribable ? "subscribable" : "auto-delivered";
             var eventWireType = TypeScriptTypeMapper.DescribeTensors(evt.ArgumentType);
             if (eventWireType is not null) wire += $", {eventWireType}";
-            sb.AppendLine($"  // event {evt.Name}: on(\"{evt.Name}\", (value: {argType}) => void) — {wire}");
+            sb.AppendLine(Comment($"  // event {evt.Name}: on({System.Text.Json.JsonSerializer.Serialize(evt.Name ?? "")}, (value: {argType}) => void) — {wire}"));
         }
 
         sb.AppendLine("}");
