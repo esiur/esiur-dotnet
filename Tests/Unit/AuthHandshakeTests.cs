@@ -80,6 +80,29 @@ public class AuthHandshakeTests
         return (initiator, responder);
     }
 
+    [Fact]
+    public void UnknownAccount_IsChallengedAsAKnownOneIs()
+    {
+        byte[] SaltFor(string identity)
+        {
+            var (init, resp) = NewPair("alice");
+            var named = new PasswordAuthenticationHandler(
+                AuthenticationMode.InitializerIdentity, AuthenticationDirection.Initiator,
+                identity, null, "host", "domain", new StubProvider(identity, MakeAccount(identity, "pw")));
+            var answer = resp.Process(DataOf(named.Process(null)));
+            Assert.Equal(AuthenticationRuling.InProgress, answer.Ruling);
+            var data = ((System.Collections.IEnumerable)DataOf(answer)).Cast<object>().ToArray();
+            Assert.Equal(3, data.Length);
+            return (byte[])data[1];
+        }
+
+        // The responder knows "alice" alone: another name gets a salt too, and the same one again.
+        var unknown = SaltFor("nobody");
+        Assert.Equal(16, unknown.Length);
+        Assert.Equal(unknown, SaltFor("nobody"));
+        Assert.NotEqual(unknown, SaltFor("somebody"));
+    }
+
     // ---- happy path ------------------------------------------------------------------
 
     [Fact]

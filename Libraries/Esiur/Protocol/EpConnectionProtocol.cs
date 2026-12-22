@@ -2551,6 +2551,21 @@ partial class EpConnection
     /// </summary>
     ServedDeadline ArrivedCall(uint callback, object session)
     {
+        // Null, with the call answered, when the connection has as many in progress as it may.
+        var limit = ParsingWarehouse?.Configuration.Connections.MaximumCallsPerConnection ?? 0;
+        if (limit > 0)
+        {
+            bool full;
+            lock (_invocationsLock)
+                full = _servedCalls.Count >= limit && !_servedCalls.ContainsKey(callback);
+            if (full)
+            {
+                SendError(ErrorType.Management, callback, (ushort)ExceptionCode.RateLimitExceeded,
+                    $"This connection has {limit} calls in progress, which is the most it may have.");
+                return null;
+            }
+        }
+
         ServedDeadline deadline = null;
         deadline = new ServedDeadline(_receivedAt, error =>
         {
@@ -2637,6 +2652,8 @@ partial class EpConnection
         // The session the call arrived on: its ids mean nothing in the next one.
         var session = LeaseTables.SessionToken;
         var deadline = ArrivedCall(callback, session);
+        if (deadline == null)
+            return;
 
         ReadCall(callback, tdu, EpPacketRequest.ProcedureCall, deadline, read =>
         {
@@ -2679,6 +2696,8 @@ partial class EpConnection
         // The session the call arrived on: its ids mean nothing in the next one.
         var session = LeaseTables.SessionToken;
         var deadline = ArrivedCall(callback, session);
+        if (deadline == null)
+            return;
 
         ReadCall(callback, tdu, EpPacketRequest.StaticCall, deadline, read =>
         {
@@ -2761,6 +2780,8 @@ partial class EpConnection
         // The session the call arrived on: its ids mean nothing in the next one.
         var session = LeaseTables.SessionToken;
         var deadline = ArrivedCall(callback, session);
+        if (deadline == null)
+            return;
 
         ReadCall(callback, tdu, EpPacketRequest.InvokeFunction, deadline, read =>
         {

@@ -119,6 +119,13 @@ public sealed class ParserConfiguration
     /// </summary>
     public int MaximumValueDepth { get; set; } = DefaultMaximumValueDepth;
 
+    /// <summary>
+    /// Maximum type definitions a Warehouse keeps from peers. It keeps each one it receives for
+    /// as long as it lives, so without a bound a peer could fill its memory with definitions.
+    /// Past the limit a definition not seen before is refused. A value of zero disables the limit.
+    /// </summary>
+    public int MaximumRemoteTypeDefs { get; set; } = 16_384;
+
     /// <summary>Default for <see cref="MaximumWireTypes"/>.</summary>
     public const int DefaultMaximumWireTypes = 4096;
 
@@ -154,6 +161,13 @@ public sealed class ConnectionConfiguration
     public int MaximumConnections { get; set; } = 1_024;
 
     public int MaximumConnectionsPerIpAddress { get; set; } = 64;
+
+    /// <summary>
+    /// Maximum calls one connection may have in progress at once, streams included. A call past
+    /// it is answered <c>RateLimitExceeded</c>, so that a peer cannot have a node run, and hold
+    /// the arguments of, as many calls as it can send.
+    /// </summary>
+    public int MaximumCallsPerConnection { get; set; } = 1_024;
 
     /// <summary>
     /// Maximum connection attempts admitted by one EP server during

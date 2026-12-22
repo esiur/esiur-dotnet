@@ -167,6 +167,14 @@ namespace Esiur.Security.Authority.Providers
             return authHandler;
         }
 
+        /// <summary>
+        /// Length of the salt sent for an account that does not exist, so that the answer to its
+        /// name is the one a wrong password gets and a peer cannot tell which names exist. Set it
+        /// to the length of the salts of the real accounts. Zero answers an unknown name with a
+        /// failure at once.
+        /// </summary>
+        public virtual int DecoySaltLength { get; set; } = 16;
+
         public virtual PasswordHash GetHostedAccountCredential(string identity, string domain)
         {
             return new PasswordHash();

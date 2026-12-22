@@ -38,6 +38,15 @@ Fixes from a security review. The wire encoding is unchanged.
 - **Security: `MongoDBStore` makes only resource types from a stored class name.**
 - **Security, breaking: `esiur` refuses an `eps://` endpoint.** It was dialed as `ep://`, without
   TLS. Use `wss://` for TLS.
+- **Security: a name that has no account is challenged as one that has.** `password-sha3-v1`
+  answered an unknown name with a failure at once and a known one with a challenge, which told a
+  peer which names exist. An unknown name now gets a salt of its own and fails where a wrong
+  password fails. `DecoySaltLength` of the provider is the length of that salt, 16 by default: set it to
+  the length of the salts of the real accounts. The salt lasts as long as the process does.
+- **Security: a connection may have 1,024 calls in progress.** One past that is answered
+  `RateLimitExceeded`. `Connections.MaximumCallsPerConnection` sets the limit; `0` turns it off.
+- **Security: a Warehouse keeps at most 16,384 type definitions from peers.** It keeps each one
+  for as long as it lives. `Parser.MaximumRemoteTypeDefs` sets the limit.
 
 ## 4.0.0-beta.1 (2026-12-21)
 

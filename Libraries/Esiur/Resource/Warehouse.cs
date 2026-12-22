@@ -1466,6 +1466,19 @@ public class Warehouse
         }
     }
 
+    // The definitions received from peers are kept for as long as the Warehouse is, so those a
+    // peer can have it keep are counted. Under _typeDefsLock.
+    int _remoteTypeDefCount;
+
+    void CountRemoteTypeDef()
+    {
+        var limit = Configuration.Parser.MaximumRemoteTypeDefs;
+        if (limit > 0 && _remoteTypeDefCount >= limit)
+            throw new ParserLimitException(
+                $"The Warehouse holds {limit} type definitions received from peers, which is the most it may hold.");
+        _remoteTypeDefCount++;
+    }
+
     public bool TryRegisterRemoteTypeDef(string domain, RemoteTypeDef typeDef)
     {
         domain = string.IsNullOrWhiteSpace(domain) ? "anonymous" : domain;
@@ -1504,6 +1517,7 @@ public class Warehouse
 
                     if (existing == null)
                     {
+                        CountRemoteTypeDef();
                         typeDef.LocalTypeDefId = (uint)Interlocked.Increment(ref _typeDefsCounter);
                         _localTypeDefs[typeDef.LocalTypeDefId] = typeDef;
                         return false;
@@ -1513,6 +1527,8 @@ public class Warehouse
                 typeDef.LocalTypeDefId = existing.LocalTypeDefId;
                 return false;
             }
+
+            CountRemoteTypeDef();
 
             // @TODO: Try to find a proxy type for the remote type def, if not found, create a new proxy type and register it in the warehouse.
             _remoteTypeDefs[domain][typeDef.Id] = typeDef;

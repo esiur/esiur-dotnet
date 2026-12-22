@@ -57,6 +57,44 @@ namespace Esiur.Security.Authority.Providers
             return Org.BouncyCastle.Utilities.Arrays.FixedTimeEquals(a, b);
         }
 
+        // Known to this process alone: what the credential made up for an unknown name comes from.
+        static readonly byte[] DecoySecret = MakeDecoySecret();
+
+        static byte[] MakeDecoySecret()
+        {
+            var secret = new byte[32];
+            using (var random = System.Security.Cryptography.RandomNumberGenerator.Create())
+                random.GetBytes(secret);
+            return secret;
+        }
+
+        /// <summary>
+        /// The stored credential of the account a peer names, or one made up for a name that has
+        /// none. The made-up one has a salt that stays the same for the name while the process
+        /// runs and a hash nobody knows, so the exchange goes on and fails where a wrong password
+        /// fails.
+        /// </summary>
+        PasswordHash HostedOrDecoy(string identity)
+        {
+            var credential = _provider.GetHostedAccountCredential(identity, _domain);
+            var length = _provider.DecoySaltLength;
+            if (identity == null || length <= 0 || (credential.Hash != null && credential.Salt != null))
+                return credential;
+
+            var name = System.Text.Encoding.UTF8.GetBytes((_domain ?? "") + "\0" + identity);
+            var salt = new byte[length];
+            for (int filled = 0, block = 0; filled < length; block++)
+            {
+                var part = ComputeSha3(DecoySecret.Concat(new byte[] { 1, (byte)block }).Concat(name).ToArray());
+                Array.Copy(part, 0, salt, filled, Math.Min(part.Length, length - filled));
+                filled += part.Length;
+            }
+
+            return new PasswordHash(
+                ComputeSha3(DecoySecret.Concat(new byte[] { 2 }).Concat(name).ToArray()),
+                salt);
+        }
+
         public static byte[] ComputeSha3(byte[] data, int bitLength = 256)
         {
             // 1. Initialize the digest (supports 224, 256, 384, 512)
@@ -434,7 +472,7 @@ namespace Esiur.Security.Authority.Providers
                         }
 
                         // get initiator password from provider.
-                        var hostedAccountCredential = _provider.GetHostedAccountCredential(_initiatorIdentity, _domain);
+                        var hostedAccountCredential = HostedOrDecoy(_initiatorIdentity);
                         _localSalt = hostedAccountCredential.Salt;
                         _initiatorPassword = hostedAccountCredential.Hash;
 
@@ -625,7 +663,7 @@ namespace Esiur.Security.Authority.Providers
                         }
 
                         // get initiator password from provider.
-                        var hostedAccountCredential = _provider.GetHostedAccountCredential(_initiatorIdentity, _domain);
+                        var hostedAccountCredential = HostedOrDecoy(_initiatorIdentity);
                         _localSalt = hostedAccountCredential.Salt;
                         _initiatorPassword = hostedAccountCredential.Hash;
 
