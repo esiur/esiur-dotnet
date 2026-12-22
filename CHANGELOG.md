@@ -1,5 +1,24 @@
 # Release notes
 
+## Unreleased
+
+Fixes from a security review. The wire encoding is unchanged.
+
+- **Security, breaking: a resource link is resolved by the peer that sent it.** A node resolved a
+  link it received in its own warehouse: a local path reached a resource without a permission
+  check, and a link written as a URL had the node open a connection to that host. It now asks the
+  sender, as a TypeScript node does. `CreateResource` no longer follows a URL in its path either.
+- **Security: a value header past the end of its container is missing data.** A record, tuple or
+  typed map that held fewer values than it declared was read on into what followed it.
+- **Security: a failed connection does not end a listener.** An error of `Accept` that concerns one
+  connection, or a shortage of handles, stopped a server from accepting until it was restarted.
+- **Security: a relayed event is unsubscribed only by a peer that subscribed to it.**
+- **Security, breaking: `MongoDBStore.Remove` is not exported.** A peer deletes a resource with a
+  `DeleteResource` request, which asks the permissions managers.
+- **Security: generated proxies take no code from the node they are generated from.** The C#
+  generators refuse a type, member or argument name that is not an identifier and write constant
+  values as literals; `esiur generate typescript` quotes such a name.
+
 ## 4.0.0-beta.1 (2026-12-21)
 
 The first 4.0 version on NuGet. It is 4.0.0-preview.3 with one security fix, and the wire encoding
