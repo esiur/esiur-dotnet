@@ -71,6 +71,16 @@ public static class ConfigurationResolver
     /// </summary>
     public static void ValidateEndpoint(string endpoint)
     {
+        // An eps:// endpoint was dialed as ep://, without TLS, while its name said otherwise. This
+        // client has no TLS over a bare socket, so the endpoint is refused and not connected to in
+        // the clear.
+        if (Uri.TryCreate(endpoint, UriKind.Absolute, out var secure)
+            && string.Equals(secure.Scheme, "eps", StringComparison.OrdinalIgnoreCase))
+            throw new CliException(
+                $"Endpoint \"{endpoint}\" asks for TLS, which this client offers only over WebSocket: "
+                + "use a wss:// endpoint, or ep:// to connect without TLS.",
+                ExitCodes.InvalidArguments);
+
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
             || !ValidSchemes.Contains(uri.Scheme, StringComparer.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(uri.Host)

@@ -421,6 +421,7 @@ public class ServingIntegrationTests
         Assert.Contains("A plain failure.", error.Message);
         // The arguments are never echoed back (CHANGELOG, "A failed call no longer echoes its arguments").
         Assert.DoesNotContain("Arguments: ", error.Message);
-        Assert.Contains(nameof(ServedClassifier.RaisePlain), error.Message);
+        // Nor is where it was thrown, unless ExceptionLevel asks for the trace.
+        Assert.DoesNotContain(nameof(ServedClassifier.RaisePlain), error.Message);
     }
 }

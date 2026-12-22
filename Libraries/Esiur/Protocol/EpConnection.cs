@@ -87,6 +87,9 @@ public partial class EpConnection : NetworkConnection, IStore
 
     // Fields
     bool _invalidCredentials = false;
+    // Whether the peer has sent the Initialize of its handshake. A connection that accepts is
+    // made for one socket, so this is not reset.
+    bool _initializeReceived;
 
     enum OutboundProtectionState : byte
     {
@@ -189,8 +192,10 @@ public partial class EpConnection : NetworkConnection, IStore
     // Attributes
 
     //[Attribute]
+    // A stack trace and a source name tell a peer how the node is built; a host that wants them
+    // while it is developed asks for them.
     public ExceptionLevel ExceptionLevel { get; set; }
-                = ExceptionLevel.Code | ExceptionLevel.Message | ExceptionLevel.Source | ExceptionLevel.Trace;
+        = ExceptionLevel.Code | ExceptionLevel.Message;
 
 
 
@@ -1856,6 +1861,12 @@ public partial class EpConnection : NetworkConnection, IStore
 
                 if (_authPacket.Command == EpAuthPacketCommand.Initialize)
                 {
+                    // A handshake has one Initialize. A second one would start the exchange again
+                    // with what the first left behind: another try at the credentials under the
+                    // same deadline, and other headers under a handler already chosen.
+                    if (_initializeReceived)
+                        throw new Exception("Bad authentication packet received. The handshake was already initialized.");
+                    _initializeReceived = true;
 
                     var remoteHeaders = new SessionHeaders();
                     object remoteAuthData = null;

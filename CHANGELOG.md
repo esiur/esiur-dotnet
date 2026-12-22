@@ -31,6 +31,13 @@ Fixes from a security review. The wire encoding is unchanged.
   either off.
 - **Security: every manager of an `EntityStore` guards its entities.** Only the first was given to
   them, so a permissions manager added after another manager was never asked.
+- **Security, breaking: an error tells a peer its code and its message, not where it was thrown.**
+  `ExceptionLevel` of a server, a connection and a connection context no longer includes `Source`
+  and `Trace` by default. Set them where a stack trace is wanted, such as during development.
+- **Security: a handshake has one Initialize.** A second one on the same connection ends it.
+- **Security: `MongoDBStore` makes only resource types from a stored class name.**
+- **Security, breaking: `esiur` refuses an `eps://` endpoint.** It was dialed as `ep://`, without
+  TLS. Use `wss://` for TLS.
 
 ## 4.0.0-beta.1 (2026-12-21)
 

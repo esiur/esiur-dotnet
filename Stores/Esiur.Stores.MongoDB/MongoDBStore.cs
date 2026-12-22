@@ -170,7 +170,9 @@ public class MongoDBStore : IStore, IRegionStore
 
         var type = Type.GetType(document["classname"].AsString);
 
-        if (type == null)
+        // The name is whatever the database holds. Only a resource type is made from it, so that
+        // a changed document does not run the constructor of any type the process can load.
+        if (type == null || type.IsAbstract || type.IsInterface || !typeof(IResource).IsAssignableFrom(type))
             return default(T);// new AsyncReply<T>(default(T));
 
         IResource resource = (IResource)Activator.CreateInstance(ResourceProxy.GetProxy(type));

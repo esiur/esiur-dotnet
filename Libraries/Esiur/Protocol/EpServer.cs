@@ -185,11 +185,10 @@ public class EpServer : NetworkServer<EpConnection>, IResource
 
 
     //[Attribute]
+    // A stack trace and a source name tell a peer how the node is built; a host that wants them
+    // while it is developed asks for them.
     public ExceptionLevel ExceptionLevel { get; set; }
-        = ExceptionLevel.Code
-        | ExceptionLevel.Source
-        | ExceptionLevel.Message
-        | ExceptionLevel.Trace;
+        = ExceptionLevel.Code | ExceptionLevel.Message;
 
     
     public Instance Instance

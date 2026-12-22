@@ -19,6 +19,7 @@ public sealed class ConfigurationTests
     [InlineData("ep://localhost:0")]
     [InlineData("ep:///missing-host")]
     [InlineData("not-an-endpoint")]
+    [InlineData("eps://localhost:9000")]
     public void EndpointParserRejectsInvalidEndpoints(string value) =>
         Assert.Throws<CliException>(() => ConfigurationResolver.ValidateEndpoint(value));
 
