@@ -52,6 +52,29 @@ public class HttpConnection : NetworkConnection
     bool websocketCloseSent;
     uint parsedHttpPacketLength;
 
+    // When this connection began to owe a request: at its start, and when part of one came.
+    // 0 while it owes none.
+    long requestAwaitedSince = Stopwatch.GetTimestamp();
+
+    /// <summary>
+    /// Milliseconds this connection has taken to send a request it has not yet sent whole,
+    /// counted from its start for the first one and from the first bytes for a later one.
+    /// 0 when it owes none: between requests, while one is answered, and as a WebSocket.
+    /// </summary>
+    internal double RequestAwaitedMilliseconds
+    {
+        get
+        {
+            var since = Volatile.Read(ref requestAwaitedSince);
+            return since == 0 || WSMode
+                ? 0
+                : (Stopwatch.GetTimestamp() - since) * (1000.0 / Stopwatch.Frequency);
+        }
+    }
+
+    void AwaitRequest()
+        => Interlocked.CompareExchange(ref requestAwaitedSince, Stopwatch.GetTimestamp(), 0);
+
     public bool WSMode { get; internal set; }
     public HttpServer Server { get; internal set; }
 
@@ -532,6 +555,7 @@ public class HttpConnection : NetworkConnection
         }
         else if (BL == -1)
         {
+            AwaitRequest();
             data.HoldForNextWrite(msg);
             return;
         }
@@ -544,9 +568,13 @@ public class HttpConnection : NetworkConnection
                 return;
             }
 
+            AwaitRequest();
             data.HoldFor(msg, (uint)requiredLength);
             return;
         }
+
+        // The request is whole: how long its handler takes is not the peer's doing.
+        Volatile.Write(ref requestAwaitedSince, 0);
 
         RestoreSessionFromRequest();
 

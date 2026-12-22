@@ -118,6 +118,19 @@ public sealed class ParserConfiguration
     /// the stack of the thread cannot hold is refused all the same.
     /// </summary>
     public int MaximumValueDepth { get; set; } = DefaultMaximumValueDepth;
+
+    /// <summary>Default for <see cref="MaximumWireTypes"/>.</summary>
+    public const int DefaultMaximumWireTypes = 4096;
+
+    /// <summary>
+    /// Maximum number of generic and array types this process makes for the type metadata of
+    /// received values: a typed list, map or tuple of a shape none of its own definitions has.
+    /// The runtime never frees such a type, so without a bound a peer could have it make them
+    /// until memory runs out. Past the limit a value of a new shape is refused; shapes seen
+    /// before, and those of this node's definitions, are not. Counted for the process, since
+    /// that is what holds the types. A value of zero disables the limit.
+    /// </summary>
+    public int MaximumWireTypes { get; set; } = DefaultMaximumWireTypes;
 }
 
 /// <summary>

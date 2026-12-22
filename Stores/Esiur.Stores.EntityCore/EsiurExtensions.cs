@@ -68,7 +68,9 @@ public static class EsiurExtensions
                 "The EntityStore is not initialized: put it in a Warehouse and open the Warehouse "
                 + "(under ASP.NET Core, wait until the host started Esiur).");
 
-        var manager = store.Instance.Managers.FirstOrDefault();// > 0 ? store.Instance.Managers.First() : null;
+        // Every manager of the store guards its entities: with the first alone, a permissions
+        // manager that follows another manager would not be asked, and nothing would deny.
+        var managers = store.Instance.Managers.ToArray();
 
         //var db = dbSet.GetService<ICurrentDbContext>().Context;
 
@@ -133,9 +135,9 @@ public static class EsiurExtensions
 
         var id = store.TypesByType[typeof(T)].PrimaryKey.GetValue(res);
 
-        var resourceContext = manager == null
+        var resourceContext = managers.Length == 0
             ? null
-            : new ResourceContext(new[] { manager });
+            : new ResourceContext(managers);
         await options.Warehouse.Put(
             $"{store.Instance.Name}/{typeof(T).Name}/{id}",
             res,

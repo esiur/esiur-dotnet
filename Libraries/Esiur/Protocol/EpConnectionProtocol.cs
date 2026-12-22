@@ -4165,7 +4165,7 @@ partial class EpConnection
                     _subscriptions[r].Add(index);
                 }
 
-                (r as EpResource).Subscribe(et, requestedCursor).Then(x =>
+                (r as EpResource).HoldSubscription(et, requestedCursor).Then(x =>
                 {
                     var head = r.Instance.Cursor;
                     SendReply(EpPacketReply.Completed, callback,
@@ -4313,7 +4313,7 @@ partial class EpConnection
                     _subscriptions[r].Remove(index);
                 }
 
-                (r as EpResource).Unsubscribe(et).Then(x =>
+                (r as EpResource).ReleaseSubscription(et).Then(x =>
                 {
                     SendReply(EpPacketReply.Completed, callback);
                 }).Error(x => SendError(ErrorType.Exception, callback, (ushort)ExceptionCode.GeneralFailure));
@@ -6062,9 +6062,10 @@ partial class EpConnection
 
     private void Unsubscribe(IResource resource)
     {
+        List<ushort> held = null;
         lock (_subscriptionsLock)
         {
-            // do something with the list...
+            _subscriptions.TryGetValue(resource, out held);
             resource.Instance.EventOccurred -= Instance_EventOccurred;
             resource.Instance.CustomEventOccurred -= Instance_CustomEventOccurred;
             resource.Instance.PropertyModified -= Instance_PropertyModified;
@@ -6073,13 +6074,39 @@ partial class EpConnection
             _subscriptions.Remove(resource);
         }
 
+        if (held != null)
+            ReleaseRelayHolds(resource, held);
+
         TakeStaleProperties(resource);
+    }
+
+    // The holds this connection has on the events of a proxy end with it, so that the last
+    // peer to leave, by any way, ends the subscription where the resource is.
+    static void ReleaseRelayHolds(IResource resource, List<ushort> indexes)
+    {
+        if (!(resource is EpResource proxy) || indexes.Count == 0)
+            return;
+
+        foreach (var index in indexes.ToArray())
+        {
+            try
+            {
+                proxy.ReleaseSubscription(proxy.Instance?.Definition?.GetEventDefByIndex(index))
+                    .Error(_ => { });
+            }
+            catch (Exception ex)
+            {
+                Global.Log("EpConnection", LogType.Warning, ex.ToString());
+            }
+        }
     }
 
     private void UnsubscribeAll()
     {
+        KeyValuePair<IResource, List<ushort>>[] held;
         lock (_subscriptionsLock)
         {
+            held = _subscriptions.Where(x => x.Key is EpResource && x.Value.Count > 0).ToArray();
             foreach (var resource in _subscriptions.Keys)
             {
                 resource.Instance.EventOccurred -= Instance_EventOccurred;
@@ -6091,6 +6118,9 @@ partial class EpConnection
             _subscriptions.Clear();
             _peerAttachmentRequests.Clear();
         }
+
+        foreach (var entry in held)
+            ReleaseRelayHolds(entry.Key, entry.Value);
 
         ClearStaleProperties();
     }

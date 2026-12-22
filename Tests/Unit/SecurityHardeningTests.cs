@@ -55,6 +55,85 @@ public sealed class SecurityHardeningTests
         Assert.Equal(TduClass.Invalid, parsed.Class);
     }
 
+    [Fact]
+    public void HttpServer_ClosesConnectionThatDoesNotSendItsRequest()
+    {
+        var server = new Esiur.Net.Http.HttpServer { RequestTimeout = 0 };
+        var connection = new ClosingHttpConnection();
+        server.Add(connection);
+
+        try
+        {
+            // It owes its first request from the start.
+            System.Threading.Thread.Sleep(30);
+            Assert.True(connection.RequestAwaitedMilliseconds >= 20);
+
+            // No limit, nothing closed.
+            server.CloseSlowRequests();
+            Assert.False(connection.Closed);
+
+            server.RequestTimeout = 1;
+            System.Threading.Thread.Sleep(1100);
+            server.CloseSlowRequests();
+            Assert.True(connection.Closed);
+        }
+        finally
+        {
+            server.Handle(Esiur.Resource.ResourceOperation.Terminate);
+        }
+    }
+
+    // These connections have no socket, so closing one is seen here and not in an event.
+    sealed class ClosingHttpConnection : Esiur.Net.Http.HttpConnection
+    {
+        public bool Closed;
+        public override void Close() { Closed = true; base.Close(); }
+    }
+
+    [Fact]
+    public void HttpServer_RefusesConnectionsPastItsLimit()
+    {
+        var server = new Esiur.Net.Http.HttpServer { MaximumConnections = 1, RequestTimeout = 0 };
+        var first = new Esiur.Net.Http.HttpConnection();
+        var second = new ClosingHttpConnection();
+
+        try
+        {
+            server.Add(first);
+            server.Add(second);
+            Assert.Equal(new[] { first }, server.Connections.ToArray());
+            Assert.True(second.Closed);
+        }
+        finally
+        {
+            server.Handle(Esiur.Resource.ResourceOperation.Terminate);
+        }
+    }
+
+    [Fact]
+    public void TypesMadeForReceivedMetadata_AreBounded()
+    {
+        var warehouse = new Esiur.Resource.Warehouse();
+        var element = typeof(SecurityHardeningTests);
+
+        // A shape seen before is given again and not counted.
+        var first = WireTypes.MakeArray(element, warehouse);
+        var before = WireTypes.Made;
+        Assert.Same(first, WireTypes.MakeArray(element, warehouse));
+        Assert.Equal(before, WireTypes.Made);
+
+        // One that this node declares is known, whatever the limit.
+        warehouse.Configuration.Parser.MaximumWireTypes = 1;
+        WireTypes.Know(typeof(Map<SecurityHardeningTests, int>));
+        Assert.Equal(
+            typeof(Map<SecurityHardeningTests, int>),
+            WireTypes.MakeGeneric(typeof(Map<,>), new[] { element, typeof(int) }, warehouse));
+
+        // A new one past the limit is refused.
+        Assert.Throws<ParserLimitException>(
+            () => WireTypes.MakeGeneric(typeof(Map<,>), new[] { element, typeof(long) }, warehouse));
+    }
+
     [Theory]
     [InlineData(SocketError.ConnectionReset, true)]
     [InlineData(SocketError.ConnectionAborted, true)]

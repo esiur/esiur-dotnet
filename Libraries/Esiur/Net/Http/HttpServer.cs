@@ -449,6 +449,7 @@ public class HttpServer : NetworkServer<HttpConnection>, IResource
         else if (operation == ResourceOperation.Terminate)
         {
             Stop();
+            StopRequestTimer();
             DisposeSessions();
         }
         else if (operation == ResourceOperation.SystemReloading)
@@ -479,10 +480,78 @@ public class HttpServer : NetworkServer<HttpConnection>, IResource
     }
 
 
+    /// <summary>
+    /// Maximum connections held at once. A connection past it is closed as it arrives, so that
+    /// opening connections cannot use up the memory and the sockets of the process. A value of
+    /// zero disables the limit.
+    /// </summary>
+    public virtual int MaximumConnections { get; set; } = 8192;
+
+    /// <summary>
+    /// Seconds a connection may take to send a whole request: from its start for the first one,
+    /// and from the first bytes for a later one. One that takes longer is closed, whether it sends
+    /// nothing or a byte now and then, which <see cref="NetworkServer{TConnection}.Timeout"/>
+    /// does not see. The time a handler takes, and a WebSocket, are not counted. A value of zero
+    /// disables the limit.
+    /// </summary>
+    public virtual uint RequestTimeout { get; set; } = 30;
+
+    readonly object requestTimerLock = new object();
+    Timer requestTimer;
+
     public override void Add(HttpConnection connection)
     {
+        var limit = MaximumConnections;
+        if (limit > 0 && Connections.Count >= limit)
+        {
+            // Not added: the accept loop takes that as a refusal.
+            try { connection.Close(); } catch { }
+            return;
+        }
+
         connection.Server = this;
         base.Add(connection);
+
+        // Started with the first connection, so that it also covers those an external host gives.
+        if (requestTimer == null)
+            lock (requestTimerLock)
+                if (requestTimer == null)
+                    requestTimer = new Timer(_ => CloseSlowRequests(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+    }
+
+    internal void CloseSlowRequests()
+    {
+        var limit = RequestTimeout * 1000.0;
+        if (limit <= 0)
+            return;
+
+        List<HttpConnection> slow = null;
+
+        try
+        {
+            lock (Connections.SyncRoot)
+                foreach (HttpConnection connection in Connections)
+                    if (connection.RequestAwaitedMilliseconds >= limit)
+                        (slow ??= new List<HttpConnection>()).Add(connection);
+
+            if (slow != null)
+                foreach (var connection in slow)
+                    try { connection.Close(); } catch { }
+        }
+        catch (Exception ex)
+        {
+            // A timer callback must not throw.
+            Global.Log("HTTPServer", LogType.Error, ex.ToString());
+        }
+    }
+
+    void StopRequestTimer()
+    {
+        lock (requestTimerLock)
+        {
+            requestTimer?.Dispose();
+            requestTimer = null;
+        }
     }
 
     public override void Remove(HttpConnection connection)

@@ -1187,9 +1187,10 @@ public static class DataDeserializer
         //var (keyCs, keysTru) = Tru.Parse(tdu.Metadata, 0);
         //var (valueCs, valuesTru) = Tru.Parse(tdu.Metadata, keyCs);
 
-        var map = (IMap)Activator.CreateInstance(typeof(Map<,>).MakeGenericType(
-            keyTru.RuntimeType,
-            valueTru.RuntimeType));
+        var map = (IMap)Activator.CreateInstance(WireTypes.MakeGeneric(
+            typeof(Map<,>),
+            new[] { keyTru.RuntimeType, valueTru.RuntimeType },
+            ParserGuard.GetWarehouse(connection)));
 
 
         var keysTdu = await ParsedTdu.ParseAsync(tdu.Data, tdu.PayloadOffset,
@@ -1599,7 +1600,7 @@ public static class DataDeserializer
         //var (keyCs, keysTru) = Tru.Parse(tdu.Metadata, 0);
         //var (valueCs, valuesTru) = Tru.Parse(tdu.Metadata, keyCs);
 
-        var map = (IMap)Activator.CreateInstance(typeof(Map<,>).MakeGenericType(keyTru.RuntimeType, valueTru.RuntimeType));
+        var map = (IMap)Activator.CreateInstance(WireTypes.MakeGeneric(typeof(Map<,>), new[] { keyTru.RuntimeType, valueTru.RuntimeType }, warehouse));
 
 
 
@@ -1732,32 +1733,32 @@ public static class DataDeserializer
     {
         if (ar.Length == 2)
         {
-            var type = typeof(ValueTuple<,>).MakeGenericType(subTypes.ToArray());
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,>), subTypes, null);
             return Activator.CreateInstance(type, ar[0], ar[1]);
         }
         else if (ar.Length == 3)
         {
-            var type = typeof(ValueTuple<,,>).MakeGenericType(subTypes.ToArray());
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,>), subTypes, null);
             return Activator.CreateInstance(type, ar[0], ar[1], ar[2]);
         }
         else if (ar.Length == 4)
         {
-            var type = typeof(ValueTuple<,,,>).MakeGenericType(subTypes.ToArray());
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,>), subTypes, null);
             return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3]);
         }
         else if (ar.Length == 5)
         {
-            var type = typeof(ValueTuple<,,,,>).MakeGenericType(subTypes.ToArray());
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,,>), subTypes, null);
             return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4]);
         }
         else if (ar.Length == 6)
         {
-            var type = typeof(ValueTuple<,,,,,>).MakeGenericType(subTypes.ToArray());
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,,,>), subTypes, null);
             return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4], ar[5]);
         }
         else if (ar.Length == 7)
         {
-            var type = typeof(ValueTuple<,,,,,,>).MakeGenericType(subTypes.ToArray());
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,,,,>), subTypes, null);
             return Activator.CreateInstance(type, ar[0], ar[1], ar[2], ar[3], ar[4], ar[5], ar[6]);
         }
 
@@ -1822,32 +1823,32 @@ public static class DataDeserializer
 
         if (results.Count == 2)
         {
-            var type = typeof(ValueTuple<,>).MakeGenericType(types);
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,>), types, warehouse);
             return Activator.CreateInstance(type, results[0], results[1]);
         }
         else if (results.Count == 3)
         {
-            var type = typeof(ValueTuple<,,>).MakeGenericType(types);
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,>), types, warehouse);
             return Activator.CreateInstance(type, results[0], results[1], results[2]);
         }
         else if (results.Count == 4)
         {
-            var type = typeof(ValueTuple<,,,>).MakeGenericType(types);
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,>), types, warehouse);
             return Activator.CreateInstance(type, results[0], results[1], results[2], results[3]);
         }
         else if (results.Count == 5)
         {
-            var type = typeof(ValueTuple<,,,,>).MakeGenericType(types);
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,,>), types, warehouse);
             return Activator.CreateInstance(type, results[0], results[1], results[2], results[3], results[4]);
         }
         else if (results.Count == 6)
         {
-            var type = typeof(ValueTuple<,,,,,>).MakeGenericType(types);
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,,,>), types, warehouse);
             return Activator.CreateInstance(type, results[0], results[1], results[2], results[3], results[4], results[5]);
         }
         else if (results.Count == 7)
         {
-            var type = typeof(ValueTuple<,,,,,,>).MakeGenericType(types);
+            var type = WireTypes.MakeGeneric(typeof(ValueTuple<,,,,,,>), types, warehouse);
             return Activator.CreateInstance(type, results[0], results[1], results[2], results[3], results[4], results[5], results[6]);
         }
 

@@ -89,6 +89,10 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
     // before sending a Subscribe/Unsubscribe request, since the server errors
     // (AlreadyListened/AlreadyUnsubscribed) on a redundant one.
     readonly HashSet<ushort> _subscribedEvents = new();
+    // How many peers this node relays each event to. The one subscription it has where the
+    // resource is serves them all and the listeners of this process, so it is made with the
+    // first of them and ended with the last, not with whichever leaves first.
+    readonly Dictionary<ushort, int> _relayHolds = new();
     // Last committed occurrence for each event. The sequence belongs to the
     // resource-wide journal; separate checkpoints let subscriptions filter
     // unrelated members without losing replay position.
@@ -772,6 +776,82 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
                 list.Remove(callback);
     }
 
+    bool WantsEvent(ushort index)
+    {
+        if (ListenerCount(_eventListeners, index) > 0 || _events[index] != null)
+            return true;
+        lock (_relayHolds)
+            return _relayHolds.TryGetValue(index, out var holds) && holds > 0;
+    }
+
+    /// <summary>
+    /// Counts a peer this node relays <paramref name="et"/> to, and completes once the event is
+    /// subscribed where the resource is. <paramref name="after"/> is asked for only when that
+    /// subscription is made now. A hold that fails is not kept.
+    /// </summary>
+    internal AsyncReply HoldSubscription(EventDef et, ResourceCursor after)
+    {
+        var reply = new AsyncReply();
+        if (et == null || (!et.Subscribable && !et.Historical))
+        {
+            reply.TriggerError(new AsyncException(
+                ErrorType.Management,
+                (ushort)(et == null ? ExceptionCode.MethodNotFound : ExceptionCode.NotSubscribable), ""));
+            return reply;
+        }
+
+        bool first;
+        lock (_relayHolds)
+        {
+            _relayHolds.TryGetValue(et.Index, out var holds);
+            _relayHolds[et.Index] = holds + 1;
+            first = holds == 0;
+        }
+
+        if (first && et.Historical && after.Generation != Guid.Empty)
+        {
+            bool subscribed;
+            lock (_subscribedEvents) subscribed = _subscribedEvents.Contains(et.Index);
+            if (!subscribed)
+                lock (_eventCursors) _eventCursors[et.Index] = after;
+        }
+
+        var made = new AsyncReply();
+        made.Then(_ => reply.Trigger(this)).Error(error =>
+        {
+            DropHold(et.Index);
+            reply.TriggerError(error);
+        });
+        ReconcileSubscription(et, made);
+        return reply;
+    }
+
+    /// <summary>Ends a hold of <see cref="HoldSubscription"/>; the last one ends the subscription.</summary>
+    internal AsyncReply ReleaseSubscription(EventDef et)
+    {
+        var reply = new AsyncReply();
+        if (et == null || !DropHold(et.Index))
+        {
+            reply.Trigger(this);
+            return reply;
+        }
+
+        ReconcileSubscription(et, reply);
+        return reply;
+    }
+
+    bool DropHold(ushort index)
+    {
+        lock (_relayHolds)
+        {
+            if (!_relayHolds.TryGetValue(index, out var holds) || holds <= 0)
+                return false;
+            if (holds == 1) _relayHolds.Remove(index);
+            else _relayHolds[index] = holds - 1;
+            return true;
+        }
+    }
+
     static int ListenerCount(Dictionary<ushort, List<Action<object>>> map, ushort index)
     {
         lock (map)
@@ -808,8 +888,7 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         foreach (var et in Instance.Definition.Events)
         {
             if (!et.Subscribable && !et.Historical) continue;
-            var hasListeners = ListenerCount(_eventListeners, et.Index) > 0 || _events[et.Index] != null;
-            if (hasListeners) ReconcileSubscription(et);
+            if (WantsEvent(et.Index)) ReconcileSubscription(et);
         }
     }
 
@@ -849,12 +928,11 @@ public partial class EpResource : DynamicObject, IResource, INotifyPropertyChang
         bool actual;
         lock (_subscribedEvents)
         {
-            // Either subscription mechanism wanting delivery is enough:
-            // `On()`/`Off()`'s ref-counted list, or a native `+=`/`-=`
-            // multicast delegate assigned via TrySetMember.
-            desired = ListenerCount(_eventListeners, et.Index) > 0 || _events[et.Index] != null;
             actual = _subscribedEvents.Contains(et.Index);
         }
+        // The listeners of `On()`/`Off()`, a native `+=` delegate assigned via TrySetMember, or
+        // a peer this node relays the event to: any of them wanting delivery is enough.
+        desired = WantsEvent(et.Index);
 
         if (desired == actual)
         {

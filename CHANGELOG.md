@@ -18,6 +18,19 @@ Fixes from a security review. The wire encoding is unchanged.
 - **Security: generated proxies take no code from the node they are generated from.** The C#
   generators refuse a type, member or argument name that is not an identifier and write constant
   values as literals; `esiur generate typescript` quotes such a name.
+- **Security: the types made for received type metadata are bounded.** A typed list, map or tuple
+  of a shape that no definition of the node has made the runtime create a type it never frees, so
+  a peer could use up memory with shapes. `Parser.MaximumWireTypes` limits them, at 4096 for the
+  process by default; a shape past it is refused, those seen before are not.
+- **Security: a relayed event is subscribed once for all the peers that want it.** A second peer
+  subscribing to it was refused, and the first to unsubscribe ended it for the others and for the
+  listeners of the node itself. A peer that detaches or disconnects now gives up its part too.
+- **Security: `HttpServer` limits its connections and the time a request takes.**
+  `MaximumConnections` (8192) refuses connections past it, and `RequestTimeout` (30 seconds)
+  closes one that does not send a whole request in time, however slowly it sends it. `0` turns
+  either off.
+- **Security: every manager of an `EntityStore` guards its entities.** Only the first was given to
+  them, so a permissions manager added after another manager was never asked.
 
 ## 4.0.0-beta.1 (2026-12-21)
 

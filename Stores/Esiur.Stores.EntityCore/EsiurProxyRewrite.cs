@@ -64,7 +64,9 @@ public class EsiurProxyRewrite : IModelFinalizingConvention
                 + "EntityStore is in an open Warehouse (under ASP.NET Core, before the host started "
                 + "Esiur).");
 
-        var manager = options.Store.Instance.Managers.Count > 0 ? options.Store.Instance.Managers.First() : null;
+        // Every manager of the store guards its entities: with the first alone, a permissions
+        // manager that follows another manager would not be asked, and nothing would deny.
+        var managers = options.Store.Instance.Managers.ToArray();
 
         var cache = options.Store.GetById(entityType.ClrType, id);
 
@@ -78,9 +80,9 @@ public class EsiurProxyRewrite : IModelFinalizingConvention
             // check if the object exists
             var obj = options.Warehouse.Create(entityType.ClrType, null) as IResource;
             options.Store.TypesByType[entityType.ClrType].PrimaryKey.SetValue(obj, id);
-            var resourceContext = manager == null
+            var resourceContext = managers.Length == 0
                 ? null
-                : new ResourceContext(new[] { manager });
+                : new ResourceContext(managers);
             options.Warehouse.Put(
                 $"{options.Store.Instance.Name}/{entityType.ClrType.Name}/{id}",
                 obj,

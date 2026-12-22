@@ -336,7 +336,11 @@ namespace Esiur.Data
             // Cache only fully-built results. Unrecognized types return null (or throw),
             // which we leave uncached so a later type registration can still resolve them.
             if (tru != null)
+            {
                 warehouse.TypeRepresentationCache[type] = tru;
+                // A shape of this node's own is not one a peer made it create.
+                WireTypes.Know(type);
+            }
 
             return tru;
         }
@@ -854,19 +858,19 @@ namespace Esiur.Data
 
                     if (identifier == TruIdentifier.TypedList)
                     {
-                        runtimeType = subTypes[0].RuntimeType.MakeArrayType();
+                        runtimeType = WireTypes.MakeArray(subTypes[0].RuntimeType, warehouse);
                     }
                     else if (identifier == TruIdentifier.TypedMap)
                     {
                         var subs = subTypes.Select(x => x.RuntimeType).ToArray();
-                        runtimeType = typeof(Map<,>).MakeGenericType(subs);
+                        runtimeType = WireTypes.MakeGeneric(typeof(Map<,>), subs, warehouse);
                     }
                     // @TODO: Need Tuples
 
                     // An array or a map is a reference type and is nullable as it is, as in ParseAsync.
                     if (runtimeType != null && runtimeType.IsValueType && nullable)
                     {
-                        runtimeType = typeof(Nullable<>).MakeGenericType(runtimeType);
+                        runtimeType = WireTypes.MakeGeneric(typeof(Nullable<>), new[] { runtimeType }, warehouse);
                     }
 
                     return new ParseResult<TruComposite>(
@@ -1033,19 +1037,19 @@ namespace Esiur.Data
 
                     if (identifier == TruIdentifier.TypedList)
                     {
-                        runtimeType = (subTypes[0].RuntimeType ?? typeof(object)).MakeArrayType();
+                        runtimeType = WireTypes.MakeArray(subTypes[0].RuntimeType ?? typeof(object), ParserGuard.GetWarehouse(connection));
                     }
                     else if (identifier == TruIdentifier.TypedMap)
                     {
                         var subs = subTypes.Select(x => x.RuntimeType).ToArray();
-                        runtimeType = typeof(Map<,>).MakeGenericType(subs);
+                        runtimeType = WireTypes.MakeGeneric(typeof(Map<,>), subs, ParserGuard.GetWarehouse(connection));
                     }
                     // @TODO: Need Tuples
 
                     if (runtimeType != null && runtimeType.IsValueType && nullable)
                     {
                         //if (runtimeType.IsValueType)// && Nullable.GetUnderlyingType(runtimeType) == null)
-                        runtimeType = typeof(Nullable<>).MakeGenericType(runtimeType);
+                        runtimeType = WireTypes.MakeGeneric(typeof(Nullable<>), new[] { runtimeType }, ParserGuard.GetWarehouse(connection));
                     }
 
                     return new ParseResult<TruComposite>(
