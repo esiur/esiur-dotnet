@@ -394,6 +394,8 @@ public sealed class TruRagged : Tru
         Nullable = flag != 1;
     }
 
+    public override Tru Copy() => new TruRagged(ElementType, Nullable, AnyRank, sizes);
+
     public override Tru ToNullable() => new TruRagged(ElementType, true, AnyRank, sizes);
 
     internal Tru ToNonNullable() => new TruRagged(ElementType, false, AnyRank, sizes);

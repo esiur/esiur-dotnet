@@ -287,6 +287,8 @@ public class PropertyDef : MemberDef
             throw new Exception($"Unsupported type `{pi.PropertyType}` in property `{type.Name}.{pi.Name}`");
 
         propType = TensorShapeAttribute.Apply(propType, pi, $"{type.Name}.{pi.Name}");
+        // The cache's object is every definition's: the flags below are set on this one's own.
+        propType = propType.Copy();
 
         var annotationAttrs = pi.GetCustomAttributes<AnnotationAttribute>(true);
         var historicalAttr = pi.GetCustomAttribute<HistoricalAttribute>(true);

@@ -166,6 +166,8 @@ namespace Esiur.Data
             }
         }
 
+        public override Tru Copy() => new TruTypeDef(Nullable, TypeDef) { Identifier = Identifier };
+
         public override Tru ToNullable()
         {
             throw new NotImplementedException();

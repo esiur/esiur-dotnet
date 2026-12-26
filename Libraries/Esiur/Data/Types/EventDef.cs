@@ -162,6 +162,8 @@ public class EventDef : MemberDef
             throw new Exception($"Unsupported type `{argType}` in event `{type.Name}.{ei.Name}`");
 
         evtType = TensorShapeAttribute.Apply(evtType, ei, $"{type.Name}.{ei.Name}");
+        // The cache's object is every definition's: the flags below are set on this one's own.
+        evtType = evtType.Copy();
 
         var annotationAttrs = ei.GetCustomAttributes<AnnotationAttribute>(true);
         var autoDeliveryAttr = ei.GetCustomAttribute<AutoDeliveryAttribute>(true);

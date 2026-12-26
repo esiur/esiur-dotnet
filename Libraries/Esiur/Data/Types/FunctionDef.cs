@@ -236,6 +236,9 @@ public class FunctionDef : MemberDef
         if (rtType == null)
             throw new Exception($"Unsupported type `{mi.ReturnType}` in method `{type.Name}.{mi.Name}` return");
 
+        // The cache's object is every definition's: the flags below are set on this one's own.
+        rtType = rtType.Copy();
+
         var annotationAttrs = mi.GetCustomAttributes<AnnotationAttribute>(true);
 
         //var nullabilityInfoContext = new NullabilityInfoContext();
@@ -311,6 +314,8 @@ public class FunctionDef : MemberDef
                 throw new Exception($"Unsupported type `{x.ParameterType}` in method `{type.Name}.{mi.Name}` parameter `{x.Name}`");
 
             argType = TensorShapeAttribute.Apply(argType, x, $"{type.Name}.{mi.Name}({x.Name})");
+            // The cache's object is every definition's: the flags below are set on this one's own.
+            argType = argType.Copy();
 
             // A lease parameter is not counted in MaximumArgumentLoad: without a declared
             // maximum, an authorized peer decides how much the function reads, and writes
