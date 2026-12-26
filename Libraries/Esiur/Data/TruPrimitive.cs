@@ -88,6 +88,8 @@ namespace Esiur.Data
 
         }
 
+        public override Tru Copy() => new TruPrimitive(Identifier, Nullable, _runtimeType);
+
         public override Tru ToNullable()
         {
             throw new NotImplementedException();

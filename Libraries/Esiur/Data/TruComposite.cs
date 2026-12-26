@@ -117,6 +117,8 @@ namespace Esiur.Data
             return rt.ToArray();
         }
 
+        public override Tru Copy() => new TruComposite(Identifier, Nullable, SubTypes?.Select(x => x.Copy()).ToArray(), _runtimeType);
+
         public override Tru ToNullable()
         {
             throw new NotImplementedException();

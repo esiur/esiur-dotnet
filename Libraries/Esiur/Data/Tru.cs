@@ -231,6 +231,13 @@ namespace Esiur.Data
 
 
         public abstract Tru ToNullable();
+
+        /// <summary>
+        /// A descriptor of its own that says the same. <see cref="FromType"/> gives every caller the same
+        /// object, so whoever sets a flag (<see cref="SetNull(byte)"/>, <see cref="SetNotNull(byte)"/>)
+        /// sets it on a copy.
+        /// </summary>
+        public abstract Tru Copy();
         //{
         //    //return new Tru(Identifier, true, TypeDefId, TypeDef, SubTypes);
         //    return new Tru(Identifier, true, TypeDef, SubTypes);
@@ -320,7 +327,7 @@ namespace Esiur.Data
         /// Builds the type-representation unit (Tru) describing how a CLR type maps onto the
         /// wire, recursing into element/key/value/field types for collections, maps and tuples.
         /// Results are memoized per warehouse since this is reflection-heavy and hot during
-        /// serialization; returned Tru instances are immutable and safe to share.
+        /// serialization; the returned instance is shared, so it is never changed: <see cref="Copy"/> it first.
         /// </summary>
         public static Tru? FromType(Type type, Warehouse warehouse)
         {

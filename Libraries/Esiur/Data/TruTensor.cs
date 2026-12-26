@@ -379,6 +379,8 @@ public sealed class TruTensor : Tru
         Nullable = flag != 1;
     }
 
+    public override Tru Copy() => new TruTensor(ElementType, Nullable, AnyRank, sizes);
+
     public override Tru ToNullable() => new TruTensor(ElementType, true, AnyRank, sizes);
 
     internal Tru ToNonNullable() => new TruTensor(ElementType, false, AnyRank, sizes);
