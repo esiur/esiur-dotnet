@@ -162,14 +162,27 @@ partial class EpConnection
         }
     }
 
+    /// <summary>
+    /// Whether the managers let the peer do <paramref name="action"/>. Not when this connection,
+    /// or the resource, has been removed from the warehouse: a change is raised to the
+    /// subscribers there were when it began, so a connection that is closing is still asked,
+    /// and the managers of a removed resource can no longer be.
+    /// </summary>
     bool IsOperationAllowed(
         IResource resource,
         MemberDef member,
         ActionType action,
         object inquirer = null)
     {
+        // Read once: Warehouse.Remove clears both on another thread.
+        var warehouse = Instance?.Warehouse;
+        var resourceInstance = resource?.Instance;
+
+        if (warehouse == null || resourceInstance == null)
+            return false;
+
         var context = new ResourceManagerContext(
-            Instance.Warehouse,
+            warehouse,
             this,
             _session,
             resource,
@@ -178,7 +191,7 @@ partial class EpConnection
             inquirer ?? this,
             member?.MemberPolicyAttributes);
 
-        return Instance.Warehouse.EvaluateManagers(context).IsAllowed;
+        return warehouse.EvaluateManagers(context, resourceInstance.Managers.ToArray()).IsAllowed;
     }
 
     void DenyRateControlledRequest(uint callback, string message, bool sendError = true)
@@ -6112,10 +6125,7 @@ partial class EpConnection
         lock (_subscriptionsLock)
         {
             _subscriptions.TryGetValue(resource, out held);
-            resource.Instance.EventOccurred -= Instance_EventOccurred;
-            resource.Instance.CustomEventOccurred -= Instance_CustomEventOccurred;
-            resource.Instance.PropertyModified -= Instance_PropertyModified;
-            resource.Instance.Destroyed -= Instance_ResourceDestroyed;
+            RemoveHandlers(resource);
 
             _subscriptions.Remove(resource);
         }
@@ -6124,6 +6134,19 @@ partial class EpConnection
             ReleaseRelayHolds(resource, held);
 
         TakeStaleProperties(resource);
+    }
+
+    // A resource removed from the warehouse has no instance left to raise anything.
+    private void RemoveHandlers(IResource resource)
+    {
+        var instance = resource.Instance;
+        if (instance == null)
+            return;
+
+        instance.EventOccurred -= Instance_EventOccurred;
+        instance.CustomEventOccurred -= Instance_CustomEventOccurred;
+        instance.PropertyModified -= Instance_PropertyModified;
+        instance.Destroyed -= Instance_ResourceDestroyed;
     }
 
     // The holds this connection has on the events of a proxy end with it, so that the last
@@ -6154,12 +6177,7 @@ partial class EpConnection
         {
             held = _subscriptions.Where(x => x.Key is EpResource && x.Value.Count > 0).ToArray();
             foreach (var resource in _subscriptions.Keys)
-            {
-                resource.Instance.EventOccurred -= Instance_EventOccurred;
-                resource.Instance.CustomEventOccurred -= Instance_CustomEventOccurred;
-                resource.Instance.PropertyModified -= Instance_PropertyModified;
-                resource.Instance.Destroyed -= Instance_ResourceDestroyed;
-            }
+                RemoveHandlers(resource);
 
             _subscriptions.Clear();
             _peerAttachmentRequests.Clear();
@@ -6173,11 +6191,15 @@ partial class EpConnection
 
     private void Instance_ResourceDestroyed(IResource resource)
     {
+        var instance = resource.Instance;
 
         Unsubscribe(resource);
 
+        if (instance == null)
+            return;
+
         // compose the packet
-        SendNotification(EpPacketNotification.ResourceDestroyed, resource.Instance.Id);
+        SendNotification(EpPacketNotification.ResourceDestroyed, instance.Id);
     }
 
     private void Instance_PropertyModified(PropertyModificationInfo info)
@@ -6197,6 +6219,10 @@ partial class EpConnection
 
     private void Instance_CustomEventOccurred(CustomEventOccurredInfo info)
     {
+        var instance = info.Resource.Instance;
+        if (instance == null)
+            return;
+
         if (info.EventDef.Subscribable)
         {
             lock (_subscriptionsLock)
@@ -6218,8 +6244,8 @@ partial class EpConnection
 
 
         // compose the packet
-        SendEvent(info.Resource.Instance.Id, info.EventDef.Index,
-                          info.Resource.Instance.Id,
+        SendEvent(instance.Id, info.EventDef.Index,
+                          instance.Id,
                           info.Cursor.Generation.ToByteArray(),
                           info.Cursor.Revision,
                           info.RecordedAt,
@@ -6229,6 +6255,10 @@ partial class EpConnection
 
     private void Instance_EventOccurred(EventOccurredInfo info)
     {
+        var instance = info.Resource.Instance;
+        if (instance == null)
+            return;
+
         if (info.Definition.Subscribable)
         {
             lock (_subscriptionsLock)
@@ -6246,8 +6276,8 @@ partial class EpConnection
             return;
 
         // compose the packet
-        SendEvent(info.Resource.Instance.Id, info.Definition.Index,
-            info.Resource.Instance.Id,
+        SendEvent(instance.Id, info.Definition.Index,
+            instance.Id,
             info.Cursor.Generation.ToByteArray(),
             info.Cursor.Revision,
             info.RecordedAt,

@@ -4,6 +4,10 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **A connection that closes while a resource changes no longer throws into the code that
+  changed it.** `EpConnection` read its `Instance` after the warehouse had cleared it, so setting a
+  property or raising an event could throw `NullReferenceException`, and the connections attached
+  after the closing one missed the change. The same holds for a resource removed meanwhile.
 - **`EpServer.PublicErrorMessage`** (`PublicErrorMessages(...)` in ASP.NET Core) names the errors
   whose text a peer may read while `ExceptionLevel` leaves messages out: it is given the
   exception and answers the text to send, or null. Without it nothing changes.

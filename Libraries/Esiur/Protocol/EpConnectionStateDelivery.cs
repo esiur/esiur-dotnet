@@ -107,6 +107,11 @@ partial class EpConnection
         var resource = info.Resource;
         var index = info.PropertyDef.Index;
 
+        // Removed from the warehouse while the modification is being raised.
+        var instance = resource.Instance;
+        if (instance == null)
+            return;
+
         lock (_stateDeliveryLock)
         {
             if (_staleProperties.TryGetValue(resource, out var stale) && stale.Indexes.Contains(index))
@@ -150,7 +155,7 @@ partial class EpConnection
         else
         {
             packet = ComposeNotification(EpPacketNotification.PropertyModified,
-                resource.Instance.Id,
+                instance.Id,
                 info.Cursor.Generation.ToByteArray(),
                 info.Cursor.Revision,
                 info.RecordedAt,
