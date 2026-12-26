@@ -8,6 +8,11 @@ Fixes from a security review. The wire encoding is unchanged.
   changed it.** `EpConnection` read its `Instance` after the warehouse had cleared it, so setting a
   property or raising an event could throw `NullReferenceException`, and the connections attached
   after the closing one missed the change. The same holds for a resource removed meanwhile.
+- **Whether a member may be null no longer depends on which type was defined last.**
+  `Tru.FromType` gives every caller of a warehouse the same object for a type, and the
+  definitions of properties, events and functions set their nullable flags on it. Whether a
+  `string` may be null was then, for every member in the warehouse, what the last definition
+  had written. `Tru` has `Copy`, and the definitions copy before they set a flag.
 - **`EpServer.PublicErrorMessage`** (`PublicErrorMessages(...)` in ASP.NET Core) names the errors
   whose text a peer may read while `ExceptionLevel` leaves messages out: it is given the
   exception and answers the text to send, or null. Without it nothing changes.
