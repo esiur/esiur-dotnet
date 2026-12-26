@@ -50,19 +50,58 @@ public class FunctionErrorIntegrationTests
         Assert.DoesNotContain(Secret, error.Message);
     }
 
-    static async Task<AsyncException> CallFailing(ExceptionLevel level)
+    [Fact]
+    public async Task WithCodesOnly_APublicMessageIsSent_AndNoOther()
     {
-        await using var cluster = await Start(level);
+        Func<Exception, string> names = ex => ex is InvalidOperationException ? "message_missing" : null;
+        var named = await CallFailing(ExceptionLevel.Code, names);
+        Assert.Equal(ErrorType.Exception, named.Type);
+        Assert.Equal("message_missing", named.Message);
+
+        var other = await CallFailing(ExceptionLevel.Code, ex => ex is TimeoutException ? "late" : null);
+        Assert.DoesNotContain("late", other.Message);
+        Assert.DoesNotContain("The message was not found.", other.Message);
+    }
+
+    [Theory]
+    [InlineData(nameof(FailingFunctionResource.Refuse))]
+    [InlineData(nameof(FailingFunctionResource.FindLater))]
+    public async Task APublicMessage_IsAskedWithTheErrorItself(string function)
+    {
+        Exception asked = null;
+        await using var cluster = await Start(ExceptionLevel.Code, ex => { asked = ex; return "public"; });
+        var remote = (EpResource)await Get(cluster);
+
+        var error = await Failure(remote._Invoke(Index(remote, function), new object[] { Secret }));
+
+        Assert.Equal("public", error.Message);
+        Assert.Equal(function == nameof(FailingFunctionResource.Refuse) ? "Refused." : "Not found later.", asked.Message);
+        Assert.Null(asked.InnerException);
+    }
+
+    [Fact]
+    public async Task APublicMessageThatThrows_SendsNothing()
+    {
+        var error = await CallFailing(ExceptionLevel.Code, _ => throw new InvalidOperationException("broken hook"));
+
+        Assert.Equal(ErrorType.Exception, error.Type);
+        Assert.DoesNotContain("broken hook", error.Message);
+        Assert.DoesNotContain("The message was not found.", error.Message);
+    }
+
+    static async Task<AsyncException> CallFailing(ExceptionLevel level, Func<Exception, string> publicMessage = null)
+    {
+        await using var cluster = await Start(level, publicMessage);
         var remote = (EpResource)await Get(cluster);
 
         return await Failure(remote._Invoke(Index(remote, nameof(FailingFunctionResource.Find)),
             new object[] { Secret }));
     }
 
-    static Task<IntegrationCluster> Start(ExceptionLevel level)
+    static Task<IntegrationCluster> Start(ExceptionLevel level, Func<Exception, string> publicMessage = null)
         => IntegrationCluster.StartAsync(
             async warehouse => await warehouse.Put("sys/failing", new FailingFunctionResource()),
-            serverCreated: server => server.ExceptionLevel = level)
+            serverCreated: server => { server.ExceptionLevel = level; server.PublicErrorMessage = publicMessage; })
             .WaitAsync(TimeSpan.FromSeconds(10));
 
     static Task<IResource> Get(IntegrationCluster cluster)
@@ -86,6 +125,13 @@ public partial class FailingFunctionResource
 {
     [Export]
     public string Find(string query) => throw new InvalidOperationException("The message was not found.");
+
+    [Export]
+    public async AsyncReply<string> FindLater(string query)
+    {
+        await Task.Yield();
+        throw new InvalidOperationException("Not found later.");
+    }
 
     [Export]
     public string Refuse(string query)

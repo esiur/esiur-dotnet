@@ -201,6 +201,20 @@ public sealed class AspNetCoreIntegrationTests
     }
 
     [Fact]
+    public async Task PublicErrorMessages_NamesTheTextsAndKeepsTheOthersOut()
+    {
+        await using var application = BuildApplication(builder =>
+            builder.AddMemoryStore("sys").AllowAnonymous()
+                .PublicErrorMessages(error => error is TimeoutException ? "late" : null));
+
+        var server = application.Services.GetRequiredService<IOptions<EsiurOptions>>().Value.Server;
+
+        Assert.Equal(ExceptionLevel.Code, server.ExceptionLevel);
+        Assert.Equal("late", server.PublicErrorMessage(new TimeoutException("secret")));
+        Assert.Null(server.PublicErrorMessage(new InvalidOperationException("secret")));
+    }
+
+    [Fact]
     public async Task MappedEndpoint_DoesNotAffectOrdinaryHttp_AndRequiresWebSocketUpgrade()
     {
         await using var host = await StartApplicationAsync();

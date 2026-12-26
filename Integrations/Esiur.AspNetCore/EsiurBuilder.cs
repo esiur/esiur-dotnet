@@ -90,6 +90,19 @@ public sealed class EsiurBuilder
     }
 
     /// <summary>
+    /// Sends the text <paramref name="message"/> answers for an error, and nothing when it answers
+    /// null, while other messages stay out (see <see cref="EpServer.PublicErrorMessage"/>). For
+    /// refusals a client words by their text; answer only texts known in advance.
+    /// </summary>
+    public EsiurBuilder PublicErrorMessages(Func<Exception, string?> message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        Services.Configure<EsiurOptions>(options =>
+            options.ServerConfigurations.Add(server => server.PublicErrorMessage = message!));
+        return this;
+    }
+
+    /// <summary>
     /// Sets whether Esiur's own log is forwarded to the host's <c>ILogger</c> (on by default;
     /// see <see cref="EsiurOptions.ForwardSystemLog"/>).
     /// </summary>

@@ -282,8 +282,11 @@ Omitting `AllowAnonymous` makes Esiur authentication mandatory.
 `RequireEncryption` rejects sessions that do not negotiate both authentication
 and an allowed encryption provider.
 
-Remote errors contain stable Esiur codes only by default. Development services
-can call `IncludeExceptionMessages()`. Source and stack details require an
+Remote errors contain stable Esiur codes only by default. A service whose clients
+word its refusals names the texts they may read with `PublicErrorMessages`: it is
+given the exception and answers the text to send, or null. Answer only texts known
+in advance, never any exception's message. Development services can call
+`IncludeExceptionMessages()`, which sends every message. Source and stack details require an
 explicit advanced `ConfigureServer` setting and should not be exposed publicly.
 
 ## Connection and memory limits

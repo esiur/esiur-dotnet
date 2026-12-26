@@ -4,6 +4,9 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **`EpServer.PublicErrorMessage`** (`PublicErrorMessages(...)` in ASP.NET Core) names the errors
+  whose text a peer may read while `ExceptionLevel` leaves messages out: it is given the
+  exception and answers the text to send, or null. Without it nothing changes.
 - **Security, breaking: `BurstRatePolicy` counts an account, not a connection.** A peer had a
   full allowance on each connection it opened, and a new one by reconnecting. `Partition` is
   `RatePartition.Peer` by default: the account on however many connections, or the address of

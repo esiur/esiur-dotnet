@@ -2449,10 +2449,11 @@ partial class EpConnection
 
     private Tuple<ushort, string> SummerizeException(Exception ex)
     {
+        var failed = ex;
         ex = ex.InnerException != null ? ex.InnerException : ex;
 
         var code = (ExceptionLevel & ExceptionLevel.Code) == 0 ? 0 : ex is AsyncException ae ? ae.Code : 0;
-        var msg = (ExceptionLevel & ExceptionLevel.Message) == 0 ? "" : ex.Message ?? "";
+        var msg = (ExceptionLevel & ExceptionLevel.Message) == 0 ? PublicMessageOf(failed) : ex.Message ?? "";
         var source = (ExceptionLevel & ExceptionLevel.Source) == 0 ? "" : ex.Source ?? "";
         var trace = (ExceptionLevel & ExceptionLevel.Trace) == 0 ? "" : ex.StackTrace ?? "";
 
@@ -2462,6 +2463,30 @@ partial class EpConnection
             text = text.Length > 0 ? text + "\n" + trace : trace;
 
         return new Tuple<ushort, string>((ushort)code, text);
+    }
+
+    /// <summary>
+    /// The text <see cref="PublicErrorMessage"/> lets the peer read of an error whose message
+    /// <c>ExceptionLevel</c> leaves out, without the wrappers reflection and an
+    /// <see cref="AsyncReply"/> chain put around it; empty when it names none.
+    /// </summary>
+    string PublicMessageOf(Exception ex)
+    {
+        if (PublicErrorMessage is not { } name)
+            return "";
+
+        if (ex is TargetInvocationException { InnerException: { } invoked })
+            ex = invoked;
+
+        try
+        {
+            return name(Leases.Unwrap(ex)) ?? "";
+        }
+        catch (Exception failure)
+        {
+            Global.Log("EpConnection", LogType.Error, $"PublicErrorMessage failed: {failure}");
+            return "";
+        }
     }
 
     /// <summary>
@@ -2475,7 +2500,7 @@ partial class EpConnection
     {
         if (RaisedByFunction(ex) is { } raised)
             return ((ExceptionLevel & ExceptionLevel.Code) == 0 ? (ushort)0 : (ushort)raised.Code,
-                (ExceptionLevel & ExceptionLevel.Message) == 0 ? "" : raised.Message,
+                (ExceptionLevel & ExceptionLevel.Message) == 0 ? PublicMessageOf(raised) : raised.Message,
                 true);
 
         var (code, message) = SummerizeException(ex);

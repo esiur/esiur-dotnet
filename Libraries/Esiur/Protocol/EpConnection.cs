@@ -198,6 +198,15 @@ public partial class EpConnection : NetworkConnection, IStore
         = ExceptionLevel.Code | ExceptionLevel.Message;
 
     /// <summary>
+    /// Names the errors whose text a peer may read although <see cref="ExceptionLevel"/> leaves
+    /// messages out. It is given the exception a call failed with and answers the text to send, or
+    /// null to send none. Asked only when <see cref="ExceptionLevel"/> has no <c>Message</c>, on
+    /// whatever thread the call failed; one that throws sends nothing. An answer is sent as it is,
+    /// so answer with texts known in advance rather than with any exception's own message.
+    /// </summary>
+    public Func<Exception, string> PublicErrorMessage { get; set; }
+
+    /// <summary>
     /// On a connection this node opened: whether the node it is opened to may use this node's
     /// resources through it. Off unless asked for. A node that connects out is a client of the
     /// other, and without this the other could attach to whatever this warehouse holds, the
