@@ -4,6 +4,12 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **A dynamic `Map` (TDU `0x46`) is read.** The library wrote one and had no parser for it, so a
+  message that held one, such as a plain map from esiur-ts, esiur-python or esiur-dart, failed
+  with `NotSupportedException`. It is decoded to a `Map<object, object>`, resources in it
+  included. A null key, or a key without a value, is refused with `InvalidDataException`; of a
+  repeated key the last value holds, as in the other libraries. `MaximumCollectionItems` counts
+  its keys and its values, as when one is sent.
 - **A connection that closes while a resource changes no longer throws into the code that
   changed it.** `EpConnection` read its `Instance` after the warehouse had cleared it, so setting a
   property or raising an event could throw `NullReferenceException`, and the connections attached

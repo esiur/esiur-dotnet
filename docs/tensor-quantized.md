@@ -1600,7 +1600,7 @@ compare equal.
     | `name` | `container` | The value in `hex` |
     |---|---|---|
     | `nested-in-list` | `list` | the `List` `[record]` |
-    | `nested-in-map` | `map` | the dynamic `Map` (TDU `0x46`, `0x4E` with its length bits) `{"k": record}`. .NET has no parser for the dynamic `Map`: it composes and walks this value, and a message that carries it fails to decode there, as any dynamic `Map` does |
+    | `nested-in-map` | `map` | the dynamic `Map` (TDU `0x46`, `0x4E` with its length bits) `{"k": record}` |
     | `nested-in-tuple` | `tuple` | `Tuple2<String, QuantizedTensor>` `("a", record)`, the record written as `TypeOfTarget` |
     | `nested-in-record` | `record` | the record `LeasedOuter` of the lease sections (`LocalType8`, TypeDef 2: `inner` `Dynamic`, `step` `String`) with `inner` the record and `step` `"x"` |
 

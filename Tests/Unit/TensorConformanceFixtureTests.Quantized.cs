@@ -435,15 +435,6 @@ public partial class TensorConformanceFixtureTests
                 Assert.Null(QuantizedTensor.DescribeInvalid(value));
                 Assert.Equal(message, QuantizedTensor.DescribeInvalidDeep(value, LeaseWarehouse));
 
-                if (container == "map")
-                {
-                    // .NET composes the dynamic Map (TDU 0x46) and has no parser for it: a message
-                    // that holds one fails to decode, before any boundary sees the record.
-                    Assert.Equal("A Dynamic TDU with index 6 is not supported.",
-                        Assert.Throws<NotSupportedException>(() => Codec.ParseSync(bytes, 0, LeaseWarehouse)).Message);
-                    break;
-                }
-
                 var decodedBefore = WellKnownTypeDefs.RecordsDecoded;
                 var (consumed, read) = Codec.ParseSync(bytes, 0, LeaseWarehouse);
                 Assert.Equal((uint)bytes.Length, consumed);

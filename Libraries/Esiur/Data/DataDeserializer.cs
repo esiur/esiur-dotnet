@@ -1130,6 +1130,36 @@ public static class DataDeserializer
 
     }
 
+    /// <summary>
+    /// Parses a dynamic map: the items of a dynamic list, each key followed by its value.
+    /// </summary>
+    public static async AsyncReply<object> MapParserAsync(ParsedTdu tdu, EpConnection connection, uint[] requestSequence)
+        => MapOf((object[])await ListParserAsync(tdu, connection, requestSequence));
+
+    /// <summary><see cref="MapParserAsync"/> for a value that holds nothing of the other end.</summary>
+    public static object MapParser(ParsedTdu tdu, Warehouse warehouse)
+        => MapOf((object[])ListParser(tdu, warehouse));
+
+    static Map<object, object> MapOf(object[] items)
+    {
+        if (items.Length % 2 != 0)
+            throw new InvalidDataException("The map has a key without a value.");
+
+        var map = new Map<object, object>();
+
+        for (var i = 0; i < items.Length; i += 2)
+        {
+            if (items[i] == null)
+                throw new InvalidDataException("The map has a null key.");
+
+            // The last value of a repeated key holds, as in the other libraries: keys that differ
+            // for a peer may be written alike, such as 5 and 5n in JavaScript.
+            map[items[i]] = items[i + 1];
+        }
+
+        return map;
+    }
+
 
     public static (uint, ulong, object[]) LimitedCountListParser(byte[] data, uint offset, ulong length, Warehouse warehouse, uint countLimit = uint.MaxValue)
     {

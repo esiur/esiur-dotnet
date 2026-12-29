@@ -18,7 +18,7 @@ internal static class NestedValueScenarios
 {
     public static readonly string[] Shapes =
     {
-        "list", "resource-list", "record-list", "typed-list", "tuple", "map", "typedef",
+        "list", "resource-list", "record-list", "typed-list", "tuple", "map", "dynamic-map", "typedef",
     };
 
     /// <summary><paramref name="depth"/> values, each the only item of the one around it.</summary>
@@ -36,6 +36,8 @@ internal static class NestedValueScenarios
             "tuple" => (0x80, new byte[] { 0x50, 0x01, 0x01 }, new byte[] { 0x00 }),
             // TypedMap<UInt8, Dynamic>: one key, 0; the values are a block of their own.
             "map" => (0x80, new byte[] { 0x51, 0x03, 0x01, 0xC9, 0x02, 0x08, 0x00 }, Array.Empty<byte>()),
+            // Map: one key, 0, and its value.
+            "dynamic-map" => (0x46, new byte[] { 0x08, 0x00 }, Array.Empty<byte>()),
             "typedef" => (0x81, Array.Empty<byte>(), Array.Empty<byte>()),
             _ => throw new ArgumentException(shape),
         };

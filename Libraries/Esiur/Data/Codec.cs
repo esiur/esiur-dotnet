@@ -135,6 +135,8 @@ public static class Codec
         DataDeserializer.ResourceListParserAsync,
         DataDeserializer.RecordListParserAsync,
         DataDeserializer.ResourceLinkParserAsync,
+        DataDeserializer.MapParserAsync,
+        // MapList (0x47) is reserved: no library composes one.
     };
 
     static AsyncParser[] TypedAsyncParsers = new AsyncParser[]
@@ -202,7 +204,8 @@ public static class Codec
         DataDeserializer.ResourceListParser,
         DataDeserializer.RecordListParser,
         DataDeserializer.ResourceLinkParser,
-        // @TODO: Map and MapList parsers to be added
+        DataDeserializer.MapParser,
+        // MapList (0x47) is reserved: no library composes one.
     };
 
     static SyncParser[] TypedParsers = new SyncParser[]

@@ -100,6 +100,7 @@ public class StackSafetyTests
     [InlineData("typed-list")]
     [InlineData("tuple")]
     [InlineData("map")]
+    [InlineData("dynamic-map")]
     public void The_depth_of_a_value_is_limited_to_the_level(string shape)
     {
         var warehouse = new Warehouse();
